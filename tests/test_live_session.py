@@ -8779,6 +8779,89 @@ class ServerWindowTests(LiveSessionCase):
         text = "\n".join(logs.output)
         self.assertIn("Playing the server part from 1596 s before the buffer.", text)  # (where)
 
+    # ---- the review of 2.15.2 ----------------------------------------------------------------
+    def test_a_point_waiting_for_a_stalled_part_opens_a_part_in_time(self):  # I1
+        # Its upstream stalls (or reconnects) without ending: the knob sat at the point asked
+        # while VLC played out what came.
+        _sid, part = self.in_part(-300.0)
+        self.live.seek_to(-284.0)  # waits
+        self.playback.set_state(PlaybackState.PLAYING)
+        for _ in range(4 * 7):  # seven seconds: VLC plays on in what the part holds
+            self.step(0.25)
+        self.assertEqual(self.engine.opened[-1][0], part)
+        with self.assertLogs("services.live.live_session", "INFO") as logs:
+            for _ in range(4 * 2):
+                self.step(0.25)
+                if self.engine.opened[-1][0] != part:
+                    break
+        self.assertIn("did not fetch the point asked in time", "\n".join(logs.output))
+        new, _url, kwargs = self.engine.opened[-1]
+        self.assertNotEqual(new, part)
+        self.assertEqual(kwargs["window"]["before_s"], 284.0)
+
+    def test_a_point_waiting_near_what_an_evicted_part_holds_plays_from_there(self):  # I2
+        _sid, part = self.in_part(-300.0)
+        self.live.seek_to(-294.0)
+        self.live.seek_relative(3.0)  # -291: waits for a keyframe after -294
+        self.engine.buffer(part, self.young(3)[2:], hls=True)  # the first two went meanwhile
+        self.assertEqual(self.playback.plays[-1][0], self.engine.stream_url(part, 2))
+        self.assertEqual(self.engine.opened[-1][0], part)
+
+    def test_a_point_waiting_far_before_what_an_evicted_part_holds_opens_a_part(self):  # I2
+        _sid, part = self.in_part(-300.0)
+        self.live.seek_to(-284.0)  # waits
+        self.engine.buffer(part, self.young(6)[5:], hls=True)  # it holds -270 on alone
+        new, _url, kwargs = self.engine.opened[-1]
+        self.assertNotEqual(new, part)
+        self.assertEqual(kwargs["window"]["before_s"], 284.0)
+
+    def test_go_live_or_leaving_lets_a_waiting_point_go(self):  # M3
+        _sid, part = self.in_part(-300.0, channel="k1")
+        self.live.seek_to(-284.0)  # waits
+        self.live.go_live()
+        self.assertIsNone(self.live._part_point())
+        opens = len(self.engine.opened)
+        self.step(10.0)  # its deadline passes: nothing opens
+        self.assertEqual(len(self.engine.opened), opens)
+        self.live.seek_to(-300.0)
+        part = self.engine.opened[-1][0]
+        self.engine.buffer(part, self.young(2), hls=True, part_wall=10_000.0 - 300.0)
+        self.engine.sessionReady.emit(part)
+        self.live.seek_to(-284.0)  # waits again
+        self.live.park()  # the channel is left
+        self.assertIn(part, self.engine.closed)
+        self.assertIsNone(self.live._part_ahead)
+
+    def test_a_part_breaking_off_opens_a_part_whatever_its_states_end_says(self):  # I3
+        _sid, part = self.in_part(-300.0)
+        self.live.seek_to(-284.0)  # waits
+        self.engine._snapshots[part]["end"] = 18.0  # a segment it never closed counted
+        self.engine.sessionFailed.emit(part, "network", "The channel did not answer.")
+        new, _url, kwargs = self.engine.opened[-1]
+        self.assertNotEqual(new, part)
+        self.assertEqual(kwargs["window"]["before_s"], 284.0)
+
+    def test_a_part_starting_late_for_the_point_it_was_opened_for_plays_from_its_first(self):
+        # M1: replaced at the same point, it would come back the same, again and again.
+        self.playing(86400.0)
+        self.live.seek_to(-300.0)
+        first = self.engine.opened[-1][0]
+        self.engine.buffer(first, [], hls=True, part_wall=10_000.0 - 285.0, open_seq=0)
+        self.engine.sessionReady.emit(first)  # it starts at -285, 15 s after the point
+        self.assertEqual(len(self.engine.opened), 2)
+        self.assertEqual(self.playback.plays[-1][0], self.engine.stream_url(first, 0))
+        self.live.seek_to(-400.0)  # a part anew there, and a step back while on its way
+        second = self.engine.opened[-1][0]
+        self.live.seek_relative(-10.0)  # -410
+        self.engine.buffer(second, [], hls=True, part_wall=10_000.0 - 385.0, open_seq=0)
+        self.engine.sessionReady.emit(second)  # it starts 25 s after -410: replaced, once
+        third = self.engine.opened[-1][0]
+        self.assertNotIn(third, (first, second))
+        self.engine.buffer(third, [], hls=True, part_wall=10_000.0 - 385.0, open_seq=0)
+        self.engine.sessionReady.emit(third)  # as late again: played from its first
+        self.assertEqual(len(self.engine.opened), 4)
+        self.assertEqual(self.playback.plays[-1][0], self.engine.stream_url(third, 0))
+
 
 class ArchivePartTests(LiveSessionCase):
     """2.7: a provider archive past the buffer plays through it: a server part of the

@@ -823,7 +823,8 @@ class DiskBudgetTests(unittest.TestCase):
         self.assertEqual(budget.trim(), [part])  # it holds four of the amount's six
         self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 0))
         self.fill(live, 1)
-        budget.trim()  # three of six: no longer over half, so the live buffer's oldest
+        self.assertEqual(2 * part.charged, budget.max_bytes)  # exactly half: not over it
+        budget.trim()  # so the live buffer's oldest
         self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 1))
 
     def test_the_amount_still_holds_with_only_what_a_part_keeps_left(self):
