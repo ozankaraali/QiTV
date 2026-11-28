@@ -8,7 +8,8 @@ the open segment is never removed. Error texts are fixed strings.
 Kept buffers (2.6): each completed segment notes the time of day it completed (`wall`); one
 older than `STALE_S` goes (`retire_before`). Every disk ring of a helper shares the user's
 disk amount (`DiskBudget`): over it, the oldest segment of a kept (parked) ring goes first,
-then the oldest of any.
+then the oldest of any (2.7: a server part's played ones before both; 2.15.2: but what it
+keeps behind the player, its last few minutes, after them).
 
 A disk ring in a `.qitv-buffer-<32 hex>` folder (v2, its `owner` reading `_KEPT_OWNER`) keeps
 an index, `index.jsonl`, one JSON object per line, appended and never rewritten in place
@@ -100,6 +101,7 @@ class Ring(ABC):
         self._failure = ""
         self.closed = False
         self._protected: int | None = None  # 2.7: never retire from this segment on
+        self._keep: int | None = None  # 2.15.2: the disk amount takes these last (`keep_from`)
 
     # ---- storage hooks (called with the disk lock held) -------------------------------
     @abstractmethod
@@ -205,6 +207,21 @@ class Ring(ABC):
     def _retirable_locked(self) -> bool:
         protected = self._protected
         return bool(self._completed) and (protected is None or self._completed[0].seq < protected)
+
+    def keep_from(self, seq: int | None) -> None:
+        """Keep segment `seq` and later ones while the disk amount allows (2.15.2: what the
+        player read in a server part over the last minutes, so a step back plays from it, not
+        from a part opened anew); None lifts it. Soft: only the disk amount's order honours it
+        (`DiskBudget`); the ring's own cap, a day's age and `retire_oldest` pass over it."""
+        with self._state_lock:
+            self._keep = seq
+
+    def spare(self) -> bool:
+        """Its oldest completed segment may go and lies before the keep mark (`keep_from`);
+        without a mark, whenever one may go (`retirable`)."""
+        with self._state_lock:
+            keep = self._keep
+            return self._retirable_locked() and (keep is None or self._completed[0].seq < keep)
 
     def set_max_bytes(self, max_bytes: int) -> None:
         """Hold up to `max_bytes` from now on (a multiview tile's ring grows with the focus and
@@ -1080,10 +1097,12 @@ class DiskBudget:
 
     Each ring keeps under its own cap as it writes; `trim()`, called once a segment completed
     and without any ring's lock held, lets the oldest segments go until all of them fit: a
-    server part's played ones first (2.7: never the live buffer it runs into), then a kept
-    (parked) ring's, the oldest first, then the oldest of any. Lock order: the trim's lock
-    (one trim at a time), then the registry's, held only to look (2.8: never while files go,
-    so registering, parking and letting go never wait for a disk), then one ring's at a time.
+    server part's played ones first (2.7: never the live buffer it runs into; 2.15.2: those
+    played before what it keeps behind the player, `Ring.keep_from`), then a kept (parked)
+    ring's, the oldest first, then the oldest of any other, and last what a part keeps behind
+    the player. Lock order: the trim's lock (one trim at a time), then the registry's, held
+    only to look (2.8: never while files go, so registering, parking and letting go never wait
+    for a disk), then one ring's at a time.
     """
 
     def __init__(self, max_bytes: int) -> None:
@@ -1163,10 +1182,15 @@ class DiskBudget:
         return changed
 
     def _pick(self, rings: list[tuple[Ring, bool]]) -> Ring | None:
-        """The ring whose oldest segment goes next (called with the registry's lock)."""
-        parts = [(r, p) for r, p in rings if id(r) in self._parts and r.retirable()]
-        victim = min(parts, key=lambda item: item[0].oldest_wall() or 0.0) if parts else None
-        victim = victim or self._victim(rings)
+        """The ring whose oldest segment goes next (called with the registry's lock): a server
+        part's played long ago (`Ring.spare`, the oldest first), then `_victim`'s among the
+        rings that are no part's, and only then what a part keeps behind the player (2.15.2:
+        the amount still holds; what the player reads and what lies ahead never goes)."""
+        parts = [(r, p) for r, p in rings if id(r) in self._parts]
+        others = [(r, p) for r, p in rings if id(r) not in self._parts]
+        spare = [(r, p) for r, p in parts if r.spare()]
+        victim = min(spare, key=lambda item: item[0].oldest_wall() or 0.0) if spare else None
+        victim = victim or self._victim(others) or self._victim(parts)
         return victim[0] if victim is not None else None
 
     @staticmethod

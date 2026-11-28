@@ -1880,6 +1880,36 @@ class ServerPartProtectionTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual(ring._protected, 1)
 
+    def test_a_server_part_keeps_what_the_player_read_behind_it(self):
+        # 2.15.2: the segment holding the point `KEEP_BEHIND_S` before the one the player
+        # reads, and what follows, is kept as the disk amount allows (here 3 s; its segments
+        # are 2 s on the timeline: from the one at 2 s, before the one read at 6 s).
+        text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n"
+        text += "".join(f"#EXTINF:1,\ns{n}.ts\n" for n in range(10))
+        routes = {
+            f"/user/secret/s{n}.ts": (200, {}, make_stream(1, pts_start=900000 + n * 90000))
+            for n in range(10)
+        }
+        routes["/user/secret/live.m3u8"] = (200, {}, text.encode())
+        upstream = LocalSource(routes)
+        self.addCleanup(upstream.close)
+        keep = patch.object(worker, "KEEP_BEHIND_S", 3.0)
+        keep.start()
+        self.addCleanup(keep.stop)
+        helper = InProcessHelper(self)
+        reading = [None]
+        helper.helper.server.reading = lambda sid: reading[0]
+        window = {"back_s": 10.0, "ahead_s": 2.0}
+        url = upstream.url + "/user/secret/live.m3u8"
+        helper.parent.send(("open", "p", url, {}, True, RAM, 6.0, {"window": window}))
+        helper.wait_for(lambda m: m == ("ready", "p"))
+        ring = helper.helper._sessions["p"]._ring
+        self.assertTrue(wait_until(lambda: ring._keep is not None, 5000))
+        self.assertEqual(ring._keep, ring.oldest_seq)  # nothing read yet: from its first
+        reading[0] = 3
+        self.assertTrue(wait_until(lambda: ring._protected == 3 and ring._keep == 1, 5000))
+        self.assertEqual(ring.oldest_seq, 0)  # (its own cap takes none)
+
 
 class ServerPartFullDiskTests(unittest.TestCase):
     def test_a_parts_ring_is_protected_before_its_first_segment(self):
