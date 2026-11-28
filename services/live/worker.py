@@ -195,7 +195,8 @@ _RECORD_FINISH_S = 900.0
 # part keeps this much of what the player read behind it, so a step back plays from what it
 # holds. The disk amount took a part's played segments first: a part watched for 9 minutes
 # held only its minute ahead, and each ← opened a part anew. Soft (`Ring.keep_from`): it goes
-# after the live buffer's oldest, never past the amount or a memory ring's own cap.
+# after the live buffer's oldest, never past the amount or a memory ring's own cap, and first
+# once the part holds over half the amount.
 KEEP_BEHIND_S = 300.0
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")  # as the stream server requires
 _INTERNAL = "The live buffer stopped unexpectedly."
@@ -1585,7 +1586,10 @@ class _Session:
         segment the player reads (its oldest before any read); its ring keeps that segment and
         what follows (`Ring.protect_from`), and as the disk amount allows `KEEP_BEHIND_S` of
         what came before it (2.15.2, `Ring.keep_from`). Only the player's reads count: a side
-        reader's (AI captions') never move `reading`, so they fetch nothing more."""
+        reader's (AI captions') never move `reading`, so they fetch nothing more. Both marks
+        move only while the part fetches: one whose input ended, kept after its hop into the
+        buffer, keeps them (about six minutes held) until Go live or another part, as far as
+        the disk amount's half allows (`DiskBudget`)."""
         window = self._start.get("window")
         if ahead is None:
             ahead = window.get("ahead_s") if isinstance(window, dict) else None

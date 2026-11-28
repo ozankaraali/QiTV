@@ -776,9 +776,9 @@ class DiskBudgetTests(unittest.TestCase):
         # 2.15.2 (the owner: "← loads with friction"): a part watched for minutes kept only
         # its minute ahead, as the amount took its played segments first.
         part, kept, live = self.ring(), self.ring(), self.ring()
-        self.fill(part, 3)  # the oldest of all by the wall clock
+        self.fill(part, 3)  # the oldest of all by the wall clock (under half the amount)
         self.fill(kept, 2)
-        self.fill(live, 2)
+        self.fill(live, 3)
         budget = DiskBudget(part.charged + kept.charged + live.charged)
         budget.register(part, part=True)
         budget.register(kept, parked=True)
@@ -807,12 +807,31 @@ class DiskBudgetTests(unittest.TestCase):
         budget.trim()
         self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 0))
 
+    def test_a_part_over_half_the_amount_lets_what_it_keeps_go_first(self):
+        # 4K on a small amount: a part's few minutes never take the live buffer down to its
+        # newest segment.
+        live, part = self.ring(), self.ring()
+        self.fill(live, 2)  # older than the part's
+        self.fill(part, 4)
+        budget = DiskBudget(live.charged + part.charged)
+        budget.register(live)
+        budget.register(part, part=True)
+        part.protect_from(3)
+        part.keep_from(0)  # it keeps all it read: none spare
+        self.assertFalse(part.spare())
+        self.fill(live, 1)
+        self.assertEqual(budget.trim(), [part])  # it holds four of the amount's six
+        self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 0))
+        self.fill(live, 1)
+        budget.trim()  # three of six: no longer over half, so the live buffer's oldest
+        self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 1))
+
     def test_the_amount_still_holds_with_only_what_a_part_keeps_left(self):
         # The last resort: a part's kept stretch goes, never what the player reads onward.
         live, part = self.ring(), self.ring()
         self.fill(part, 4)
-        live.open_segment(0, b"h" * 376)  # the live buffer holds its open segment alone
-        live.append(b"d" * 8192)
+        live.open_segment(0, b"h" * 376)  # the live buffer holds its open segment alone,
+        live.append(b"d" * 128 * 1024)  # larger than the part (under half the amount)
         budget = DiskBudget(live.charged + part.charged)
         budget.register(live)
         budget.register(part, part=True)
