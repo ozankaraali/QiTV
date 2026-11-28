@@ -4817,7 +4817,9 @@ class LiveSession(QObject):
         placed = part.spans(self._engine.spans(part.sid))
         self._part_ahead = None
         if self._play_held(part, placed, t, lo, hi):
-            _LOG.info("Playing the server part from %.0f s before the buffer.", -self._before(t))
+            _LOG.info(
+                "Playing the server part from %.0f s before the buffer.", -self._before(self._base)
+            )
         elif part.ended and self._fetched_all(part, placed):
             self._open_part(t)
         else:
@@ -5319,15 +5321,17 @@ class LiveSession(QObject):
     def _play_part(self) -> None:
         """Play the server part once it is ready and placed: from the segment holding the
         point asked (the newest asked while it was on its way: one it starts after opens a
-        part anew), once that came within what it fetches ahead (an archive's address starts
-        on the minute), else from its first."""
+        part anew; 2.15.2: by its own start too while no segment of it closed, else it
+        played from there, 18 s after the point asked, and the next ← counted from there),
+        once that came within what it fetches ahead (an archive's address starts on the
+        minute), else from its first. The log says where it plays from."""
         part = self._part
         if part is None or not self._part_ready or part.offset is None or part.played:
             return
         if self._part_next is not None:
             part.asked, self._part_next = self._part_next, None
         placed = part.spans(self._engine.spans(part.sid))
-        if placed and part.asked < placed[0].start - _PART_SLACK_S:
+        if part.asked < (placed[0].start if placed else part.offset) - _PART_SLACK_S:
             self._replace_part(part.asked)  # a step back went past where it starts
             return
         holding = [span for span in placed if span.start <= part.asked]
@@ -5346,7 +5350,7 @@ class LiveSession(QObject):
             self._part_failed()
             return
         _LOG.info(
-            "Playing the server part from %.0f s before the buffer.", -self._before(part.asked)
+            "Playing the server part from %.0f s before the buffer.", -self._before(self._base)
         )
 
     def _part_start_of(self, part: ServerPart, seq: int) -> float:

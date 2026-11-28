@@ -8751,6 +8751,34 @@ class ServerWindowTests(LiveSessionCase):
         self.assertEqual(kwargs["window"]["before_s"], 284.0)
         self.assertAlmostEqual(self.live._asked_point(), -284.0)  # (the new part's, on its way)
 
+    def test_a_part_starting_well_after_the_point_asked_is_replaced_before_any_closed(self):
+        # The owner's log: "Opening 1564", "Playing from 1584", "Opening 1576". Ready with no
+        # segment closed, the part played from its own start, 18 s after the point asked, and
+        # the next ← counted from there: a part opened at a point after the one asked.
+        self.playing(86400.0)
+        with self.assertLogs("services.live.live_session", "INFO") as logs:
+            self.live.seek_to(-1564.0)
+            first = self.engine.opened[-1][0]
+            self.live.seek_relative(-10.0)  # on its way: -1574
+            self.live.seek_relative(-10.0)  # -1584
+            self.engine.buffer(first, [], hls=True, part_wall=10_000.0 - 1566.0, open_seq=0)
+            self.engine.sessionReady.emit(first)  # it starts at -1566, 18 s after -1584
+            self.assertIn(first, self.engine.closed)
+            second = self.engine.opened[-1][0]
+            self.assertNotEqual(second, first)
+            self.live.seek_relative(-10.0)  # from the point asked: -1594, waiting for it
+            self.assertEqual(self.engine.opened[-1][0], second)
+            self.engine.buffer(second, [], hls=True, part_wall=10_000.0 - 1596.0, open_seq=0)
+            self.engine.sessionReady.emit(second)
+        self.assertEqual(self.playback.plays[-1][0], self.engine.stream_url(second, 0))
+        self.assertNotIn(
+            self.engine.stream_url(first, 0), [play[0] for play in self.playback.plays]
+        )
+        backs = [opened[2]["window"]["before_s"] for opened in self.engine.opened[1:]]
+        self.assertEqual(backs, [1564.0, 1584.0])  # never a point after the one asked
+        text = "\n".join(logs.output)
+        self.assertIn("Playing the server part from 1596 s before the buffer.", text)  # (where)
+
 
 class ArchivePartTests(LiveSessionCase):
     """2.7: a provider archive past the buffer plays through it: a server part of the
