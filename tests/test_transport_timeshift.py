@@ -1,12 +1,11 @@
 from datetime import datetime, timezone
 import os
-import re
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, Qt
-from PySide6.QtGui import QFontMetricsF
+from PySide6.QtCore import QEvent, QPoint, QRectF, Qt
+from PySide6.QtGui import QFontMetricsF, QPainter
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QWidget
 from timer_fixtures import elapse
@@ -463,26 +462,76 @@ class TimeShiftCase(unittest.TestCase):
         t.update_timeline(dict(at_edge(lag=2.6), target=2.5), PROGRAMME)  # a fixed latency
         self.assertEqual(t.texts()[1], "Stay live ● ≈ 2.5 s behind source")
 
+    def painted(self, t):
+        """The texts painted on `t` (QPainter.drawText into a rect): (rect, text)."""
+        drawn: list = []
+        original = QPainter.drawText
+
+        def record(painter, *args):
+            if isinstance(args[0], QRectF) and isinstance(args[-1], str):
+                drawn.append((QRectF(args[0]), args[-1]))
+            return original(painter, *args)
+
+        QPainter.drawText = record
+        try:
+            t.grab()
+        finally:
+            QPainter.drawText = original
+        return drawn
+
+    def test_at_the_edge_the_indicator_wins_over_the_text_at_its_left(self):
+        # The owner's ruling: the bar's left text (time · programme) is cut short first, then
+        # reads its time alone, then nothing, before the indicator drops anything. Small
+        # windows (no chip) with a very long programme's name: the indicator reads whole.
+        long_name = Span(
+            1680.0, 4080.0, "A Very Long Documentary About the Northern Coastlines at Dawn"
+        )
+        for state, tail in (
+            (at_edge(lag=3.0), "≈ 3 s behind source"),
+            (dict(at_edge(lag=3.0), stalled=True, reconnecting=True), "Reconnecting…"),
+        ):
+            forms = set()
+            for width in (540, 480, 360, 300):
+                t = self.make()
+                t.setGeometry(0, 0, width, width * 9 // 16)
+                t.show_timeshift("104", "Nature")
+                t.update_timeline(state, PROGRAMME, [long_name])
+                with self.subTest(tail=tail, width=width):
+                    layout = t._layout()
+                    self.assertEqual(t.scales(), ())  # no chip
+                    self.assertEqual(t.indicator_text(), f"Stay live ● {tail}")  # whole
+                    whole, box = t.texts()[0], layout["indicator"]
+                    clock = whole.split(" · ")[0]
+                    self.assertTrue(whole.endswith(long_name.title), whole)
+                    drawn = self.painted(t)
+                    self.assertIn(tail, [text for _r, text in drawn])  # its text, not cut
+                    left = [(r, x) for r, x in drawn if x.startswith(clock)]
+                    gap = ui_units(width).px(1.5)
+                    for rect, text in left:  # never under the indicator
+                        self.assertNotEqual(text, whole)
+                        self.assertLessEqual(rect.right(), box.left() - gap + 0.5)
+                        fm = QFontMetricsF(t._times_font(ui_units(width)))
+                        self.assertLessEqual(fm.horizontalAdvance(text), rect.width() + 0.5)
+                    shown = left[0][1] if left else ""
+                    if shown and shown != clock:  # the programme's name cut short
+                        self.assertTrue(shown.startswith(f"{clock} · ") and shown.endswith("…"))
+                    forms.add("cut" if shown not in (clock, "") else shown or "nothing")
+            self.assertIn("cut", forms, tail)
+
     def test_a_narrow_transport_shortens_the_auto_text_as_the_others(self):
-        # Under the bar it gives the text at the row's left its room: in a small window with
-        # a long programme's name there (no chip: the default scale, the programme) it reads
-        # shorter.
+        # Where the whole times row is too narrow for it, after the text at its left went.
         t = self.make()
-        state = dict(at_edge(lag=4.9), auto=True, target=4.5, adjusted=True)
+        state = dict(at_edge(lag=4.9, rate=1.05), auto=True, target=4.5, adjusted=True)
         t.show_timeshift("104", "Nature")
-        long_name = Span(1680.0, 4080.0, "A Very Long Documentary About the Northern Coastlines")
-        t.update_timeline(state, PROGRAMME, [long_name])
+        t.update_timeline(state, PROGRAMME)
         whole = t.indicator_text()
         self.assertIn("adjusted", whole)
-        t.setGeometry(0, 0, 480, 270)
+        t.setGeometry(0, 0, 300, 169)
         layout = t._layout()
         box, times = layout["indicator"], layout["times"]
-        self.assertTrue(t.texts()[0].endswith(long_name.title), t.texts())
-        self.assertNotEqual(t.indicator_text(), whole)  # shortened
+        self.assertNotIn("adjusted", t.indicator_text())  # shortened as the others
         self.assertTrue(times.contains(box))
-        un = ui_units(480)
-        left = QFontMetricsF(t._times_font(un)).horizontalAdvance(re.sub(r"\d", "0", t.texts()[0]))
-        self.assertGreaterEqual(box.left(), times.left() + left + un.px(1.5) - 0.5)
+        self.assertEqual([x for _r, x in self.painted(t) if x.startswith("Buffer")], [])
 
     def dot_colors(self, t):
         """Colours along the middle of the indicator, as painted."""

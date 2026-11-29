@@ -48,11 +48,12 @@ state's buttons (▶ ■ ◀15 before it; ▶ ⏮ ◀15 ▶10 +60 ■ from it on
 behind it alike: ◀15 stays put); the right-hand buttons keep one order. A channel that failed
 to open (`show_failed`) keeps live TV's controls: ▶ tries it again, with no LIVE badge, and the
 record button says nothing plays.
-With less room (a small width, a longer language) the Stay live indicator first leaves out
-"adjusted", then its name (the LIVE badge says live), then its text is cut short, or the
-indicator left out, after the scale chip (or the text at the times row's left); where even its
-shortest cut cannot follow the chip, the chip is left out at the live edge: the indicator says
-whether live is healthy. A row whose LIVE, Go live or ‹ Library chip would still run into the
+The indicator says whether live is healthy, so the text at the times row's left gives way to
+it first (the owner's ruling): its programme's name cut short, then its time alone ("18:22"),
+then nothing. With less room still (a small width, a longer language) the indicator leaves out
+"adjusted", then its name (the LIVE badge says live), then its text is cut short, or it is left
+out; after the scale chip, where even its shortest cut cannot follow the chip, the chip is left
+out at the live edge. A row whose LIVE, Go live or ‹ Library chip would still run into the
 buttons at its left sets its icons closer together; 2.11.2: where they still would, live TV's
 Library button gives way first (the channel bar's reaches the Library).
 Catch-up (2.2): on a channel whose provider keeps an archive the time-shift bar reaches
@@ -1312,23 +1313,42 @@ class Transport(Overlay):
     def _left_text(self, frame: Frame) -> str:
         """The time-shift bar's left end as the text under it reads it for `frame`: its time (and
         in the Programme scale the programme's name), All's where the buffer or archive starts."""
+        return self._left_parts(frame)[0]
+
+    def _left_parts(self, frame: Frame) -> tuple[str, str]:
+        """The bar's left text for `frame` (`_left_text`) and its time alone ("18:22")."""
         tl = self._timeline
         assert tl is not None
         if frame.scale is not Scale.ALL:
-            left = self._clock_text(self._wall_of(frame.view.start))
+            clock = self._clock_text(self._wall_of(frame.view.start))
             if frame.scale is Scale.PROGRAMME and frame.programme is not None:
-                left = f"{left} · {frame.programme.title}"
-            return left
+                return f"{clock} · {frame.programme.title}", clock
+            return clock, clock
         if tl.archive:
             archive_from = fmt_clock(self._wall_of(tl.start))
-            return tr(
+            left = tr(
                 "Archive from {time}",  # i18n: under the bar while the provider's archive plays
                 time=archive_from,
             )
+            return left, archive_from
         buffered = tl.start if tl.buffer_start is None else tl.buffer_start
         buffer_from = fmt_clock(self._wall_of(buffered))
         # i18n: under the time-shift bar, left: the oldest buffered time ("18:44")
-        return tr("Buffer from {time}", time=buffer_from)
+        return tr("Buffer from {time}", time=buffer_from), buffer_from
+
+    def _left_fit(self, fm: QFontMetricsF, room: float) -> str:
+        """At the live edge, the bar's left text in `room` (the Stay live indicator goes after
+        it: the owner's ruling): whole, else its programme's name cut short, else its time
+        alone, else nothing."""
+        whole, clock = self._left_parts(self._frame())
+        if fm.horizontalAdvance(whole) <= room:
+            return whole
+        named = f"{clock} · "
+        if whole.startswith(named):
+            cut = fm.elidedText(whole, Qt.ElideRight, room)
+            if cut.startswith(named) and len(cut) > len(named) + 1:  # a letter of it at least
+                return cut
+        return clock if fm.horizontalAdvance(clock) <= room else ""
 
     def indicator_text(self) -> str:
         """The Stay live indicator as it reads at this size ("" when it is not shown): with
@@ -1669,8 +1689,8 @@ class Transport(Overlay):
     def _layout_key(self) -> tuple:
         """What the controls' rects depend on: the size, the language, the mode, the row that
         shows and what it holds, the right-hand buttons, and at a time-shifted channel's live
-        edge the Stay live indicator's text (and, without the scale chip, the text left of it).
-        The audio dock's: the size and how many digits its times have."""
+        edge the Stay live indicator's text. The audio dock's: the size and how many digits its
+        times have."""
         size = (self.width(), self.height())
         if self._audio:
             return (size, tuple(re.sub(r"\d", "0", text) for text in self.texts()))
@@ -1685,7 +1705,6 @@ class Transport(Overlay):
                 self._auto,
                 self._catching_up,
                 self._rate,
-                self._indicator_left(),
             )
         return (
             size,
@@ -1775,23 +1794,13 @@ class Transport(Overlay):
             self._put_indicator(rects)
         return rects
 
-    def _indicator_left(self) -> Optional[str]:
-        """The text the Stay live indicator's room is measured from while the row laid out
-        last had no scale chip (None with one: the chip bounds it): the bar's left end as the
-        default scale draws it, its digits as 0s (it keeps the room of its widest reading, so
-        the indicator holds still as the clock turns: as the audio dock's times)."""
-        cached = self._layout_cache
-        if cached is not None and any(name.startswith(_SCALE) for name in cached[1]):
-            return None
-        return re.sub(r"\d", "0", self._left_text(self._framed(False)))
-
     def _put_indicator(self, rects: dict[str, QRectF]) -> None:
         """The Stay live indicator as the times row's right text, at its right end: after the
-        scale chip (1u from it), else after the text at the row's left (1.5u from it, measured
-        as `_indicator_left` keys it). With less room it leaves out "adjusted", then its name,
-        then its text is cut short, or it is left out (`_indicator_fit`); where even its
-        shortest cut cannot follow the chip, the chip is left out instead (the indicator says
-        whether live is healthy)."""
+        scale chip (1u from it), else in the whole row: the text at the row's left gives way
+        first (`_left_fit`: the owner's ruling, the indicator says whether live is healthy).
+        With less room it leaves out "adjusted", then its name, then its text is cut short, or
+        it is left out (`_indicator_fit`); where even its shortest cut cannot follow the chip,
+        the chip is left out instead."""
         un = ui_units(self.width())
         times = rects["times"]
         pill = self._scale_pill(rects)
@@ -1801,9 +1810,7 @@ class Transport(Overlay):
                 del rects[name]
             pill = None
         if pill is None:
-            left = re.sub(r"\d", "0", self._left_text(self._framed(False)))
-            room = times.width() - QFontMetricsF(self._times_font(un)).horizontalAdvance(left)
-            room -= un.px(1.5)
+            room = times.width()
         head, tail, width = self._indicator_fit(un, room)
         self._fitted = (head, tail)
         if width > 0:
@@ -2578,14 +2585,25 @@ class Transport(Overlay):
     def _paint_times(self, p: QPainter, un: Units, rects: dict[str, QRectF]) -> None:
         """The texts under the bar, at its ends; with the scale chip between them each ends
         1u short of it, cut short where it would not. At the live edge the right one is the
-        Stay live indicator, painted on its own."""
+        Stay live indicator, painted on its own, and the left one gives way to it (and to the
+        chip) as `_left_fit` does: 1.5u short of the indicator, 1u of the chip."""
         first, second = self.texts()
-        if self._reads_indicator():
-            second = ""  # the Stay live indicator (`_paint_indicator`)
         p.setFont(self._times_font(un))
         p.setPen(qcolor(PALETTE.text, 0.8))
         times = rects["times"]
         pill = self._scale_pill(rects)
+        if self._reads_indicator():
+            box = rects.get("indicator")
+            end = times.right()
+            if pill is not None:
+                end = pill.left() - un.px(1.0)
+            elif box is not None:
+                end = box.left() - un.px(1.5)
+            room = QRectF(times.left(), times.top(), max(0.0, end - times.left()), times.height())
+            shown = self._left_fit(QFontMetricsF(p.font()), room.width())
+            if shown:
+                p.drawText(room, Qt.AlignVCenter | Qt.AlignLeft, shown)
+            return
         if pill is None:
             p.drawText(times, Qt.AlignVCenter | Qt.AlignLeft, first)
             p.drawText(times, Qt.AlignVCenter | Qt.AlignRight, second)

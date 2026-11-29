@@ -1,5 +1,4 @@
 import os
-import re
 import sys
 import unittest
 
@@ -1342,7 +1341,7 @@ class SmallWidthLayoutTests(unittest.TestCase):
         t.show_timeshift("One", "")
         slower = dict(self.state("live", 12.5, 0.95), target=10.0, auto=True, adjusted=True)
         stages = set()
-        for width in range(1280, 296, -4):
+        for width in range(1280, 148, -4):  # (the whole times row is its room)
             t.setGeometry(0, 0, width, round(width * 9 / 16))
             t.update_timeline(dict(slower, nudge=0.95), [])
             variants = t._indicator_variants()
@@ -1358,11 +1357,9 @@ class SmallWidthLayoutTests(unittest.TestCase):
             def needs(head, tail):
                 return t._indicator_bare(un, head) + fm.horizontalAdvance(tail)
 
-            # In the times row under the bar, after the text at its left (no scale chip here).
-            left = QFontMetricsF(t._times_font(un)).horizontalAdvance(
-                re.sub(r"\d", "0", t.texts()[0])  # (its widest reading's room)
-            )
-            room = layout["times"].width() - left - un.px(1.5)
+            # The whole times row under the bar (no scale chip here): the text at its left
+            # gives way first.
+            room = layout["times"].width()
             self.assertAlmostEqual(box.right(), layout["times"].right(), delta=0.01)
             head, tail, _ = t._indicator_fit(un, box.width() + 0.01)
             with self.subTest(width=width):
