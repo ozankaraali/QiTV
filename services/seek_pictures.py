@@ -1,0 +1,158 @@
+"""Pictures of the segments QiTV holds, for the seek bar's card (Task 8).
+
+The helper process holds a live channel's segments; its loopback server hands a session's
+segments from one seq on (`side`: a reader that never moves what a server part fetches). A
+picture is made on one worker thread: the segment's first bytes are read from that URL (never
+the ring's files: on Windows an open handle there would break the helper's eviction), written
+to the worker's own file, and one frame of it is decoded by libVLC (muted, no window). The
+newest CACHE_PICTURES images stay; a segment that gave none (gone from the ring) is not asked
+again this run. The GUI thread never blocks: `picture` answers from the cache and queues.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+import logging
+import os
+import threading
+import time
+from typing import Callable, Optional
+import urllib.request
+
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QImage
+
+from services import recording_thumbs
+
+logger = logging.getLogger(__name__)
+
+CACHE_PICTURES = 32
+READ_BYTES = 3 * 1024 * 1024  # a segment's start is enough for its first frame
+READ_S = 1.5
+CONNECT_S = 2.0
+GRAB_S = 3.0
+FILE = "segment.ts"
+_CHUNK = 64 * 1024
+
+
+def fetch_segment(url: str) -> Optional[bytes]:
+    """The start of the stream at the loopback `url`: at most READ_BYTES, or READ_S seconds
+    of reading, then the connection closes (the server streams on for ever). None on any
+    error (a 404 is a segment gone from the ring)."""
+    try:
+        end = time.monotonic() + READ_S
+        data = bytearray()
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=CONNECT_S) as response:
+            while len(data) < READ_BYTES and time.monotonic() < end:
+                chunk = response.read1(_CHUNK) if hasattr(response, "read1") else b""
+                if not chunk:
+                    break
+                data += chunk
+        return bytes(data) if data else None
+    except Exception as error:  # no message: it could hold the address
+        logger.debug("A segment could not be read: %s", type(error).__name__)
+        return None
+
+
+def grab_segment(path: str) -> Optional[QImage]:
+    """A frame of the segment file at `path`."""
+    return recording_thumbs.grab_frame(path, 0.0, timeout_s=GRAB_S)
+
+
+class SeekPictures(QObject):
+    ready = Signal()  # a picture was made (the card asks again)
+
+    _made = Signal(object, object)  # (key, QImage or None), from the worker
+
+    def __init__(
+        self,
+        folder: str,
+        fetch: Callable[[str], Optional[bytes]] = fetch_segment,
+        grab: Callable[[str], Optional[QImage]] = grab_segment,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._folder = folder
+        self._fetch = fetch
+        self._grab = grab
+        self._cache: "OrderedDict[tuple, QImage]" = OrderedDict()
+        self._asked: set[tuple] = set()  # queued, made or failed this run
+        self._lock = threading.Lock()
+        self._waiting: Optional[tuple[tuple, str]] = None  # the one job that waits
+        self._wake = threading.Event()
+        self._closed = False
+        self._worker: Optional[threading.Thread] = None
+        self._made.connect(self._on_made)
+
+    def picture(self, key: tuple, url: str, fetch: bool) -> Optional[QImage]:
+        """The cached image of segment `key`, else None; with `fetch`, it is made (one job
+        waits at most, a newer replaces it; one that failed is not asked again)."""
+        image = self._cache.get(key)
+        if image is not None:
+            self._cache.move_to_end(key)
+            return image
+        if fetch and not self._closed and url:
+            with self._lock:
+                if key in self._asked:
+                    return None
+                if self._waiting is not None:
+                    self._asked.discard(self._waiting[0])  # replaced: may be asked later
+                self._asked.add(key)
+                self._waiting = (key, url)
+            self._wake.set()
+            self._start()
+        return None
+
+    def close(self) -> None:
+        """Nothing more is made; the worker stops within recording_thumbs.QUIT_WAIT_S."""
+        self._closed = True
+        self._wake.set()
+        worker = self._worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(recording_thumbs.QUIT_WAIT_S)
+
+    def _start(self) -> None:
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._work, name="seek-pictures", daemon=True)
+            self._worker.start()
+
+    def _on_made(self, key: object, image: object) -> None:
+        if not isinstance(image, QImage) or image.isNull() or self._closed:
+            return
+        self._cache[key] = image  # type: ignore[index]
+        while len(self._cache) > CACHE_PICTURES:
+            old, _ = self._cache.popitem(last=False)
+            with self._lock:
+                self._asked.discard(old)  # gone from the cache: may be made again
+        self.ready.emit()
+
+    # ---- the worker ---------------------------------------------------------------------
+
+    def _work(self) -> None:
+        while not self._closed:
+            self._wake.wait()
+            self._wake.clear()
+            while not self._closed:
+                with self._lock:
+                    job, self._waiting = self._waiting, None
+                if job is None:
+                    break
+                key, url = job
+                image = self._make(url)
+                if image is not None and not self._closed:
+                    self._made.emit(key, image)
+
+    def _make(self, url: str) -> Optional[QImage]:
+        try:
+            data = self._fetch(url)
+            if not data or self._closed:
+                return None
+            os.makedirs(self._folder, exist_ok=True)
+            path = os.path.join(self._folder, FILE)
+            with open(path, "wb") as handle:
+                handle.write(data)
+            image = self._grab(path)
+            return None if image is None or image.isNull() else image
+        except Exception as error:  # a picture is a nicety: none, quietly
+            logger.info("A seek picture could not be made: %s", type(error).__name__)
+            return None

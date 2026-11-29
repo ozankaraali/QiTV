@@ -95,6 +95,6 @@ def loads(raw: bytes | str) -> Any:
         refused = error
     try:
         value = json.loads(raw)
-    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+    except ValueError, RecursionError:  # UnicodeDecodeError is a ValueError
         raise refused from None
     return mended(value)

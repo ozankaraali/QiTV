@@ -11436,3 +11436,71 @@ class ComeBackTests(LiveSessionCase):
                 self.drop(feed, 8.0 if paused else 2.0)
                 feed.run(10.0)
                 self.assertEqual(len(self.playback.plays), plays)
+
+
+class PictureSourceTests(LiveSessionCase):
+    """Task 8: what the bar's card draws its picture from: the closed segment QiTV holds at a
+    moment (memory only), named by its helper session and seq, read on the side URL."""
+
+    SPANS = ServerWindowTests.SPANS
+    playing = ServerWindowTests.playing
+    in_part = ServerWindowTests.in_part
+
+    def held(self, spans, **kwargs):
+        sid = self.start()
+        self.engine.buffer(sid, spans, hls=True, parts=[[0, 0.0, 10_000.0]], **kwargs)
+        self.engine.sessionReady.emit(sid)
+        return sid
+
+    def test_picture_source_names_the_held_segment(self):
+        sid = self.held([Span(6, 98.0, 100.0, False), Span(7, 100.0, 102.0, False)])
+        self.assertEqual(
+            self.live.picture_source(101.0),
+            ((sid, 7), self.engine.stream_url(sid, 7, side=True)),
+        )
+
+    def test_picture_source_steps_back_to_a_keyframe_segment(self):
+        sid = self.held(
+            [
+                Span(6, 98.0, 101.0, False, start_quality="none"),
+                Span(7, 101.0, 102.0, False, start_quality="key"),
+                Span(8, 102.0, 104.0, False, start_quality="none"),
+            ]
+        )
+        self.assertEqual(self.live.picture_source(103.0)[0], (sid, 7))
+
+    def test_picture_source_gives_up_past_the_step_back_limit(self):
+        self.held(
+            [
+                Span(0, 0.0, 2.0, False, start_quality="open"),
+                Span(1, 2.0, 30.0, False, start_quality="none"),
+                Span(2, 30.0, 40.0, False, start_quality="none"),
+            ]
+        )
+        self.assertIsNone(self.live.picture_source(35.0))  # seq 0 is 30 s before seq 2
+        self.assertEqual(self.live.picture_source(1.0)[0][1], 0)
+
+    def test_picture_source_is_none_outside_what_is_held(self):
+        sid = self.held([Span(7, 100.0, 102.0, False)])
+        self.assertIsNone(self.live.picture_source(99.0))
+        self.assertIsNone(self.live.picture_source(102.5))  # the open segment: not closed yet
+        self.assertIsNotNone(self.live.picture_source(100.0))
+        self.assertTrue(sid)
+
+    def test_picture_source_is_none_in_the_server_window_without_a_part(self):
+        self.playing(86400.0)
+        self.assertIsNone(self.live.picture_source(-300.0))
+
+    def test_picture_source_is_none_without_video(self):
+        self.held([Span(7, 100.0, 102.0, False)], video=False)
+        self.assertIsNone(self.live.picture_source(101.0))
+
+    def test_picture_source_names_the_part_that_holds_it(self):
+        sid, part = self.in_part(-300.0)
+        self.assertEqual(
+            self.live.picture_source(-297.0),
+            ((part, 0), self.engine.stream_url(part, 0, side=True)),
+        )
+        self.assertEqual(self.live.picture_source(-293.0)[0], (part, 1))
+        self.assertEqual(self.live.picture_source(30.0)[0], (sid, 5))  # the ring's own
+        self.assertIsNone(self.live.picture_source(-200.0))  # neither holds it
