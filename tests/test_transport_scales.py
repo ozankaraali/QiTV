@@ -676,9 +676,31 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(t.controls_top(), top)
         self.assertEqual(t.seek_rect(), line)
 
-    def test_the_mirror_draws_the_strip_only_as_its_default(self):
-        # The small windows show the default scale: the strip only on a short timeline,
-        # where All is the only scale.
+    def test_all_alone_keeps_the_line_and_a_click_goes_to_the_point(self):
+        # A short timeline with a guide, one programme spanning it: All is the only scale and
+        # no chip shows, so no zoom-out was chosen: the line with the clock's round times.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "Tides")
+        t.update_timeline(timeline(), [], [Span(-600.0, 5_000.0, "Tides")])  # 58 min
+        self.assertEqual(t.scales(), ())
+        self.assertIs(t.scale(), Scale.ALL)
+        self.assertEqual(t.blocks(), [])
+        self.assertIsNone(t.watched_block())
+        seek = t.seek_rect()
+        self.assertEqual(seek.height(), ui_units(1280).px(1.9))  # the line's
+        labels = [label for _x, label, _box in t.tick_marks()]
+        self.assertEqual(labels, ["18:45", "19:00", "19:15", "19:30"])
+        to = QSignalSpy(t.seekToRequested)
+        x = seek.x() + seek.width() * 2 / 3
+        QTest.mouseClick(
+            t, Qt.LeftButton, Qt.NoModifier, QPoint(round(x), round(seek.center().y()))
+        )
+        self.assertEqual(to.count(), 1)  # the point, not the programme's start
+        self.assertAlmostEqual(to.at(0)[0], 3_480.0 * 2 / 3, delta=2 * 3_480.0 / seek.width())
+
+    def test_the_small_windows_keep_the_line(self):
+        # The mirror in the mini window mode has no chip: the line, whether the main window
+        # chose All or All is the only scale.
         t = self.make()
         t.show_timeshift("Harbour TV", "Tides")
         mirror = self.make(480, 270)
@@ -689,14 +711,13 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(len(t.blocks()), 3)
         self.assertIs(mirror.scale(), Scale.PROGRAMME)
         self.assertEqual(mirror.blocks(), [])
-        short = [Span(-600.0, 1_000.0, "Morning Quay"), Span(1_000.0, 7_000.0, "Tides")]
-        t.update_timeline(timeline(), [], short)  # 58 min: All alone
+        t.update_timeline(timeline(), [], [Span(-600.0, 5_000.0, "Tides")])  # All alone
         for each in (t, mirror):
-            self.assertEqual(each.scales(), ())
-            self.assertIs(each.scale(), Scale.ALL)
-            self.assertEqual([s for _r, s in each.blocks()], short)
-            self.assertEqual(each.watched_block(), short[1])
-            self.assertFalse(each.grab().isNull())
+            with self.subTest(mirror=each is mirror):
+                self.assertEqual(each.scales(), ())
+                self.assertIs(each.scale(), Scale.ALL)
+                self.assertEqual(each.blocks(), [])
+                self.assertFalse(each.grab().isNull())
 
 
 if __name__ == "__main__":

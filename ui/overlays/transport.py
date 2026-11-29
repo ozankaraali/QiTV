@@ -84,12 +84,13 @@ in picture's controls; and a bar under 560 px), and their bar shows the default 
 choice waits). The programme's part past live is drawn faint, and
 a click or a drag there goes no further than live; under the bar its left end reads the
 programme's start and name, the 3 h's its start, All's as before. Its ticks are the programmes
-starting inside what it spans, else round times of the clock ("17:30"). All with a guide (the
-approved mockup's Day frame) is a taller strip of the guide's programmes as blocks (`blocks`),
-named inside where they fit, the one playing in the accent and outlined, the plain line where
-the guide has none, QiTV's own buffer a band under them, the knob an upright bar, the clock's
-round times above it; a click on a block plays it from its start (from what the bar reaches
-of it), a drag goes to the point, a press on the knob holds it. A drag keeps what the
+starting inside what it spans, else round times of the clock ("17:30"). All chosen on the
+chip with a guide (the approved mockup's Day frame; All alone, a short timeline, and the small
+windows without the chip keep the line) is a taller strip of the guide's programmes as blocks
+(`blocks`), named inside where they fit, the one playing in the accent and outlined, the plain
+line where the guide has none, QiTV's own buffer a band under them, the knob an upright bar,
+the clock's round times above it; a click on a block plays it from its start (from what the
+bar reaches of it), a drag goes to the point, a press on the knob holds it. A drag keeps what the
 bar spans, and so does a pause while the position stays (a seek or a step while paused moves
 it); another channel starts at the default scale.
 Audio (Plan 4, `show_audio`): over the audio screen (ui/overlays/audio_screen.py) it is the
@@ -1749,8 +1750,8 @@ class Transport(Overlay):
             self._grid_restorable,
             offered,  # the scale chip's segments
             bool(self._spans),  # (and the room it keeps)
-            self._scale.shown_for(offered),  # the chosen scale: All with a guide on the
-            self._guide_on_bar(),  # timeline is the strip, taller than the line (`_strip_for`)
+            self._scale.shown_for(offered),  # the chosen scale: All chosen with a guide on
+            self._guide_on_bar(),  # the timeline is the strip, taller (`_strip_for`)
             self._mini,  # (none in the mini window)
         )
 
@@ -1848,16 +1849,16 @@ class Transport(Overlay):
         )
 
     def _strip_for(self, chip: bool) -> bool:
-        """The bar is All's strip of the guide's programmes (`blocks`): a time-shifted channel's
-        timeline in All, with a guide over it. `chip`: the scale chip shows (the chosen scale
-        shows), else the default one does (a mirror, the mini player, a narrow bar: All with a
-        guide only on a short timeline). Pure: the layout asks it before the bar's frame (which
-        reads the layout) can be taken."""
+        """The bar is All's strip of the guide's programmes (`blocks`): All chosen on the chip
+        (`chip`: it shows) as the zoom-out, on a time-shifted channel's timeline with a guide
+        over it. All alone (no chip: a short timeline) and the small windows without the chip
+        (a mirror, the mini player, a narrow bar) keep the line: a click there goes to the
+        point. Pure: the layout asks it before the bar's frame (which reads the layout) can be
+        taken."""
         tl = self._timeline
-        if not self._timeshift or self._audio or tl is None or tl.end <= tl.start:
+        if not chip or not self._timeshift or self._audio or tl is None or tl.end <= tl.start:
             return False
-        shown = self._scale.shown_for(self._offered(), default=not chip)
-        return shown is Scale.ALL and self._guide_on_bar()
+        return self._scale.shown_for(self._offered()) is Scale.ALL and self._guide_on_bar()
 
     def _strip(self) -> bool:
         """The bar is All's strip of the guide's programmes now (as laid out)."""
