@@ -114,10 +114,29 @@ class StreamQuestionTests(unittest.TestCase):
         self.assertEqual(self.ran, ["second"])
 
 
+class Card(QObject):
+    """The TV's question card: what it was asked."""
+
+    answered = Signal(bool)
+
+    def __init__(self):
+        super().__init__()
+        self.asked = []
+
+    def ask(self, text, yes, no):
+        self.asked.append(text)
+
+    def isVisible(self):
+        return False
+
+    def hide(self):
+        pass
+
+
 class QuitQuestionTests(unittest.TestCase):
     """Quitting while channels record: asked once (2.16: on the phone whose Quit QiTV it is);
-    Quit stops the players, and the close it runs asks nothing again, though a recording on
-    schedule records on until QiTV goes."""
+    Quit stops the players, and the close it runs asks nothing again (not on the TV's card
+    either), though a recording on schedule records on until QiTV goes."""
 
     @classmethod
     def setUpClass(cls):
@@ -127,6 +146,7 @@ class QuitQuestionTests(unittest.TestCase):
         self.player = Recording("rec1", "One")
         self.scheduled = stream_question.ScheduledRecording("sched", {"name": "Two"}, 1.0)
         self.stopped, self.asked, self.closes = [], [], []
+        self.card = Card()
 
         def stop(slot, replaced):
             slot.on = False
@@ -136,7 +156,7 @@ class QuitQuestionTests(unittest.TestCase):
             budget=Budget({}),
             recordings=lambda: [r for r in (self.player,) if r.on] + [self.scheduled],
             large=lambda: None,
-            card=lambda: None,
+            card=lambda: self.card,
             stop=stop,
             closed=lambda: False,
         )
@@ -153,14 +173,21 @@ class QuitQuestionTests(unittest.TestCase):
         self.assertEqual(phone, "s8")
         self.assertIn("recording", text)
         self.assertEqual((yes, no), ("Quit", "Keep recording"))
-        self.assertEqual((self.stopped, self.closes), ([], []))
+        self.assertEqual((self.stopped, self.closes, self.card.asked), ([], [], []))
 
     def test_quit_stops_the_players_and_closes_without_asking_again(self):
         self.assertTrue(self.question.quit(self.close, ask_on="s8"))
         self.question.answer(True)
         self.assertEqual(self.stopped, [("rec1", True)])  # (the scheduler stops its own)
         self.assertEqual(self.closes, ["closed"])
-        self.assertEqual(len(self.asked), 1)  # the one on schedule: not asked about again
+        # the one on schedule: not asked about again, on the phone nor on the TV's card
+        self.assertEqual((len(self.asked), self.card.asked), (1, []))
+
+    def test_the_tvs_own_quit_asks_once_too(self):
+        self.close()
+        self.assertEqual(len(self.card.asked), 1)
+        self.card.answered.emit(True)
+        self.assertEqual((self.closes, len(self.card.asked)), (["closed"], 1))
 
     def test_keep_recording_keeps_qitv_open(self):
         self.assertTrue(self.question.quit(self.close, ask_on="s8"))
