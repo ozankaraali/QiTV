@@ -8,12 +8,13 @@ import threading
 import time
 import unittest
 from unittest import mock
+import urllib.error
 
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QImage
 
 from services import recording_thumbs, seek_pictures
-from services.seek_pictures import SeekPictures
+from services.seek_pictures import SeekPictures, SegmentGone
 
 app = QCoreApplication.instance() or QCoreApplication([])
 
@@ -35,7 +36,7 @@ def wait_for(check, seconds=3.0):
 
 
 class SeekPicturesTests(unittest.TestCase):
-    def make(self, fetch=None, grab=None):
+    def make(self, fetch=None, grab=None, clock=None):
         self.fetches, self.grabs = [], []
 
         def default_fetch(url, *_):
@@ -47,7 +48,8 @@ class SeekPicturesTests(unittest.TestCase):
             return image()
 
         folder = tempfile.mkdtemp()
-        pictures = SeekPictures(folder, fetch or default_fetch, grab or default_grab)
+        kwargs = {"clock": clock} if clock is not None else {}
+        pictures = SeekPictures(folder, fetch or default_fetch, grab or default_grab, **kwargs)
         self.readies = []
         pictures.ready.connect(lambda: self.readies.append(True))
         self.addCleanup(pictures.close)
@@ -92,12 +94,13 @@ class SeekPicturesTests(unittest.TestCase):
 
     def test_an_evicted_segment_gives_no_picture_once(self):
         calls = []
+        now = [100.0]
 
         def fetch(url, *_):
             calls.append(url)
-            return None  # 404: gone from the ring
+            raise SegmentGone()  # 404: gone from the ring
 
-        pictures = self.make(fetch=fetch)
+        pictures = self.make(fetch=fetch, clock=lambda: now[0])
         k = ("s", 4)
         with self.assertNoLogs(seek_pictures.logger, level=logging.WARNING):
             self.assertIsNone(pictures.picture(k, "u4", True))
@@ -105,8 +108,35 @@ class SeekPicturesTests(unittest.TestCase):
             time.sleep(0.2)
             app.processEvents()
             self.assertIsNone(pictures.picture(k, "u4", True))
+            now[0] += seek_pictures.RETRY_S + 1.0  # (even much later)
+            self.assertIsNone(pictures.picture(k, "u4", True))
             time.sleep(0.2)
         self.assertEqual(calls, ["u4"])
+        self.assertEqual(self.readies, [])
+
+    def test_a_segment_that_gave_nothing_is_asked_again_after_a_while(self):
+        # A read that timed out before any byte, or the server busy: nothing for now. It is
+        # not asked again at once (the card asks as the bar slides), but after RETRY_S.
+        calls = []
+        now = [100.0]
+
+        def fetch(url, *_):
+            calls.append(url)
+            return None
+
+        pictures = self.make(fetch=fetch, clock=lambda: now[0])
+        k = ("s", 5)
+        self.assertIsNone(pictures.picture(k, "u5", True))
+        self.assertTrue(wait_for(lambda: k in pictures._again))
+        self.assertIsNone(pictures.picture(k, "u5", True))
+        now[0] += seek_pictures.RETRY_S - 1.0
+        self.assertIsNone(pictures.picture(k, "u5", True))
+        time.sleep(0.2)
+        self.assertEqual(calls, ["u5"])
+        now[0] += 2.0
+        self.assertIsNone(pictures.picture(k, "u5", True))
+        self.assertTrue(wait_for(lambda: len(calls) == 2))
+        self.assertEqual(calls, ["u5", "u5"])
         self.assertEqual(self.readies, [])
 
     def test_the_cache_keeps_the_newest_images(self):
@@ -180,8 +210,53 @@ class FetchTests(unittest.TestCase):
         began = time.monotonic()
         with mock.patch.object(seek_pictures.urllib.request, "urlopen", lambda *a, **k: Slow()):
             data = seek_pictures.fetch_segment("http://127.0.0.1:9/x.ts")
-        self.assertLess(time.monotonic() - began, seek_pictures.READ_S + 0.5)
+        margin = seek_pictures.READ_S + seek_pictures.READ_TIMEOUT_S + 0.5
+        self.assertLess(time.monotonic() - began, margin)
         self.assertTrue(data)
+
+    def stream(self, *reads):
+        """A response whose read1() gives each of `reads` in turn (an exception is raised)."""
+
+        class Stream:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read1(self, _n, _reads=list(reads)):
+                item = _reads.pop(0) if _reads else b""
+                if isinstance(item, BaseException):
+                    raise item
+                return item
+
+        return Stream()
+
+    def test_a_read_that_times_out_keeps_what_came(self):
+        # At the ring's newest end the side stream waits for the next segment: the read times
+        # out after the segment's bytes, and those bytes are the picture's.
+        response = self.stream(b"seg", b"ment", TimeoutError())
+        with mock.patch.object(seek_pictures.urllib.request, "urlopen", lambda *a, **k: response):
+            self.assertEqual(seek_pictures.fetch_segment("http://127.0.0.1:9/x.ts"), b"segment")
+
+    def test_a_read_that_times_out_before_any_byte_gives_none(self):
+        response = self.stream(TimeoutError())
+        with mock.patch.object(seek_pictures.urllib.request, "urlopen", lambda *a, **k: response):
+            self.assertIsNone(seek_pictures.fetch_segment("http://127.0.0.1:9/x.ts"))
+
+    def test_a_404_says_the_segment_is_gone_and_a_503_gives_none(self):
+        def refused(code):
+            def urlopen(request, timeout=None):
+                raise urllib.error.HTTPError(request.full_url, code, "no", {}, None)
+
+            return urlopen
+
+        url = "http://127.0.0.1:9/x.ts"
+        with mock.patch.object(seek_pictures.urllib.request, "urlopen", refused(404)):
+            with self.assertRaises(SegmentGone):
+                seek_pictures.fetch_segment(url)
+        with mock.patch.object(seek_pictures.urllib.request, "urlopen", refused(503)):
+            self.assertIsNone(seek_pictures.fetch_segment(url))
 
     def test_the_read_timeout_is_short(self):
         seen = {}

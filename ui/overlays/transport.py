@@ -100,15 +100,16 @@ short of the programme's start (a clean start in the one before): told the point
 Hovering the time-shift bar (its press area: never the times row, the chip or the buttons), or
 dragging on it, shows a card over the point (the approved mockup's, `hover_card`): the moment's
 picture where the source has one at hand (`set_picture_source`; once the pointer rested
-`PICTURE_REST_MS` on the bar, it is asked to make that second's, and resting on, each new second
-a sliding bar brings under it; `picture_ready` shows it), its time in bold, where it comes from
-("in your buffer", "from the channel's server", "from the provider's archive") and the guide's
-programme there; over a block of All's strip, the block's name, its times and that a click plays
-it from its start (the block lighter). QiTV's own words are never cut short (in a small window
-they widen it). The knob's bubble gives way to it. It is painted with the bottom band (a move
-lays nothing out again), and while it shows the host's mask reaches as high as the tallest card
-(`mask_region`) and a picture in picture does not cut it (`hole_claims`). It goes as the pointer
-leaves, at a press off the bar, and with the bar.
+`PICTURE_REST_MS` on the bar, it is asked to make that second's, and resting on, as a sliding bar
+brings a second further than `PICTURE_NEAR_S` from it under the pointer, that one's, for
+`PICTURE_REST_S` (the last asked stands in while that near); `picture_ready` shows it), its time
+in bold, where it comes from ("in your buffer", "from the channel's server", "from the
+provider's archive") and the guide's programme there; over a block of All's strip, the block's
+name, its times and that a click plays it from its start (the block lighter). QiTV's own words
+are never cut short (in a small window they widen it). The knob's bubble gives way to it. It is
+painted with the bottom band (a move lays nothing out again), and while it shows the host's mask
+reaches as high as the tallest card (`mask_region`) and a picture in picture does not cut it
+(`hole_claims`). It goes as the pointer leaves, at a press off the bar, and with the bar.
 Audio (Plan 4, `show_audio`): over the audio screen (ui/overlays/audio_screen.py) it is the
 screen's dock, as the approved mockup draws it, in the screen's unit: the scrub across the whole
 width (the time played at its left, the song's length at its right), then shuffle, the previous
@@ -228,6 +229,12 @@ _CLICK_SLOP_U = 0.6
 # and where it comes from this far apart on one line; its pin down to the bar (2 px wide) this
 # tall and this far under the card, its foot this far over the line (over All's strip).
 PICTURE_REST_MS = 150  # resting this long on the bar, the card asks for its moment's picture
+# Resting on while the bar slides under the pointer (it trails live): the picture asked for last
+# stands in while its second is this near the card's (a picture is a segment's, a few seconds),
+# and a second further away is asked for, until the rest is this old (a move rests anew): each
+# picture is a segment read and a frame decoded.
+PICTURE_NEAR_S = 10.0
+PICTURE_REST_S = 120.0
 _CARD_PICTURE_U = (14.6, 8.2)
 _CARD_PAD_U = 0.5
 _CARD_RADIUS_U = 0.65
@@ -753,7 +760,8 @@ class Transport(Overlay):
         now: Callable[[], datetime] = _local_now,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """`clock`: what a recording's start (`set_recording`) is measured on."""
+        """`clock`: what a recording's start (`set_recording`) and a rest on the bar
+        (`PICTURE_REST_S`) are measured on."""
         super().__init__(parent)
         self._mirrors: list[Transport] = []  # what shows what this one does (`add_mirror`)
         self._told: dict[str, tuple[int, tuple, dict]] = {}  # each mirrored setter's last call
@@ -761,6 +769,7 @@ class Transport(Overlay):
         self.setAttribute(Qt.WA_NoSystemBackground, True)
         self._now = now
         self._rec_clock = clock
+        self._rest_clock = clock
         self._rec_since: Optional[float] = None  # recording since (the clock's), else None
         self._rec_timer = QTimer(self)  # the REC chip counts the seconds while shown
         self._rec_timer.setInterval(1000)
@@ -835,9 +844,11 @@ class Transport(Overlay):
         self._card_drawn = QRectF()
         self._card_seen: Optional[tuple] = None
         self._lifted = False
-        # Resting on the bar, the whole second its picture was asked to be made for (None: the
-        # pointer moved since, or has not rested): a bar sliding under it asks for the next.
-        self._fetched: Optional[int] = None
+        # Resting on the bar, the second its picture was last asked to be made for (None: the
+        # pointer moved since, or has not rested), and when the rest began (`_rest_clock`): a
+        # bar sliding under it asks again past PICTURE_NEAR_S, for PICTURE_REST_S.
+        self._fetched: Optional[float] = None
+        self._rest_since = 0.0
         self._rest = QTimer(self)  # the pointer rests on the bar: the picture is asked for
         self._rest.setSingleShot(True)
         self._rest.setInterval(PICTURE_REST_MS)
@@ -2806,11 +2817,7 @@ class Transport(Overlay):
         pad, gap = float(un.px(_CARD_PAD_U)), float(un.px(_CARD_GAP_U))
         bold, plain = self._card_fonts(un)
         fb, fp = QFontMetricsF(bold), QFontMetricsF(plain)
-        image = None
-        if span is None and self._source is not None:
-            image = self._source(card.t, False)  # (only what is at hand: painting fetches none)
-            if image is not None and image.isNull():
-                image = None
+        image = self._picture_at_hand(card.t) if span is None else None
         rows: list[list[tuple[str, bool, bool]]]  # each row's (text, bold, muted)
         if span is not None:
             rows = [[(card.title, True, False)], [(card.time, False, False)]]
@@ -2914,16 +2921,34 @@ class Transport(Overlay):
         """The card may have moved, changed or gone (the pointer, a press, the bar, a picture
         at hand): it is repainted with the bottom band, where it was and where it is, never
         the whole overlay (nothing is laid out again); the host's mask reaches over it while
-        it shows. Once the pointer rested, a moment that changed under it (the bar slid, the
-        scale changed) has its picture asked for too. Returns it."""
+        it shows. Once the pointer rested, a moment that moved under it (the bar slid, the
+        scale changed) more than PICTURE_NEAR_S from the second asked last has its picture
+        asked for too, for PICTURE_REST_S into the rest. Returns it."""
         card = self._card()
         if self.isVisible() and self._card_look(card) != self._card_seen:
             self._repaint_band(card)
         self._lift(card is not None)
-        if self._fetched is not None and self._drag is None and card is not None:
-            if card.span is None and math.floor(card.card.t) != self._fetched:
-                self._fetch(card.card.t)
+        asked = self._fetched
+        if asked is not None and self._drag is None and card is not None and card.span is None:
+            t = card.card.t
+            resting = self._rest_clock() - self._rest_since < PICTURE_REST_S
+            if resting and abs(t - asked) > PICTURE_NEAR_S:
+                self._fetch(t)
         return card
+
+    def _picture_at_hand(self, t: float) -> Optional[QImage]:
+        """The picture the source has at hand for second `t` (painting fetches none), else,
+        resting on, the one asked for last while its second is within PICTURE_NEAR_S of `t`
+        (a sliding bar's next segment is not asked for each time)."""
+        source = self._source
+        if source is None:
+            return None
+        image = source(t, False)
+        asked = self._fetched
+        if (image is None or image.isNull()) and asked is not None:
+            if abs(t - asked) <= PICTURE_NEAR_S:
+                image = source(asked, False)
+        return None if image is None or image.isNull() else image
 
     def _lift(self, on: bool) -> None:
         """The host's mask takes in the card's reach (`mask_region`) while it shows: told as it
@@ -2937,15 +2962,17 @@ class Transport(Overlay):
 
     def _rested(self) -> None:
         """The pointer rested on the bar: the source may make the picture of its second (once;
-        resting on, each new second the bar slides under it; the next move waits again)."""
+        resting on, a second the bar slides under it past PICTURE_NEAR_S, for PICTURE_REST_S;
+        the next move waits again)."""
         what = self._card_what()
         if what is not None and what[1] is None:
+            self._rest_since = self._rest_clock()
             self._fetch(what[0].t)
 
     def _fetch(self, t: float) -> None:
         """Ask the source to make the picture of second `t` (it keeps one per segment)."""
         if self._source is not None:
-            self._fetched = math.floor(t)
+            self._fetched = t
             self._source(t, True)
 
     # ---- painting -----------------------------------------------------------------------------

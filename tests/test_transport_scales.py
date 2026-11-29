@@ -3,6 +3,7 @@ picked on the chip under the bar or with Z."""
 
 from datetime import timedelta
 import json
+import math
 import os
 from pathlib import Path
 import unittest
@@ -19,7 +20,14 @@ from timer_fixtures import elapse
 
 from ui.overlays.painting import ui_units
 from ui.overlays.seek_scale import Scale, Span
-from ui.overlays.transport import GAP_PX, PICTURE_REST_MS, HoverCard, Transport
+from ui.overlays.transport import (
+    GAP_PX,
+    PICTURE_NEAR_S,
+    PICTURE_REST_MS,
+    PICTURE_REST_S,
+    HoverCard,
+    Transport,
+)
 from ui.theme import PALETTE
 
 DAY = 86_400.0  # a channel's 24 h server window, its live edge at DAY (19:42)
@@ -1293,34 +1301,81 @@ class ScaleTests(unittest.TestCase):
         self.assertFalse(t.mask_region().contains(QPoint(640, round(card.top()) + 2)))
 
     def test_a_resting_pointer_asks_again_as_the_bar_slides(self):
-        # The 3 h bar trails live: the second under a resting pointer moves on with it, and a
-        # picture is per segment, so each new second is asked for (the source keeps one each).
+        # The 3 h bar trails live: the second under a resting pointer moves on with it. The
+        # picture asked last stands in while its second is within 10 s of the card's; further
+        # on, the card's own second is asked for.
         t = self.make()
         t.show_timeshift("Harbour TV", "")
         t.update_timeline(live_day(), [])
         self.assertIs(t.scale(), Scale.HOURS)
-        calls: list = []
+        asked: list = []
+        picture = solid(16, 9)
 
         def source(second, fetch):
-            calls.append((second, fetch))
-            return solid(16, 9)
+            if fetch:
+                asked.append(second)
+            return picture if asked and second == asked[0] else None  # the first one's only
 
         t.set_picture_source(source)
         hover(t, self.on_bar(t, DAY - 1_800.0))
         elapse(PICTURE_REST_MS + 50)
         first = t.hover_card().t
-        self.assertEqual([s for s, fetch in calls if fetch], [first])
-        t.update_timeline(live_day(10.0), [])  # ten seconds on, the pointer still
+        self.assertEqual(asked, [first])
+        self.assertIs(t._card().image, picture)
+        t.update_timeline(live_day(5.0), [])  # five seconds on, the pointer still
+        self.assertAlmostEqual(t.hover_card().t, first + 5.0, delta=0.01)
+        self.assertEqual(asked, [first])
+        self.assertIs(t._card().image, picture)  # the picture at hand stands in
+        t.update_timeline(live_day(11.0), [])  # eleven: the card's own second is asked for
         second = t.hover_card().t
-        self.assertAlmostEqual(second, first + 10.0, delta=0.01)
-        self.assertEqual([s for s, fetch in calls if fetch], [first, second])
-        t.update_timeline(live_day(10.0), [])  # the same second: nothing more
-        self.assertEqual(len([1 for _s, fetch in calls if fetch]), 2)
+        self.assertAlmostEqual(second, first + 11.0, delta=0.01)
+        self.assertEqual(asked, [first, second])
+        self.assertIsNone(t._card().image)  # (not made yet, and the first is too far)
+        t.update_timeline(live_day(11.0), [])  # the same second: nothing more
+        self.assertEqual(asked, [first, second])
         hover(t, self.on_bar(t, DAY - 1_200.0))  # a move: it waits to rest again
-        t.update_timeline(live_day(20.0), [])
-        self.assertEqual(len([1 for _s, fetch in calls if fetch]), 2)
+        t.update_timeline(live_day(30.0), [])
+        self.assertEqual(len(asked), 2)
         elapse(PICTURE_REST_MS + 50)
-        self.assertEqual([s for s, fetch in calls if fetch][-1], t.hover_card().t)
+        self.assertEqual(asked[-1], t.hover_card().t)
+
+    def test_a_pointer_resting_on_a_sliding_bar_stops_asking_after_two_minutes(self):
+        # Each picture is a segment read and a frame decoded: resting on a bar that slides for
+        # five minutes asks one at the rest, then one each time the card's second is over 10 s
+        # from the one asked last, for two minutes; a move rests anew.
+        clock = [1_000.0]
+        t = Transport(None, idle_ms=3000, now=lambda: NOW, clock=lambda: clock[0])
+        t.setGeometry(0, 0, 1280, 720)
+        t.show()
+        t.grab()
+        self.addCleanup(t.close)
+        t.show_timeshift("Harbour TV", "")
+        t.update_timeline(live_day(), [])
+        asked: list = []
+
+        def source(second, fetch):
+            if fetch:
+                asked.append(second)
+            return None
+
+        t.set_picture_source(source)
+        hover(t, self.on_bar(t, DAY - 1_800.0))
+        elapse(PICTURE_REST_MS + 50)
+        self.assertEqual(len(asked), 1)
+        for second in range(1, 301):  # five minutes of ticks, a second each
+            clock[0] += 1.0
+            t.update_timeline(live_day(float(second)), [])
+        self.assertGreater(len(asked), 1)  # it asked again as the bar slid ...
+        bound = math.ceil(PICTURE_REST_S / PICTURE_NEAR_S) + 1
+        self.assertLessEqual(len(asked), bound)  # ... and stopped
+        self.assertLess(asked[-1] - asked[0], PICTURE_REST_S + PICTURE_NEAR_S)
+        count = len(asked)
+        hover(t, self.on_bar(t, DAY - 900.0))  # a move: a new rest
+        elapse(PICTURE_REST_MS + 50)
+        self.assertEqual(len(asked), count + 1)
+        clock[0] += 11.0
+        t.update_timeline(live_day(311.0), [])
+        self.assertEqual(len(asked), count + 2)  # and it asks again as the bar slides
 
     def test_no_picture_is_asked_once_the_card_went_before_the_rest(self):
         for end in ("leave", "press", "hide"):
