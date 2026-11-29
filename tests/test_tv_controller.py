@@ -1990,7 +1990,7 @@ class KeyTests(ControllerTestCase):
         self.session.seekable = True
         self.controller.handle(Action.SEEK_FWD)
         self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.session.relative, [10000, -10000])
+        self.assertEqual(self.session.relative, [10000, -15000])
 
     def test_volume_and_mute(self):
         self.controller.handle(Action.VOL_UP)
@@ -3160,7 +3160,7 @@ class TuneFailureAndKeyTests(ControllerTestCase):
         self.session.seekable = True
         self.controller.handle(Action.MEDIA_PREV)
         self.controller.handle(Action.MEDIA_NEXT)
-        self.assertEqual(self.session.relative, [-10_000, 10_000])
+        self.assertEqual(self.session.relative, [-15_000, 10_000])
         self.assertEqual(len(self.catalog.links), 3)
 
     def test_live_link_in_flight_then_vod_plays_only_the_vod(self):
@@ -4239,7 +4239,7 @@ class PipelineControlTests(PipelineCase):
             self.controller.handle(action)
         self.assertEqual(
             self.live.calls[before:],
-            [("seek_relative", -10.0), ("seek_relative", 10.0), ("go_live",), ("toggle_pause",)],
+            [("seek_relative", -15.0), ("seek_relative", 10.0), ("go_live",), ("toggle_pause",)],
         )
         self.assertEqual((self.session.relative, self.session.toggles), ([], 0))
 

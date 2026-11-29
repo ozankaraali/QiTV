@@ -68,7 +68,7 @@ def designed_indicator(t) -> str | None:
     (it is cut). The room is the one the player bar's layout gives it."""
     un = Units(t.width())
     rects = t._layout()
-    left_end = rects["back10"].right() + un.px(1.5)  # ◀10 and its gap, at the live edge
+    left_end = rects["back15"].right() + un.px(1.5)  # ◀15 and its gap, at the live edge
     room = rects["live"].left() - un.px(0.8) - left_end
     fm = QFontMetricsF(t._indicator_font(un))
     for (head, tail), reading in zip(t._indicator_variants(), indicator_variants(t)):

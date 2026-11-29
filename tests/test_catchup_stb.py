@@ -130,7 +130,7 @@ class OfferTests(StbCase):
         state, _ticks = self.transport.named("update_timeline")[-1]
         self.assertNotIn("buffer_start", state)  # no dashed part: nothing could play there
         self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.live.named("seek_relative"), [(-10.0,)])
+        self.assertEqual(self.live.named("seek_relative"), [(-15.0,)])
         self.assertEqual(self.archive_links, [])
         self.assertNotIn((NOT_RECORDED_TEXT, "info"), self.toast.messages())
 
@@ -149,7 +149,7 @@ class OfferTests(StbCase):
         self.assertNotIn("buffer_start", state)
         self.assertEqual(self.controller.archive_days(PLAIN), 0)
         self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.live.named("seek_relative"), [(-10.0,)])
+        self.assertEqual(self.live.named("seek_relative"), [(-15.0,)])
         self.assertEqual(self.archive_links, [])
 
 

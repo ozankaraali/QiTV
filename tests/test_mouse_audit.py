@@ -99,8 +99,8 @@ ON_SCREEN: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ),
     ("player", "Backspace"): (("transport", "previous"),),
     ("player", "Return"): (("picture", "click"),),
-    # Movies and a channel behind live: ◀10 10▶; at a time-shifted channel's live edge: ◀10.
-    ("player", "Left, Right"): (("transport", "back10"), ("transport", "fwd10")),
+    # Movies and a channel behind live: ◀15 10▶; at a time-shifted channel's live edge: ◀10.
+    ("player", "Left, Right"): (("transport", "back15"), ("transport", "fwd10")),
     ("player", "[, ]"): (("transport", "slower"), ("transport", "faster")),  # the speed chip's
     ("player", "Space"): (("transport", "play"),),
     ("player", "X"): (("transport", "stop"),),  # 2.6: ■ beside ▶
@@ -258,7 +258,7 @@ AUDIO_ON_SCREEN: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ("player", "+, -"): (("dock", "level"),),
     ("player", "M"): (("dock", "volume"),),
     ("player", "Tab"): (("dock", "volume"),),
-    ("player", "Left, Right"): (("dock", "seek"),),  # no ◀10 10▶: the scrub reaches any moment
+    ("player", "Left, Right"): (("dock", "seek"),),  # no ◀15 10▶: the scrub reaches any moment
     ("player", "Space"): (("dock", "play"),),
     ("player", "X"): (("more", "stop"),),
     ("player", "J, K"): (("more", "audio"),),  # the Sound panel: its − and +

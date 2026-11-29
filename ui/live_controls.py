@@ -96,7 +96,8 @@ from ui.overlays.transport import NO_RECORDING, NOTHING_PLAYING, Transport
 
 logger = logging.getLogger(__name__)
 
-LIVE_SEEK_S = 10.0  # ←/→ while time-shifting (spec §6.7)
+LIVE_BACK_S = 15.0  # ← while time-shifting (spec §6.7)
+LIVE_FWD_S = 10.0  # → while time-shifting
 # 2.6: the Resume pill shows this long (2.13.3, the owner: "they will know if they want to
 # stay in 10-15 secs"; a minute before)
 BACK_NOTICE_MS = 15_000
@@ -1469,7 +1470,7 @@ class LiveControls(QObject):
     def seek_live(self, back: bool) -> bool:
         """←/→ on a time-shifted channel (or its archive): False when it is not one (the
         caller seeks)."""
-        step = -LIVE_SEEK_S if back else LIVE_SEEK_S
+        step = -LIVE_BACK_S if back else LIVE_FWD_S
         if self.catchup.active():
             self.catchup.seek_relative(step)
             self._show_transport()
@@ -1586,7 +1587,7 @@ class LiveControls(QObject):
         watching = datetime.fromtimestamp(position, timezone.utc)
         programme = self._programme_at(current.item, watching)
         if programme is None:
-            self.catchup.seek_relative(-LIVE_SEEK_S)
+            self.catchup.seek_relative(-LIVE_BACK_S)
         else:
             if (watching - programme.start).total_seconds() < _AT_START_S:
                 earlier = programme.start - timedelta(seconds=1)

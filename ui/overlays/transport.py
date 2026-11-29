@@ -30,7 +30,7 @@ button beside them the Picture panel (ui/picture_controls.py): the controls stay
 shows (`hold`).
 Without a keyboard every key of the player has a control here too: left of the speaker sit
 Search, and on live TV the Library, the guide and the previous channel; a time-shifted channel
-at its live edge has ◀10 beside play; on live TV the channel's name (and logo) shows its info,
+at its live edge has ◀15 beside play; on live TV the channel's name (and logo) shows its info,
 and a star after the name adds or removes it from the favorites. Each names its key when
 hovered. A movie or an episode played from the Library has "‹ Library" at the left of the
 right-hand buttons: back to where it came from, as Esc. 2.9.3: a movie or an episode has a
@@ -39,7 +39,7 @@ remote's TV button does the same. 2.11.2: live TV has a Library button (the clap
 channel bar's) in that very place: the Library at the section used last, as Ctrl/⌘+2.
 The buttons keep their places (2.8.12), so a second click on the same spot does the same thing:
 play comes first in every mode, and what the time-shift bar adds comes after the live edge's
-buttons (▶ ■ ◀10 at the live edge; ▶ ⏮ ◀10 ▶10 +60 ■ behind it: ◀10 stays put, and the
+buttons (▶ ■ ◀15 at the live edge; ▶ ⏮ ◀15 ▶10 +60 ■ behind it: ◀15 stays put, and the
 steps forward lie where the live edge shows only its indicator); the right-hand buttons keep
 one order. A channel that failed to open (`show_failed`) keeps live TV's controls: ▶ tries it
 again, with no LIVE badge, and the record button says nothing plays.
@@ -224,7 +224,7 @@ KEY_HINTS = {
     "play": (N_("Play / pause"), "Space"),  # i18n: tooltip of the play button
     # i18n: tooltip of the stop button (2.6): every picture stops, nothing streams
     "stop": (N_("Stop"), "X"),
-    "back10": (N_("Back 10 seconds"), "Left"),
+    "back15": (N_("Back 15 seconds"), "Left"),
     "fwd10": (N_("Forward 10 seconds"), "Right"),
     "golive": (N_("Go live"), "L"),  # i18n: button: jump to the channel's live point
     "previous": (N_("Previous channel"), "Backspace"),
@@ -276,7 +276,7 @@ _AGAIN = (
     "cast",
     "more",
 )
-_REPEATS = ("back10", "fwd10", "fwd60", "slower", "faster", "prev_track", "next_track")
+_REPEATS = ("back15", "fwd10", "fwd60", "slower", "faster", "prev_track", "next_track")
 # The audio dock's (Plan 4): its buttons take clicks past their icons as the icon buttons do.
 _DOCK_BUTTONS = ("shuffle", "prev_track", "next_track", "repeat", "more", "level")
 # Its sizes are the approved mockup's px at its 920 px wide page (the audio screen's unit).
@@ -1671,10 +1671,10 @@ class Transport(Overlay):
         if self._edge_lag is None and (row is None or self._timeline is None):
             return False  # no indicator (yet): nothing to make room for
         un = ui_units(self.width())
-        live, back = rects.get("live"), rects.get("back10")
+        live, back = rects.get("live"), rects.get("back15")
         if live is None or back is None:
             return True
-        room = live.x() - un.px(0.8) - (back.right() + un.px(1.5))  # between ◀10 and LIVE
+        room = live.x() - un.px(0.8) - (back.right() + un.px(1.5))  # between ◀15 and LIVE
         return room < self._steady_width(un) - 0.5
 
     def _steady_width(self, un: Units) -> float:
@@ -1756,7 +1756,7 @@ class Transport(Overlay):
             put("play", big, un.px(0.6))
             if self._timeshift:  # at the live edge: ← goes back into the buffer
                 put("stop", skip, un.px(0.6))
-                put("back10", skip, un.px(1.5))
+                put("back15", skip, un.px(1.5))
             else:
                 put("stop", skip, un.px(1.5))
             left_end = x  # the left buttons and their gap
@@ -1782,12 +1782,12 @@ class Transport(Overlay):
                     )
         else:
             # Play first, as at the live edge (2.8.12): it keeps its place when the bar comes
-            # or goes, ⏮ takes ■'s and ◀10 keeps its own; the steps forward lie where the
+            # or goes, ⏮ takes ■'s and ◀15 keeps its own; the steps forward lie where the
             # live edge shows only its indicator, ■ after them.
             put("play", big, un.px(0.6))
             if shifted:
                 put("start", skip, un.px(0.6))
-            put("back10", skip, un.px(0.6))
+            put("back15", skip, un.px(0.6))
             ahead = "fwd60" if shifted else "next" if self._next_available else ""
             put("fwd10", skip, un.px(0.6) if ahead else un.px(1.0))
             if ahead:
@@ -2340,7 +2340,7 @@ class Transport(Overlay):
     def _paint_skips(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
         for name, icon, side in (
             ("start", "prev", un.px(2.4)),
-            ("back10", "back10", un.px(3.0)),
+            ("back15", "back15", un.px(3.0)),
             ("fwd10", "fwd10", un.px(3.0)),
             ("fwd60", "fwd60", un.px(3.0)),  # ⟳ with 60 in it (2.8.12; it drew Next's ⏭)
             ("next", "next", un.px(2.4)),
@@ -2532,7 +2532,7 @@ class Transport(Overlay):
 
     def _paint_live(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
         self._paint_play(p, rects["play"], qcolor(PALETTE.canvas))
-        self._paint_skips(p, un, rects, text)  # ◀10 at a time-shifted channel's live edge
+        self._paint_skips(p, un, rects, text)  # ◀15 at a time-shifted channel's live edge
         pill = rects.get("live")
         if pill is None:
             return  # a channel that failed to open: nothing is live
@@ -2776,8 +2776,8 @@ class Transport(Overlay):
                 self.playPauseRequested.emit()
             elif name == "stop":
                 self.stopRequested.emit()
-            elif name == "back10":
-                self.seekRelativeRequested.emit(-10_000)
+            elif name == "back15":
+                self.seekRelativeRequested.emit(-15_000)
             elif name == "fwd10":
                 self.seekRelativeRequested.emit(10_000)
             elif name == "fwd60":

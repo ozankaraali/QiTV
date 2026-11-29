@@ -165,15 +165,22 @@ class TimeShiftCase(unittest.TestCase):
         self.assertNotIn("golive", t._layout())
         self.assertNotIn("seek", t._layout())
 
+    def test_back_button_steps_fifteen_seconds(self):
+        t = self.shifted()
+        spy = QSignalSpy(t.seekRelativeRequested)
+        self.click(t, t.button_rect("back15").center().toPoint())
+        self.assertEqual(spy.at(0)[0], -15_000)
+        self.assertIn("15", t.tooltip_at(t.button_rect("back15").center()))
+
     def test_timeshift_buttons_emit(self):
         t = self.shifted()
         start = QSignalSpy(t.programmeStartRequested)
         self.click(t, t.button_rect("start").center().toPoint())
         self.assertEqual(start.count(), 1)
         rel = QSignalSpy(t.seekRelativeRequested)
-        for name in ("back10", "fwd10", "fwd60"):
+        for name in ("back15", "fwd10", "fwd60"):
             self.click(t, t.button_rect(name).center().toPoint())
-        self.assertEqual([rel.at(i)[0] for i in range(3)], [-10_000, 10_000, 60_000])
+        self.assertEqual([rel.at(i)[0] for i in range(3)], [-15_000, 10_000, 60_000])
         speed = QSignalSpy(t.speedRequested)
         self.click(t, t.button_rect("faster").center().toPoint())
         self.click(t, t.button_rect("slower").center().toPoint())
@@ -184,7 +191,7 @@ class TimeShiftCase(unittest.TestCase):
         left_to_right = [
             "play",
             "start",
-            "back10",
+            "back15",
             "fwd10",
             "fwd60",
             "stop",
@@ -197,7 +204,7 @@ class TimeShiftCase(unittest.TestCase):
 
     def test_the_buttons_keep_their_places_when_the_bar_comes(self):
         # A pause at the live edge brings the bar: a second click on the same spot resumes
-        # (it jumped to the buffer's start: ⏮ had taken play's place), ◀10 steps back again,
+        # (it jumped to the buffer's start: ⏮ had taken play's place), ◀15 steps back again,
         # and the right-hand buttons keep one order (2.8.12).
         for width in (800, 1024, 1280, 1600, 1920):
             t = self.make()
@@ -210,7 +217,7 @@ class TimeShiftCase(unittest.TestCase):
             t.update_timeline(timeline(paused=True), PROGRAMME)
             behind = t._layout()
             self.assertIn("seek", behind)
-            for name in ("play", "back10", "previous", "guide", "search", "volume", "audio"):
+            for name in ("play", "back15", "previous", "guide", "search", "volume", "audio"):
                 self.assertEqual(edge[name], behind[name], (width, name))
             for name in ("subtitles", "picture", "external", "grid", "pip", "fullscreen"):
                 self.assertEqual(edge[name], behind[name], (width, name))
@@ -362,7 +369,7 @@ class TimeShiftCase(unittest.TestCase):
         box = layout["indicator"]
         self.assertLess(box.width(), whole)  # shortened: the tail is painted elided
         self.assertLessEqual(box.right(), layout["live"].left())
-        self.assertGreaterEqual(box.left(), layout["back10"].right())
+        self.assertGreaterEqual(box.left(), layout["back15"].right())
 
     def dot_colors(self, t):
         """Colours along the middle of the indicator pill, as painted."""

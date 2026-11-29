@@ -129,9 +129,9 @@ class TransportCase(unittest.TestCase):
             self.click(t, t.button_rect(name).center().toPoint())
             self.assertEqual(spy.count(), 1, name)
         spy = QSignalSpy(t.seekRelativeRequested)
-        self.click(t, t.button_rect("back10").center().toPoint())
+        self.click(t, t.button_rect("back15").center().toPoint())
         self.click(t, t.button_rect("fwd10").center().toPoint())
-        self.assertEqual([spy.at(0)[0], spy.at(1)[0]], [-10_000, 10_000])
+        self.assertEqual([spy.at(0)[0], spy.at(1)[0]], [-15_000, 10_000])
 
     def test_stop_sits_beside_play_on_live_tv_too(self):  # 2.6
         t = self.make()
@@ -858,20 +858,20 @@ class OnScreenKeysTests(unittest.TestCase):
         t.set_library_available(False)
         self.assertNotIn("library", t._layout())
 
-    def test_time_shifted_live_shows_back_10_seconds_at_the_live_edge(self):
+    def test_time_shifted_live_shows_back_15_seconds_at_the_live_edge(self):
         t = self.make()
         t.show_live("One", "")
-        self.assertNotIn("back10", t._layout())  # played directly: nothing to go back in
+        self.assertNotIn("back15", t._layout())  # played directly: nothing to go back in
         t.show_timeshift("One", "")
         t.update_timeline(LIVE_EDGE, [])
-        back = t.button_rect("back10")
+        back = t.button_rect("back15")
         self.assertGreater(back.left(), t.button_rect("play").right())
         self.assertLess(back.right(), t.button_rect("indicator").left())
-        self.assert_big_enough(back, "back10")
-        self.assertEqual(t.tooltip_at(back.center()), key_hint("Back 10 seconds", "Left"))
+        self.assert_big_enough(back, "back15")
+        self.assertEqual(t.tooltip_at(back.center()), key_hint("Back 15 seconds", "Left"))
         spy = QSignalSpy(t.seekRelativeRequested)
         self.click(t, back.center())
-        self.assertEqual([spy.at(i)[0] for i in range(spy.count())], [-10_000])
+        self.assertEqual([spy.at(i)[0] for i in range(spy.count())], [-15_000])
 
     def test_the_bars_buttons_name_their_keys(self):
         t = self.make()
@@ -879,7 +879,7 @@ class OnScreenKeysTests(unittest.TestCase):
         t.update_position(0, 100_000)
         for name, tooltip in (
             ("play", key_hint("Play / pause", "Space")),
-            ("back10", key_hint("Back 10 seconds", "Left")),
+            ("back15", key_hint("Back 15 seconds", "Left")),
             ("fwd10", key_hint("Forward 10 seconds", "Right")),
         ):
             self.assertEqual(t.tooltip_at(t.button_rect(name).center()), tooltip, name)
@@ -929,8 +929,8 @@ class OnScreenKeysTests(unittest.TestCase):
         t.show_vod("Film", "")
         t.update_position(0, 100_000)
         spy = QSignalSpy(t.seekRelativeRequested)
-        self.double_click(t, t.button_rect("back10").center())
-        self.assertEqual([spy.at(i)[0] for i in range(spy.count())], [-10_000, -10_000])
+        self.double_click(t, t.button_rect("back15").center())
+        self.assertEqual([spy.at(i)[0] for i in range(spy.count())], [-15_000, -15_000])
 
     def test_the_sound_buttons_say_what_they_do(self):
         # 2.0.1: ♪ and the subtitles had no tooltip; 2.2: they name their sync keys.
@@ -1257,7 +1257,7 @@ class SmallWidthLayoutTests(unittest.TestCase):
                     library = mode == "movie from the Library, with Next"
                     self.assertEqual("library" in rects, library)
                     if mode.startswith("stay live, "):
-                        self.assertIn("back10", rects)
+                        self.assertIn("back15", rects)
                     names = list(rects)
                     for i, a in enumerate(names):
                         self.assertGreaterEqual(rects[a].left(), 0, a)
@@ -1357,8 +1357,8 @@ class SmallWidthLayoutTests(unittest.TestCase):
             def needs(head, tail):
                 return t._indicator_bare(un, fm, head) + fm.horizontalAdvance(tail)
 
-            # Between ◀10 and the LIVE badge.
-            room = layout["live"].x() - un.px(0.8) - (layout["back10"].right() + un.px(1.5))
+            # Between ◀15 and the LIVE badge.
+            room = layout["live"].x() - un.px(0.8) - (layout["back15"].right() + un.px(1.5))
             head, tail, _ = t._indicator_fit(un, box.width() + 0.01)
             with self.subTest(width=width):
                 fitting = [v for v in variants if needs(*v) <= room + 0.01]

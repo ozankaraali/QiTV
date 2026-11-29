@@ -571,7 +571,7 @@ class RewindBesideRecordingTests(_RecordCase):
     def test_it_records_on_in_the_background(self):
         recording = self.record_archived()
         links = len(self.catalog.links)
-        self.controller.handle(Action.SEEK_BACK)  # 10 s back from 5 s after the buffer's start
+        self.controller.handle(Action.SEEK_BACK)  # 15 s back from 5 s after the buffer's start
         self.assertEqual(len(self.catalog.links), links + 1)  # its link, as the guide's start
         self.ready(ARCHIVED["cmd"])
         self.assertTrue(recording.recording())

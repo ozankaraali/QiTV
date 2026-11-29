@@ -368,7 +368,7 @@ SHORTCUTS: dict[str, list[tuple[str, str]]] = {
         ("0…9", N_("Type a channel number")),
         ("Backspace", N_("Previous channel")),
         ("Return", N_("Channel list")),
-        ("Left, Right", N_("Back / forward 10 seconds")),
+        ("Left, Right", N_("Back 15 seconds / forward 10 seconds")),
         # i18n: what [ and ] do: the speed chip's − and + (0.5x … 3x)
         ("[, ]", N_("Playback speed: slower / faster")),
         ("Space", N_("Play / pause")),

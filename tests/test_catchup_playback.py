@@ -126,16 +126,16 @@ class CatchupCase(PipelineCase):
 class RewindTests(CatchupCase):
     def test_a_step_back_past_the_buffer_opens_the_archive_after_live_lets_go(self):
         self.start_archived()
-        self.controller.handle(Action.SEEK_BACK)  # 10 s back from 5 s after the buffer's start
+        self.controller.handle(Action.SEEK_BACK)  # 15 s back from 5 s after the buffer's start
         self.assertEqual(self.live.named("seek_relative"), [])
         self.assertEqual(self.live.calls[-1], ("stop",))  # live closes first ...
         self.assertEqual(self.archive_plays(), [])  # ... and nothing else opens meanwhile
         self.assertLessEqual(self.in_use(), 1)
         self.live.released.emit()  # its connection is closed
         [(url, kwargs)] = self.archive_plays()
-        # 9:55 + 10 s before 20:30:00 is 20:19:55: the minute's address, 55 s in.
+        # 9:55 + 15 s before 20:30:00 is 20:19:50: the minute's address, 50 s in.
         self.assertEqual(url, "http://panel.test/timeshift/viewer/secret/11/2026-10-15:20-19/1.ts")
-        self.assertEqual(kwargs["start_ms"], 55_000)
+        self.assertEqual(kwargs["start_ms"], 50_000)
         self.assertEqual(self.budget.holders("Home"), ["main"])  # one stream, never two
         self.assertIn((ARCHIVE_TEXT, "info"), self.toast.messages())
         self.assertEqual(self.runner.jobs, [])  # a 1-stream account is never probed
@@ -147,11 +147,11 @@ class RewindTests(CatchupCase):
         parts = [[0, 3000.0, start - 7200.0], [50, 3300.0, start - 300.0]]
         self.start_archived()
         self.live.timelineChanged.emit(dict(STATE, parts=parts, behind=7195.0))
-        self.controller.handle(Action.SEEK_BACK)  # 10 s back from 5 s after the buffer's start
+        self.controller.handle(Action.SEEK_BACK)  # 15 s back from 5 s after the buffer's start
         self.live.released.emit()
         [(url, kwargs)] = self.archive_plays()
         self.assertEqual(url, "http://panel.test/timeshift/viewer/secret/121/2026-10-15:18-29/1.ts")
-        self.assertEqual(kwargs["start_ms"], 55_000)
+        self.assertEqual(kwargs["start_ms"], 50_000)
 
     def test_the_archive_plays_on_its_own_bar_and_go_live_tunes_the_channel_again(self):
         self.start_archived()
@@ -207,21 +207,21 @@ class RewindTests(CatchupCase):
         state, _ticks = self.transport.named("update_timeline")[-1]
         self.assertNotIn("buffer_start", state)
         self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.live.named("seek_relative"), [(-10.0,)])
+        self.assertEqual(self.live.named("seek_relative"), [(-15.0,)])
         self.assertEqual(self.archive_plays(), [])
 
     def test_a_step_back_within_the_buffer_stays_in_it(self):
         self.start_archived()
         self.live.timelineChanged.emit(dict(STATE, position=3300.0))
         self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.live.named("seek_relative"), [(-10.0,)])
+        self.assertEqual(self.live.named("seek_relative"), [(-15.0,)])
         self.assertFalse(self.catchup.active())
 
     def test_an_external_player_or_the_multiview_never_opens_an_archive(self):
         self.start_archived()
         self.config.play_in_vlc = True
         self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.live.named("seek_relative"), [(-10.0,)])
+        self.assertEqual(self.live.named("seek_relative"), [(-15.0,)])
         self.assertFalse(self.catchup.active())
 
 
@@ -236,8 +236,8 @@ class ArchiveModeTests(CatchupCase):
 
     def test_steps_open_the_archive_anew_where_vlc_cannot_seek(self):
         self.played_ms = 55_000
-        self.controller.handle(Action.SEEK_BACK)  # 20:19:45
-        self.assertEqual(self.archive_plays()[-1][1]["start_ms"], 45_000)
+        self.controller.handle(Action.SEEK_BACK)  # 20:19:40
+        self.assertEqual(self.archive_plays()[-1][1]["start_ms"], 40_000)
         self.assertIn("/2026-10-15:20-19/1.ts", self.archive_plays()[-1][0])
         self.assertEqual(self.budget.holders("Home"), ["main"])
 
@@ -318,7 +318,7 @@ class FailureTests(CatchupCase):
         self.assertNotIn("buffer_start", state)  # no archive on the bar now
         self.controller.handle(Action.SEEK_BACK)
         self.assertIn((NOT_AVAILABLE_TEXT, "info"), self.toast.messages())
-        self.assertEqual(self.live.named("seek_relative")[-1], (-10.0,))  # the buffer only
+        self.assertEqual(self.live.named("seek_relative")[-1], (-15.0,))  # the buffer only
 
     def test_a_1_stream_account_goes_live_without_a_probe_and_learns_nothing(self):
         self.start_archived()
@@ -422,7 +422,7 @@ class ProbeTests(CatchupCase):
         self.assertEqual(sorted(self.budget.holders("Home")), ["main", "probe"])
         self.assertNotIn(("stop",), self.live.calls[-1:])  # the channel plays on meanwhile
         [(worker, *_rest)] = self.runner.jobs
-        moment = int(NOW.timestamp()) - 605
+        moment = int(NOW.timestamp()) - 610
         self.assertEqual(
             worker.urls, [f"http://m3u.test/3.ts?utc={moment}&lutc={int(NOW.timestamp())}"]
         )
@@ -509,8 +509,8 @@ class ServerWindowRoutingTests(CatchupCase):
 
     def test_left_past_the_buffer_goes_into_the_server_window(self):
         self.windowed()
-        self.controller.handle(Action.SEEK_BACK)  # 10 s back from 5 s after the buffer's start
-        self.assertEqual(self.live.named("seek_relative"), [(-10.0,)])
+        self.controller.handle(Action.SEEK_BACK)  # 15 s back from 5 s after the buffer's start
+        self.assertEqual(self.live.named("seek_relative"), [(-15.0,)])
         self.assertEqual(self.archive_plays(), [])
 
     def test_programme_start_reaches_into_the_window(self):
@@ -610,14 +610,14 @@ class ArchiveThroughBufferTests(CatchupCase):
 
     def test_a_ts_archive_plays_through_the_buffer(self):
         self.start_archived()
-        self.controller.handle(Action.SEEK_BACK)  # 10 s back from 5 s after the buffer's start
+        self.controller.handle(Action.SEEK_BACK)  # 15 s back from 5 s after the buffer's start
         [(moment, build, _fallback)] = self.archives
-        self.assertEqual(moment, NOW.timestamp() - 605.0)  # 9:55 + 10 s before 20:30: 20:19:55
+        self.assertEqual(moment, NOW.timestamp() - 610.0)  # 9:55 + 15 s before 20:30: 20:19:50
         self.assertNotIn(("stop",), self.live.calls)  # live plays on: no direct open
         self.assertEqual(self.archive_plays(), [])
         url, begins = build(moment)
         self.assertEqual(url, "http://panel.test/timeshift/viewer/secret/11/2026-10-15:20-19/1.ts")
-        self.assertEqual(begins, moment - 55.0)
+        self.assertEqual(begins, moment - 50.0)
         self.assertIn((ARCHIVE_TEXT, "info"), self.toast.messages())
         self.assertFalse(self.catchup.active())  # the session draws the bar
 
@@ -630,7 +630,7 @@ class ArchiveThroughBufferTests(CatchupCase):
         self.live.released.emit()
         [(url, kwargs)] = self.archive_plays()
         self.assertIn("/2026-10-15:20-19/1.ts", url)
-        self.assertEqual(kwargs["start_ms"], 55_000)
+        self.assertEqual(kwargs["start_ms"], 50_000)
         self.assertTrue(self.catchup.active())
         # It is remembered: the channel's next rewind opens it directly.
         self.controller.handle(Action.GO_LIVE)
@@ -657,7 +657,7 @@ class ArchiveThroughBufferTests(CatchupCase):
         self.live.timelineChanged.emit(dict(part, position=1201.0, archive_part=True))
         for _ in range(3):
             self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.live.named("seek_relative"), [(-10.0,)] * 3)
+        self.assertEqual(self.live.named("seek_relative"), [(-15.0,)] * 3)
         self.transport.seekToRequested.emit(100.0)  # before the bar's start too
         self.assertEqual(self.live.named("seek_to")[-1], (100.0,))
         self.assertEqual(self.archives, [])

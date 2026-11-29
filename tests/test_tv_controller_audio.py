@@ -860,11 +860,11 @@ class AlbumTests(AudioCase):
         self.controller.handle(Action.MEDIA_NEXT)
         self.assertEqual(len(self.session.plays), count)
         self.drawer.visible = False
-        # A film: ±10 s again.
+        # A film: 15 s back, 10 s on.
         self.open(self.folder / "film.mkv", video=True)
         self.controller.handle(Action.MEDIA_NEXT)
         self.controller.handle(Action.MEDIA_PREV)
-        self.assertEqual(self.session.relative[-2:], [10_000, -10_000])
+        self.assertEqual(self.session.relative[-2:], [10_000, -15_000])
 
     def test_the_docks_next_plays_an_audio_only_episodes_next_one(self):
         # Review M8: no album, but the folder's next episode follows it: ⏭ lights and plays it,
