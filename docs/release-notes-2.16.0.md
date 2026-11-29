@@ -17,53 +17,68 @@ others' distributions, which may have malware.**
 ### Three scales for the time-shift bar
 - **Programme, 3 h or All.** A day on one bar was about a minute and a half to a pixel: you
   could reach any moment, but not aim at a scene in a film. The bar now spans the programme
-  you are watching, the last 3 hours, or everything you can go back to (your buffer, the
-  channel's server window and a provider's archive). A chip after the speed chip shows which
-  one is on and switches with a click, and **Z** steps to the next. The chip names the scale at
-  all times, so you always see which one you are in.
+  you are watching, 3 hours, or everything you can go back to (your buffer, the channel's
+  server window and a provider's archive). A chip centred under the bar shows which one is on
+  and switches with a click, and **Z** steps to the next. The chip names the scale at all
+  times, so you always see which one you are in, and it never moves a button.
 - **Programme where the guide knows it.** Where the guide has the programme on, the bar runs
   from its start to its end, and the part still to come is drawn faint: a click or a drag
-  there goes no further than live. Where the guide does not know the channel, or knows nothing
-  at that moment, the chip reads **3 h | All** and the bar spans the last 3 hours.
-- **All shows the day as programmes.** Where the guide has them, **All** draws the programmes
-  as named blocks, the one you watch outlined. Hover a block for its name and times; a click
-  plays it from its start. Where the guide has none, the bar shows hour ticks.
+  there goes no further than live. In a buffer kept while you were away, a programme that
+  began or ended in the time away runs from or to what was kept.
+- **3 h elsewhere.** Where the guide does not know the channel, or knows nothing at that
+  moment, the chip reads **3 h | All**: the bar spans the last 3 hours, or, further back, the
+  3 hours around where you watch.
+- **All, as the day's programmes.** Chosen on the chip on a channel with a guide, **All** draws
+  the programmes as named blocks, the one you watch outlined, with the time of day above
+  them. Hover a block for its name and times; a click plays it from its start, and a drag goes
+  to any moment. Where the guide has nothing, the plain bar shows. When **All** is the only
+  scale (a channel with little to go back to) and in the small windows, the bar stays a line.
 - **The bar follows you, not the clock.** The scale's range moves when playback crosses its end
   into the next programme, when a seek or a step lands outside it, and at ⏮ past a
-  programme's start. It never moves while you drag or while you are paused.
+  programme's start. It never moves during a drag, and a pause alone never moves it.
 - **Only the scales that help.** A scale is offered when **All** reaches at least one and a
   half times as far as it does. A channel just tuned, with little to go back to, has no chip
   and **Z** does nothing; a scale you chose that stops being offered shows as the next wider
   one, and returns when it is offered again.
 - **Everywhere the bar is.** Live TV, free channels, network streams, radio time-shift, Kick
-  and Twitch live with the site's recording, and a provider's archive. In the mini player and
-  picture in picture, where the chip doesn't fit, the bar keeps its default scale.
+  and Twitch live with the site's recording, and a provider's archive. The mini player,
+  picture in picture and a window too narrow for the chip (a bar under 560 pixels) have no
+  chip: their bar keeps the default scale, and **Z** does nothing there.
 
 ### The bar at the live edge
 - **The bar shows at live too.** A time-shifted channel now has its bar from the start, with
   the knob on the live dot, so the row never changes under your pointer when you step back.
-  In the Programme scale it reads as the programme's progress; in 3 h, as the last 3 hours.
+  In the Programme scale it reads as the programme's progress; in 3 h, as the last 3 hours. A
+  click on the bar at or after live does nothing (the channel is not opened again); a drag
+  back goes there.
 - **A LIVE badge, and Stay live under the bar.** At the live edge **LIVE** stands where **Go
   live** is, and the Stay live text (how far behind the source, the rate, "Reconnecting…")
-  reads under the bar's right end. **10▶**, **60▶** and the speed chip are dim there, as there
-  is nothing ahead of live. A channel played without time-shift keeps its row as before.
+  reads under the bar's right end. **10▶**, **60▶** and the speed chip are dim there and name
+  no key, as there is nothing ahead of live. A channel played without time-shift keeps its row
+  as before.
+- **The texts under the bar only say.** The times under the bar and the Stay live text no
+  longer take a click: a stray click there jumped back tens of minutes.
 
 ### A card over the bar
 - **Hover for the moment.** The card shows the time under the pointer in bold, where it comes
   from (**in your buffer**, **from the channel's server** or **from the provider's archive**),
   the programme's name when the guide knows it, and a picture of that moment.
-- **Pictures come from QiTV's own buffer.** A picture is one frame of a piece QiTV already
-  holds, taken once the pointer rests and kept for the next time. QiTV never opens a new
-  connection for a picture, so it counts against no provider's limit, and a moment QiTV holds
-  no piece of shows the card without one.
+- **Pictures from what QiTV holds.** A picture is one frame of a piece QiTV already holds (its
+  buffer, and what it fetched from the channel's server), taken once the pointer rests and
+  kept for the next time, near live too. QiTV never opens a new connection for a picture, so
+  it counts against no provider's limit, and a moment QiTV holds no piece of shows the card
+  without one. Resting on a bar that moves on with live, the card takes a new picture at most
+  every 10 seconds, and for two minutes.
 
 ### Stepping
 - **← steps back 15 seconds.** Ten seconds was too short to seek back. **←** now goes back 15
   seconds, **→** forward 10 and **60▶** a minute, in every scale and wherever the arrow keys
   seek: live, archives, Kick and Twitch recordings, films and episodes, and the media keys. The
-  back button reads **◀15**, and the phone remote's ← says 15 s.
+  back button reads **◀15**, and the phone remote's back button steps 15 seconds too.
 - **⏮ goes to the programme before.** At a programme's start, ⏮ goes to the start of the one
-  before it (live channels too, as it did for an archive), and the bar moves with it.
+  before it (live channels too, as it did for an archive), and the bar moves with it. The
+  picture can open a few seconds before a programme's start; the bar shows the programme you
+  went to all the same, paused too, and so does a click on a block of **All**.
 
 ### In your language
 - The new words are in all 46 languages.
