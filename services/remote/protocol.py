@@ -45,8 +45,9 @@ MAX_TYPED = 4096  # 2.15: a text box's text, as the phone types it in (a long li
 MAX_LABEL = 120  # 2.15: a text box's label, as QiTV names it on the phone's typing sheet
 # 2.15: what this QiTV answers that an older one does not, as its hello says ("can"): the
 # phone's Open link ("link") and its typing into QiTV's text boxes ("type"); 2.16: its Quit
-# QiTV ("quit"). A page shows a control only for what the hello names.
-CAN = ("link", "type", "quit")
+# QiTV ("quit") and the providers above its Library's genres ("libsources"). A page shows a
+# control only for what the hello names.
+CAN = ("link", "type", "quit", "libsources")
 
 _B64 = re.compile(r"[A-Za-z0-9_-]*")
 

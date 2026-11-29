@@ -406,6 +406,7 @@ class MessageTests(unittest.TestCase):
                 self.assertIsNone(parse_phone_message(obj))
 
     def test_the_librarys_providers_and_the_genres_of_one_of_them(self):  # 2.16
+        self.assertIn("libsources", CAN)  # the hello says so: a page shows the level for it alone
         self.assertEqual(
             parse_phone_message({"t": "get", "what": "libsources", "n": 4}),
             {"t": "get", "what": "libsources", "n": 4},

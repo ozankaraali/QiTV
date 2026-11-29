@@ -1619,7 +1619,8 @@ def scenario_library_providers(rig: Rig) -> None:
     providers above them, as the channel list's groups: All providers, then each; the one
     chosen is asked for once (source) and its genres come under its name. A provider whose
     lists failed says why, under Continue too, with the providers a tap away. An older QiTV
-    says nothing of providers: no level above (as before); Recordings have none either."""
+    says nothing of providers: no level above (as before), also for a phone that was on it
+    when it came back to such a QiTV; Recordings have none either."""
     sid = paired_sid(rig)
     mark = rig.events.mark()
     rig.page.click("[data-tab=library]")
@@ -1681,6 +1682,31 @@ def scenario_library_providers(rig: Rig) -> None:
     ask = rig.events.wait(Get, where=lambda e: e.section == "recordings", after=mark)
     assert rig.page.locator("#libraryUp").is_hidden()
     assert rig.page.locator("#libraryTitle").is_hidden()
+    # On the providers level, the phone comes back to a QiTV whose hello doesn't say
+    # "libsources" (another TV, an older QiTV): the genres again, and no level above them.
+    mark = rig.events.mark()
+    rig.page.click("#libraryChips [data-lib=movies]")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    answer(rig, sid, ask, {**GENRES, "pick": True, "source": "Provider B"})
+    rig.page.locator("#libraryTitle", has_text="Provider B").wait_for(timeout=5000)
+    mark = rig.events.mark()
+    rig.page.click("#libraryUp")
+    rig.events.wait(Get, where=lambda e: e.what == "libsources", after=mark)
+    core = rig.hub._core
+    hello = core.hello
+    core.hello = lambda: {k: v for k, v in hello().items() if k != "can"}
+    mark = rig.events.mark()
+    rig.page.evaluate("import('./app.js').then((m) => m.default.conn.ws.close())")  # it slept
+    rig.events.wait(Opened, after=mark, timeout=15)
+    again = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark, timeout=10)
+    answer(rig, again.sid, again, {**GENRES, "pick": True, "source": "Provider B"})
+    rig.page.wait_for_selector("#libraryRows .row.branch >> nth=1")
+    asked = [e.what for e in rig.events.of(Get, after=mark)]
+    assert "libsources" not in asked, asked  # never asked of a QiTV that can't answer it
+    assert rig.page.locator("#libraryChips").is_visible()
+    assert rig.page.locator("#libraryFind").is_visible()
+    for hidden in ("#libraryUp", "#libraryTitle"):  # (its "pick" not trusted)
+        assert rig.page.locator(hidden).is_hidden(), hidden
 
 
 def scenario_recordings(rig: Rig) -> None:

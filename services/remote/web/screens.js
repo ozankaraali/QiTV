@@ -1275,6 +1275,17 @@ function bindSearch() {
 // ("rows"), from the answer kept (`recMessage`).
 const library = newList({ section: "movies", level: "genres", genre: "", title: "", total: null, recView: "home", recMessage: null, pick: false, source: "", switchTo: "" });
 let libraryTimer = null;
+let librarySources = false; // 2.16: a QiTV whose hello says "libsources" answers that level
+
+// A new session, maybe of another QiTV (one that doesn't answer the providers' level): the
+// Library leaves that level for the genres, and shows none above them until QiTV says so.
+function onLibraryHello(message) {
+  const can = Array.isArray(message && message.can) ? message.can : [];
+  librarySources = can.includes("libsources");
+  if (librarySources) return;
+  library.pick = false;
+  if (library.level === "sources") library.level = "genres";
+}
 
 function showLibraryLevel() {
   const { level, section } = library;
@@ -1411,7 +1422,7 @@ function onGenres(message) {
   if (!answers(library, message)) return;
   // 2.9.7: the home is one page; the rows' later pages belong to All recordings ›
   if (library.section === "recordings" && !library.find && library.recView === "home" && message.page > 0) return;
-  Object.assign(library, { pick: !!message.pick, source: message.source || "" }); // 2.16
+  Object.assign(library, { pick: librarySources && !!message.pick, source: message.source || "" }); // 2.16
   showLibraryLevel();
   drawGenres(message);
 }
@@ -2143,6 +2154,7 @@ function onHello(message) {
   hellos += 1;
   onTypingHello(message); // 2.15
   onQuitHello(message); // 2.16
+  onLibraryHello(message); // 2.16
   pictures = !!message && message.door === "home"; // QiTV's pictures come its own way alone
   if (zapping()) zap.reopen(); // the Remote tab's list, on the first hello too
   if (hellos === 1) return; // the first: nothing else is open yet
