@@ -320,21 +320,25 @@ class ScaleTests(unittest.TestCase):
                     self.assertIsNone(t._drag)
         self.assertEqual(to.count(), 0)
 
-    def test_a_programme_the_guide_does_not_know_keeps_its_place_dim(self):
-        # Ten hours back nothing in the guide: Programme's segment stays, dim, and does nothing.
+    def test_where_the_guide_knows_nothing_the_chip_reads_3_h_and_all(self):
+        # Ten hours back nothing in the guide: the chip shows only what is offered ("3 h |
+        # All", its first label what is shown), centred under the bar, so no button moves.
         t = self.make()
         t.show_timeshift("Harbour TV", "")
+        t.update_timeline(day(), [], [FILM])  # in the film: all three
+        self.assertEqual(t.scales(), ALL_THREE)
+        row = self.row(t)
         t.update_timeline(day(position=DAY - 36_000.0, lag=36_000.0), [], [FILM])
         self.assertEqual(t.scales(), (Scale.HOURS, Scale.ALL))
-        self.assertIn("scale:programme", t._layout())
-        dim = t.button_rect("scale:programme").center()
-        self.assertEqual(t.tooltip_at(dim), "The bar spans the programme")  # no key: Z skips it
-        self.click(t, "scale:programme")
+        self.assertNotIn("scale:programme", t._layout())
         self.assertIs(t.scale(), Scale.HOURS)
+        pill, seek = self.chip(t), t.seek_rect()
+        self.assertAlmostEqual(pill.center().x(), seek.center().x(), delta=1.0)
+        self.assertEqual(self.row(t), row)  # (the chip is narrower: no button moved)
         self.assertTrue(t.step_scale())
         self.assertIs(t.scale(), Scale.ALL)
         self.assertTrue(t.step_scale())
-        self.assertIs(t.scale(), Scale.HOURS)  # Z passes over it
+        self.assertIs(t.scale(), Scale.HOURS)
         self.assertFalse(t.grab().isNull())
 
     def test_the_labels_under_the_bar_leave_the_chip_its_room(self):
@@ -859,6 +863,18 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(to.count(), 1)  # the point, not the programme's start
         self.assertAlmostEqual(to.at(0)[0], 3_480.0 * 2 / 3, delta=2 * 3_480.0 / seek.width())
 
+    def test_ticks_name_the_guides_programmes_wherever_the_view_is(self):
+        # The controls' ticks are the first programmes from the bar's oldest moment; the bar's
+        # are the guide's programmes inside what it spans, wherever on the bar that is.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        oldest = [(QUIZ.start, QUIZ.title)]  # (the oldest programme's tick alone)
+        t.update_timeline(day(position=DAY - 6_000.0, lag=6_000.0), oldest, GUIDE)
+        self.click(t, "scale:hours")  # the last 3 h: the news' and the film's starts
+        self.assertIs(t.scale(), Scale.HOURS)
+        labels = [label for _x, label, _box in t.tick_marks()]
+        self.assertEqual(labels, [NEWS.title, FILM.title])
+
     def test_all_alone_ticks_the_programmes_starting_in_it(self):
         # All alone keeps the line as before the strip: a programme starting inside what it
         # spans is a tick labelled with its name.
@@ -1063,6 +1079,13 @@ class ScaleTests(unittest.TestCase):
         t.update_timeline(timeline(buffer_start=1_740.0, window_start=0.0, archive_part=True), [])
         hover(t, QPointF(seek.x() + seek.width() * 0.25 + 1, y))
         self.assertEqual(t.hover_card().where, "from the provider's archive")
+        # ... past the channel's own window (from 900 s): the window is its server's.
+        both = timeline(buffer_start=1_740.0, window_start=0.0, archive_part=True)
+        t.update_timeline(dict(both, server_start=900.0), [])
+        hover(t, QPointF(seek.x() + seek.width() * 0.2, y))  # 696 s
+        self.assertEqual(t.hover_card().where, "from the provider's archive")
+        hover(t, QPointF(seek.x() + seek.width() * 0.4, y))  # 1,392 s
+        self.assertEqual(t.hover_card().where, "from the channel's server")
         # A site's recording (2.15): the channel's server.
         t.update_timeline(timeline(buffer_start=1_740.0, window_start=0.0, window_end=900.0), [])
         hover(t, QPointF(seek.x() + seek.width() * 0.25, y))

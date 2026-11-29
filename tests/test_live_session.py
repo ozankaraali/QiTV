@@ -8900,6 +8900,24 @@ class ArchivePartTests(LiveSessionCase):
         self.assertTrue(self.live.in_server_part())
         self.live._emit_timeline()
         self.assertTrue(self.timelines[-1]["archive_part"])
+        self.assertNotIn("server_start", self.timelines[-1])  # (no window of its own)
+
+    def test_an_archive_part_past_the_channels_window_says_where_the_window_begins(self):
+        # 2.16: the seek bar's card reads "from the channel's server" over the channel's own
+        # window and "from the provider's archive" before it: the state says where it begins.
+        self.playing(1_800.0)  # its server keeps 1,800 s: 1,200 s past the 600 s buffer
+        self.assertEqual(self.live.server_window(), 1_200.0)
+
+        def build(wall):
+            begins = wall - wall % 60
+            return f"http://archive.test/{int(begins)}.ts", begins
+
+        self.assertTrue(self.live.play_archive(8_000.0, build, lambda _kind: True))
+        self.live._emit_timeline()
+        state = self.timelines[-1]
+        self.assertTrue(state["archive_part"])
+        self.assertEqual(state["server_start"], -1_200.0)
+        self.assertLess(state["window_start"], -1_200.0)  # (the archive's reach, beyond it)
 
     def test_the_archive_hops_into_the_buffer_by_time_of_day(self):
         sid = self.archive(9_990.0)
@@ -11484,8 +11502,7 @@ class PictureSourceTests(LiveSessionCase):
         sid = self.held([Span(7, 100.0, 102.0, False)])
         self.assertIsNone(self.live.picture_source(99.0))
         self.assertIsNone(self.live.picture_source(102.5))  # the open segment: not closed yet
-        self.assertIsNotNone(self.live.picture_source(100.0))
-        self.assertTrue(sid)
+        self.assertEqual(self.live.picture_source(100.0)[0], (sid, 7))
 
     def test_picture_source_is_none_in_the_server_window_without_a_part(self):
         self.playing(86400.0)

@@ -77,8 +77,8 @@ or all it reaches (ui/overlays/seek_scale.py says which a timeline offers and wh
 Where it offers two or more, a chip in the times row under the bar, centred on it, names them
 ("Programme | 3 h | All"), the one shown filled with the accent; a click on a segment picks it
 (before the bar, whose press area reaches over its top above the line; All's strip keeps clear
-of it), and Z (`step_scale`) the next. On a channel with a guide Programme keeps its segment,
-dim and doing nothing, while the guide knows nothing at the position. The texts under the bar
+of it), and Z (`step_scale`) the next. Where the guide knows nothing at the position it reads
+"3 h | All" (centred on the bar, a narrower chip moves no button). The texts under the bar
 end 1u short of the chip, cut short where they would not; the small windows have none (the
 mini window mode: the mini player, the desktop picture
 in picture's controls; and a bar under 560 px), and their bar shows the default scale (the
@@ -619,6 +619,7 @@ class _Timeline:
     # 2.7: the bar reaches the channel's server window (or a server part) from here ...
     window_start: Optional[float] = None
     archive_part: bool = False  # ... or (also) a provider's archive played through the session
+    server_start: Optional[float] = None  # 2.16: with both, where the channel's own begins
     parts: tuple[Part, ...] = ()  # 2.6: a kept buffer's runs, each with its time of day
     behind: Optional[float] = None  # 2.6: seconds behind now in the day, the time away included
 
@@ -646,6 +647,7 @@ class _Timeline:
             window_end=_optional(state.get("window_end")),
             window_start=_optional(state.get("window_start")),
             archive_part=bool(state.get("archive_part", False)),
+            server_start=_optional(state.get("server_start")),
             parts=tuple(parts_from_state(state.get("parts"))),
             behind=_optional(state.get("behind")),
         )
@@ -1397,8 +1399,8 @@ class Transport(Overlay):
             else:
                 what = tr("Add to favorites")  # i18n: tooltip of the star after the name
             return key_hint(what, FAVORITE_KEY)
-        if name.startswith(_SCALE) and Scale(name[len(_SCALE) :]) not in self._offered():
-            return translate(KEY_HINTS[name][0])  # dim: Z passes over it
+        if name in _INERT_AT_EDGE and name in KEY_HINTS and self._at_live_edge():
+            return translate(KEY_HINTS[name][0])  # dim: its key does nothing there either
         if name in KEY_HINTS:
             what, key = KEY_HINTS[name]
             return key_hint(translate(what), key)
@@ -1986,7 +1988,6 @@ class Transport(Overlay):
             self._grid_layout,
             self._grid_restorable,
             offered,  # the scale chip's segments
-            bool(self._spans),  # (and the room it keeps)
             self._scale.shown_for(offered),  # the chosen scale: All chosen with a guide on
             self._guide_on_bar(),  # the timeline is the strip, taller (`_strip_for`)
             self._mini,  # (none in the mini window)
@@ -2402,22 +2403,20 @@ class Transport(Overlay):
         """The scale chip in the times row under the bar, centred on the bar's middle (taller
         than the times, it reaches into the gap above the buttons, never onto the line): a
         segment per offered scale ("scale:programme" …), each as wide as its label, when the
-        timeline offers two or more. On a channel with a guide Programme keeps its segment
-        while it is not offered (drawn dim, it does nothing), so the chip holds still as
-        playback crosses what the guide does not know. None in the small windows: the mini
-        window mode (the mini player, the desktop picture in picture's controls) and a bar
-        narrower than `_SCALE_MIN_BAR_PX`."""
+        timeline offers two or more ("3 h | All" where the guide knows nothing at the
+        position: centred, the narrower chip moves no button). None in the small windows: the
+        mini window mode (the mini player, the desktop picture in picture's controls) and a
+        bar narrower than `_SCALE_MIN_BAR_PX`."""
         offered = self._offered()
         if len(offered) < 2 or self._mini or seek.width() < _SCALE_MIN_BAR_PX:
             return {}
-        shown = [s for s in Scale if s in offered or (s is Scale.PROGRAMME and self._spans)]
         fm = QFontMetricsF(self._scale_font(un))
         pad = un.px(1.0)
-        widths = [2 * pad + fm.horizontalAdvance(_scale_label(s)) for s in shown]
+        widths = [2 * pad + fm.horizontalAdvance(_scale_label(s)) for s in offered]
         h = self._chip_h(un)
         x, top = seek.center().x() - sum(widths) / 2, times.center().y() - h / 2
         rects: dict[str, QRectF] = {}
-        for s, w in zip(shown, widths):
+        for s, w in zip(offered, widths):
             rects[_SCALE + s.value] = QRectF(x, top, w, h)
             x += w
         return rects
@@ -2639,17 +2638,19 @@ class Transport(Overlay):
         return un.font(1.05)
 
     def _tick_times(self) -> list[tuple[float, str]]:
-        """The bar's ticks in time order, (timeline second, label): the programmes starting
-        inside what it spans, else (the guide has none there) round times of the clock at
-        `tick_step`'s step, "HH:MM" (each part's by its own time: 2.6). All's strip names its
-        programmes in its blocks: the clock's round times label it."""
+        """The bar's ticks in time order, (timeline second, label): the guide's programmes
+        (`spans`) starting inside what it spans, named, else (the guide has none there) round
+        times of the clock at `tick_step`'s step, "HH:MM" (each part's by its own time: 2.6),
+        wherever the view is on the bar. Without spans, the `ticks` given (programme starts).
+        All's strip names its programmes in its blocks: the clock's round times label it."""
         tl = self._timeline
         if tl is None:
             return []
         view = self._frame().view
         if view.end <= view.start:
             return []
-        inside = sorted((t, label) for t, label in self._ticks if view.start < t < view.end)
+        starts = [(s.start, s.title) for s in self._spans] if self._spans else self._ticks
+        inside = sorted({(t, label) for t, label in starts if view.start < t < view.end})
         if inside and not self._strip():
             return inside
         step = tick_step(view.end - view.start)
@@ -2769,7 +2770,8 @@ class Transport(Overlay):
         """Where timeline second `t` comes from (untranslated): all of a provider's archive's
         bar is its archive; else QiTV's own buffer from where it starts, before it the
         channel's server (its window, a server part, a site's recording) or, on a bar that
-        reaches into a provider's archive, that archive."""
+        reaches into a provider's archive, that archive (one played through the session past
+        the channel's own window: the window's from `server_start`, the archive before it)."""
         tl = self._timeline
         assert tl is not None
         if tl.archive:
@@ -2778,6 +2780,8 @@ class Transport(Overlay):
             return IN_BUFFER
         if tl.window_start is not None and not tl.archive_part:
             return FROM_SERVER
+        if tl.server_start is not None and t >= tl.server_start:
+            return FROM_SERVER  # (the channel's own window, before it the archive's part)
         return FROM_ARCHIVE
 
     def _moment(self, t: float) -> datetime:
@@ -3499,17 +3503,14 @@ class Transport(Overlay):
         fill_round(p, card.pin, qcolor("#ffffff", 0.85), card.pin.width() / 2)
 
     def _paint_scales(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
-        """The scale chip, as the mockup's: a pill with a thin light ring, a segment per scale,
-        the shown one filled with the accent, its name dark and bold; one not offered now
-        (Programme where the guide knows nothing) dim."""
+        """The scale chip, as the mockup's: a pill with a thin light ring, a segment per scale
+        offered, the shown one filled with the accent, its name dark and bold."""
         segments = [(s, rects[_SCALE + s.value]) for s in Scale if _SCALE + s.value in rects]
         if not segments:
             return
         pill = segments[0][1].united(segments[-1][1])
         radius = pill.height() / 2
-        shown, offered = self.scale(), self._offered()
-        dim = QColor(text)
-        dim.setAlphaF(text.alphaF() * 0.35)  # as the speed chip's − and + at their ends
+        shown = self.scale()
         p.save()
         clip = QPainterPath()
         clip.addRoundedRect(pill, radius, radius)
@@ -3519,7 +3520,7 @@ class Transport(Overlay):
             if on:
                 p.fillRect(rect, qcolor(PALETTE.accent))
             p.setFont(self._scale_font(un, on))
-            p.setPen(qcolor(PALETTE.canvas) if on else text if scale in offered else dim)
+            p.setPen(qcolor(PALETTE.canvas) if on else text)
             p.drawText(rect, Qt.AlignCenter, _scale_label(scale))
         p.restore()
         p.save()
@@ -3787,16 +3788,18 @@ class Transport(Overlay):
         self._click(rects, pos)
 
     def _seek_hit(self, rects: dict[str, QRectF]) -> QRectF:
-        """Where a press takes the bar: its box and as much again above. Under it the texts
-        (the times, the Stay live indicator) only say, so a stray press there goes nowhere; the
-        knob as drawn takes its own (`_on_knob`). The audio dock's reaches as much again below,
-        never into the buttons' hit areas (a small window brings them close)."""
+        """Where a press takes the bar: its box and as much again above and below. Under the
+        time-shift bar the texts (the times, the Stay live indicator, the scale chip) only say,
+        so a stray press there goes nowhere: its area ends at the bar's box (the knob as drawn
+        takes its own, `_on_knob`). The audio dock's never reaches down into the buttons' hit
+        areas (a small window brings them close)."""
         seek = rects["seek"]
-        if not self._audio:
-            return seek.adjusted(0, -seek.height(), 0, 0)
         hit = seek.adjusted(0, -seek.height(), 0, seek.height())
-        tops = [r.top() for n, r in self._hits(rects).items() if n not in ("seek", "times")]
-        hit.setBottom(min([hit.bottom(), *tops]))
+        if self._timeshift and not self._audio:
+            hit.setBottom(seek.bottom())
+        elif self._audio:
+            tops = [r.top() for n, r in self._hits(rects).items() if n not in ("seek", "times")]
+            hit.setBottom(min([hit.bottom(), *tops]))
         return hit
 
     def _set_level_at(self, x: float, always: bool) -> None:
@@ -4021,7 +4024,7 @@ class Transport(Overlay):
         chip = self._chip_at(rects, pos)
         if chip is not None:  # (above the line the bar's press area reaches over its top)
             scale = Scale(chip[len(_SCALE) :])
-            if scale in self._offered():  # a dim one does nothing
+            if scale in self._offered():  # (as laid out: offered)
                 self._scale.choose(scale)
                 self.update()
                 self._controls_changed()  # (All's strip is taller than the line)
@@ -4142,8 +4145,7 @@ class Transport(Overlay):
 
     def scales(self) -> tuple[Scale, ...]:
         """The scales its chip offers, in its order; () while no chip shows (the timeline
-        offers one, the mini window or a bar under 560 px, or no bar shows). A dim Programme
-        segment is not one of them."""
+        offers one, the mini window or a bar under 560 px, or no bar shows)."""
         rects = self._layout()
         return tuple(s for s in self._offered() if _SCALE + s.value in rects)
 

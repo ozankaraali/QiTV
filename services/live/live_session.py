@@ -4798,6 +4798,10 @@ class LiveSession(QObject):
                 reach = min(start, position) - WINDOW_BAR_S
                 window_start = min(window_start, reach)
                 state["archive_part"] = True  # not the channel's own window
+                if beyond > 0.0:
+                    # 2.16: where the channel's own window begins all the same (the seek bar's
+                    # card says its server's from here, the archive's before it)
+                    state["server_start"] = start - beyond
             state["buffer_start"] = start
             state["window_start"] = window_start
             state["start"] = max(reach, window_start)

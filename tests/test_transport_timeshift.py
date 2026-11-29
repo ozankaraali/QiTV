@@ -10,6 +10,7 @@ from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QWidget
 from timer_fixtures import elapse
 
+from ui.keymap import key_hint
 from ui.overlays.painting import ui_units
 from ui.overlays.seek_scale import Span
 from ui.overlays.transport import GAP_PX, Transport, fmt_behind
@@ -365,6 +366,23 @@ class TimeShiftCase(unittest.TestCase):
         self.assertEqual(fill.name(), PALETTE.live.lower())  # the red badge
         self.assertEqual(t.tooltip_at(live.center()), "")
 
+    def test_the_dim_steps_and_speed_name_no_key_at_the_edge(self):
+        # Their keys do nothing there either (as the buttons): the tooltip says what they do.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        hints = {"fwd10": ("Forward 10 seconds", "Right"), "slower": ("Slower", "[")}
+        hints["faster"] = ("Faster", "]")
+        t.update_timeline(timeline(), PROGRAMME)
+        for name, (what, key) in hints.items():
+            tip = t.tooltip_at(t.button_rect(name).center())
+            self.assertEqual(tip, key_hint(what, key), name)  # behind live: with its key
+        t.update_timeline(at_edge(), PROGRAMME)
+        for name, (what, _key) in hints.items():
+            self.assertEqual(t.tooltip_at(t.button_rect(name).center()), what, name)
+        self.assertEqual(
+            t.tooltip_at(t.button_rect("back15").center()), key_hint("Back 15 seconds", "Left")
+        )  # ◀15 acts there
+
     def test_at_the_live_edge_the_knob_sits_on_the_live_dot_on_a_short_buffer(self):
         # A tune's first seconds: stay-live plays 3 s behind a 20 s buffer. The knob and the
         # played line are on live, not 15% short of it; the bubble reads the moment playing.
@@ -422,6 +440,20 @@ class TimeShiftCase(unittest.TestCase):
         QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, above)
         self.assertIsNotNone(t._drag)
         QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, above)
+        self.assertEqual(to.count(), 1)
+
+    def test_a_films_bar_takes_a_press_just_under_it(self):
+        # Only the time-shift bar's texts under it are inert: a film's bar takes a press as
+        # much again under it as over it, as before.
+        t = self.make()
+        t.show_vod("Film", "")
+        t.update_position(30_000, 120_000)
+        seek = t.seek_rect()
+        to = QSignalSpy(t.seekRequested)
+        under = QPoint(round(seek.center().x()), round(seek.bottom() + seek.height() / 2))
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, under)
+        self.assertIsNotNone(t._drag)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, under)
         self.assertEqual(to.count(), 1)
 
     def test_no_timeline_keeps_todays_row(self):
