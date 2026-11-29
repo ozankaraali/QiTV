@@ -519,19 +519,39 @@ class TimeShiftCase(unittest.TestCase):
             self.assertIn("cut", forms, tail)
 
     def test_a_narrow_transport_shortens_the_auto_text_as_the_others(self):
-        # Where the whole times row is too narrow for it, after the text at its left went.
-        t = self.make()
-        state = dict(at_edge(lag=4.9, rate=1.05), auto=True, target=4.5, adjusted=True)
-        t.show_timeshift("104", "Nature")
-        t.update_timeline(state, PROGRAMME)
-        whole = t.indicator_text()
-        self.assertIn("adjusted", whole)
-        t.setGeometry(0, 0, 300, 169)
-        layout = t._layout()
-        box, times = layout["indicator"], layout["times"]
-        self.assertNotIn("adjusted", t.indicator_text())  # shortened as the others
-        self.assertTrue(times.contains(box))
-        self.assertEqual([x for _r, x in self.painted(t) if x.startswith("Buffer")], [])
+        # Auto's "adjusted" gives way first, as the other texts: wherever the indicator first
+        # reads shorter, it reads without it. Without the chip that is where the whole times
+        # row gets too narrow (the text at its left went first); with it, after the chip.
+        # Measured with the font in use: the width depends on it.
+        busiest = dict(at_edge(lag=4.9, rate=0.95), nudge=0.95, auto=True, target=4.5)
+        busiest["adjusted"] = True
+        guided = dict(busiest, start=0.0, end=86_400.0, live_edge=86_400.0, position=86_395.1)
+        film = Span(81_600.0, 89_700.0, "Wild Coasts")  # three segments in the chip
+        for state, spans, chip in ((busiest, [], False), (guided, [film], True)):
+            t = self.make()
+            t.setGeometry(0, 0, 2400, 1350)  # room for its whole text
+            t.show_timeshift("104", "Nature")
+            t.update_timeline(state, PROGRAMME, spans)
+            whole = t.indicator_text()
+            self.assertIn("adjusted", whole)
+            for width in range(2400, 148, -4):
+                t.setGeometry(0, 0, width, width * 9 // 16)
+                if t.indicator_text() != whole:
+                    break
+            with self.subTest(chip=chip, width=width):
+                self.assertEqual(t.indicator_text(), whole.replace(" · adjusted", ""))
+                self.assertEqual(bool(t.scales()), chip)
+                layout = t._layout()
+                box = layout["indicator"]
+                self.assertTrue(layout["times"].contains(box))
+                if chip:
+                    pill = layout["scale:all"].united(layout["scale:programme"])
+                    self.assertGreaterEqual(
+                        box.left(), pill.right() + ui_units(width).px(1.0) - 0.5
+                    )
+                else:  # the text at its left went first
+                    painted = [x for _r, x in self.painted(t) if x.startswith("Buffer")]
+                    self.assertEqual(painted, [])
 
     def dot_colors(self, t):
         """Colours along the middle of the indicator, as painted."""
