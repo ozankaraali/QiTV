@@ -102,7 +102,7 @@ ON_SCREEN: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     # Movies and a channel behind live: ◀15 10▶; at a time-shifted channel's live edge: ◀10.
     ("player", "Left, Right"): (("transport", "back15"), ("transport", "fwd10")),
     ("player", "[, ]"): (("transport", "slower"), ("transport", "faster")),  # the speed chip's
-    # The seek bar's scale chip after it: "3 h | All" (with a guide "Programme | 3 h | All").
+    # The scale chip under the seek bar: "3 h | All" (with a guide "Programme | 3 h | All").
     ("player", "Z"): (("transport", "scale:hours"),),
     ("player", "Space"): (("transport", "play"),),
     ("player", "X"): (("transport", "stop"),),  # 2.6: ■ beside ▶

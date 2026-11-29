@@ -67,16 +67,18 @@ ones: "Buffer from" the oldest part's, the bubble the moment watched, and "behin
 the time away (`behind`).
 Scales: the time-shift bar spans the programme watched (the guide's, `spans`), the last 3 hours
 or all it reaches (ui/overlays/seek_scale.py says which a timeline offers and what each spans).
-Where it offers two or more, a chip after the speed chip names them ("Programme | 3 h | All"),
-the one shown filled with the accent; a click on a segment picks it, and Z (`step_scale`) the
-next. The programme's part past live is drawn faint, and a click or a drag there goes no
-further than live; under the bar its left end reads the programme's start and name, the 3 h's
-its start, All's as before. Its ticks are the programmes starting inside what it spans, else
-round times of the clock ("17:30"). The chip keeps the room of every scale it may offer (the
-buttons keep their places as the guide's programmes come and go): short of it the icons sit
-closer, the Library and the ⚙ give way, then the chip itself, before the speed chip's − and +;
-without it the bar shows the default scale and the choice waits. A drag or a pause keeps what
-the bar spans; another channel starts at the default scale.
+Where it offers two or more, a chip in the times row under the bar, centred on it, names them
+("Programme | 3 h | All"), the one shown filled with the accent; a click on a segment picks it
+(before the bar, whose press area reaches over it), and Z (`step_scale`) the next. On a channel
+with a guide Programme keeps its segment, dim and doing nothing, while the guide knows nothing
+at the position. The texts under the bar end 1u short of the chip, cut short where they would
+not; the chip is left out only on a bar narrower than it with 14u either side, and the bar then
+shows the default scale (the choice waits). The programme's part past live is drawn faint, and
+a click or a drag there goes no further than live; under the bar its left end reads the
+programme's start and name, the 3 h's its start, All's as before. Its ticks are the programmes
+starting inside what it spans, else round times of the clock ("17:30"). A drag keeps what the
+bar spans, and so does a pause while the position stays (a seek or a step while paused moves
+it); another channel starts at the default scale.
 Audio (Plan 4, `show_audio`): over the audio screen (ui/overlays/audio_screen.py) it is the
 screen's dock, as the approved mockup draws it, in the screen's unit: the scrub across the whole
 width (the time played at its left, the song's length at its right), then shuffle, the previous
@@ -268,16 +270,25 @@ KEY_HINTS = {
     # archive's
     "scale:all": (N_("The bar spans everything you can go back to"), "Z"),
 }
-# The scale chip's segments (shown with translate()).
+# The scale chip's segments (shown with translate(), in their own context: never the channel
+# group's "All").
+SCALE_CTX = "seek bar scale"
 SCALE_LABELS = {
     # i18n: a segment of the seek bar's scale chip: the bar spans the programme on (short)
-    Scale.PROGRAMME: N_("Programme"),
+    Scale.PROGRAMME: N_("Programme", ctx="seek bar scale"),
     # i18n: a segment of the seek bar's scale chip: the bar spans the last 3 hours (short)
-    Scale.HOURS: N_("3 h"),
+    Scale.HOURS: N_("3 h", ctx="seek bar scale"),
     # i18n: a segment of the seek bar's scale chip: the bar spans all it reaches (short)
-    Scale.ALL: N_("All"),
+    Scale.ALL: N_("All", ctx="seek bar scale"),
 }
 _SCALE = "scale:"  # the chip's segments' names: "scale:programme", "scale:hours", "scale:all"
+_SCALE_SIDE_U = 14.0  # the bar's room the chip leaves either side, or it is left out
+
+
+def _scale_label(scale: Scale) -> str:
+    return translate(SCALE_LABELS[scale], ctx=SCALE_CTX)
+
+
 FAVORITE_KEY = "Ctrl+D"
 GRID_KEY = "V"  # the multiview: its grid, or back to one picture
 RECORD_KEY = "R"  # record the channel, or stop recording (2.2)
@@ -642,6 +653,7 @@ class Transport(Overlay):
         self._ticks: list[tuple[float, str]] = []
         self._spans: tuple[Span, ...] = ()
         self._scale = ScaleState()  # what the bar spans: its own, a mirror's is the mirror's
+        self._framed_at: Optional[float] = None  # the position the bar was last drawn for
         self._edge = True
         self._edge_lag: float | None = None
         self._catching_up = False
@@ -1354,8 +1366,12 @@ class Transport(Overlay):
         return min(max(self._bar().t(self._drag), view.start), view.seek_end)
 
     def _frozen(self) -> bool:
-        """A drag or a pause: the bar keeps what it spans (it moves once they end)."""
-        return self._drag is not None or self._paused
+        """A drag, or a pause with the position where the bar was last drawn for: the bar
+        keeps what it spans (a seek, a step or ⏮ while paused moves it as when playing; the
+        guide changing while paused never does)."""
+        tl = self._timeline
+        still = tl is not None and tl.position == self._framed_at
+        return self._drag is not None or (self._paused and still)
 
     def _offered(self) -> tuple[Scale, ...]:
         """The scales the timeline offers (All alone but on a time-shifted channel)."""
@@ -1369,15 +1385,13 @@ class Transport(Overlay):
         one (the choice is kept for when the chip shows again)."""
         tl = self._timeline
         assert tl is not None
+        frozen = self._frozen()
         chip = any(name.startswith(_SCALE) for name in self._layout())
-        return self._scale.frame(
-            tl.start,
-            tl.end,
-            tl.position,
-            self._spans,
-            frozen=self._frozen(),
-            default=not chip,
+        frame = self._scale.frame(
+            tl.start, tl.end, tl.position, self._spans, frozen=frozen, default=not chip
         )
+        self._framed_at = tl.position
+        return frame
 
     def _shown_lag(self) -> float:
         """How far behind now the shown position is: the time away too once there are parts
@@ -1707,10 +1721,10 @@ class Transport(Overlay):
     def _layout_now(self) -> dict[str, QRectF]:
         """The controls' rects; in a row too crowded for them (a small window, a longer
         language, every button of the multiview and the second channel), the icons sit closer
-        before a text gives way: the multiview's chips, the Stay live indicator, the scale chip
-        or the speed chip's − and +. A time-shifted channel spaces them for both its rows, the
-        live edge's and the bar's (2.8.12): the icons keep their places when the bar comes or
-        goes. The audio dock lays out its own (`_dock_layout`)."""
+        before a text gives way: the multiview's chips, the Stay live indicator or the speed
+        chip's − and +. A time-shifted channel spaces them for both its rows, the live edge's
+        and the bar's (2.8.12): the icons keep their places when the bar comes or goes. The
+        audio dock lays out its own (`_dock_layout`)."""
         if self._audio:
             return self._dock_layout()
         rows: tuple[Optional[bool], ...] = (False, True) if self._timeshift else (None,)
@@ -1733,12 +1747,7 @@ class Transport(Overlay):
     ) -> bool:
         """The row (`_layout_at`'s) has room for its chips and texts with `icon_gap`."""
         rects, crowded = self._layout_at(icon_gap, extras, row, library)
-        return not (
-            crowded
-            or self._grid_chips_short(rects)
-            or self._squeezed(rects, row)
-            or self._scale_short(rects, row)
-        )
+        return not (crowded or self._grid_chips_short(rects) or self._squeezed(rects, row))
 
     def _squeezed(self, rects: dict[str, QRectF], row: Optional[bool] = None) -> bool:
         """The Stay live indicator has no room for its settled text (`_steady_width`), or the
@@ -1826,6 +1835,8 @@ class Transport(Overlay):
             seek_y = row_top - un.px(1.2) - times_h - seek_h
             rects["seek"] = QRectF(left, seek_y, right - left, seek_h)
             rects["times"] = QRectF(left, seek_y + seek_h, right - left, times_h)
+            if self._timeshift:  # the scale chip, under the bar's middle
+                rects.update(self._scale_rects(un, rects["seek"], rects["times"]))
         cy = row_top + big / 2
         x = float(left)
 
@@ -1885,12 +1896,8 @@ class Transport(Overlay):
                 h = self._chip_h(un)
                 rects[side[0]] = QRectF(x - side[1], cy - h / 2, side[1], h)
             chips = [rects[n].left() - un.px(0.8) for n in ("golive", "library") if n in rects]
-            limit = min(chips, default=x)
-            crowded = limit < speed_x
-            speed = self._speed_rects(un, speed_x, cy, limit)
-            rects.update(speed)
-            if shifted and "faster" in speed:  # the scale chip: it gives way before − and +
-                rects.update(self._scale_rects(un, speed["faster"].right() + un.px(1.0), cy, limit))
+            crowded = min(chips, default=x) < speed_x
+            rects.update(self._speed_rects(un, speed_x, cy, min(chips, default=x)))
         return rects, crowded
 
     # ---- the audio dock -----------------------------------------------------------------------
@@ -1980,35 +1987,45 @@ class Transport(Overlay):
         """The scale chip's: the shown segment's bold (each is measured so, holding still)."""
         return un.font(1.2, QFont.Weight.Bold if on else QFont.Weight.DemiBold)
 
-    def _scale_rects(self, un: Units, x: float, cy: float, room: float) -> dict[str, QRectF]:
-        """The scale chip from `x`: a segment per offered scale ("scale:programme" …), each as
-        wide as its label, when the timeline offers two or more and they fit before `room`. It
-        keeps the room of every scale it may offer (on a channel with a guide the Programme's
-        too), so the buttons keep their places as playback crosses what the guide does not
-        know; else (a mini player's) none."""
+    def _scale_rects(self, un: Units, seek: QRectF, times: QRectF) -> dict[str, QRectF]:
+        """The scale chip in the times row under the bar, centred on the bar's middle (taller
+        than the times, it reaches into the gap above the buttons, never onto the line): a
+        segment per offered scale ("scale:programme" …), each as wide as its label, when the
+        timeline offers two or more. On a channel with a guide Programme keeps its segment
+        while it is not offered (drawn dim, it does nothing), so the chip holds still as
+        playback crosses what the guide does not know. None on a bar narrower than the chip
+        with `_SCALE_SIDE_U` either side (a very small window)."""
         offered = self._offered()
         if len(offered) < 2:
             return {}
+        shown = [s for s in Scale if s in offered or (s is Scale.PROGRAMME and self._spans)]
         fm = QFontMetricsF(self._scale_font(un))
         pad = un.px(1.0)
-        widths = {s: 2 * pad + fm.horizontalAdvance(translate(SCALE_LABELS[s])) for s in Scale}
-        kept = set(offered) | ({Scale.PROGRAMME} if self._spans else set())
-        if x + sum(widths[s] for s in kept) > room:
+        widths = [2 * pad + fm.horizontalAdvance(_scale_label(s)) for s in shown]
+        if seek.width() < sum(widths) + 2 * un.px(_SCALE_SIDE_U):
             return {}
         h = self._chip_h(un)
+        x, top = seek.center().x() - sum(widths) / 2, times.center().y() - h / 2
         rects: dict[str, QRectF] = {}
-        for s in offered:
-            rects[_SCALE + s.value] = QRectF(x, cy - h / 2, widths[s], h)
-            x += widths[s]
+        for s, w in zip(shown, widths):
+            rects[_SCALE + s.value] = QRectF(x, top, w, h)
+            x += w
         return rects
 
-    def _scale_short(self, rects: dict[str, QRectF], row: Optional[bool] = None) -> bool:
-        """The bar's row of a time-shifted channel has no room for the scale chip its timeline
-        offers (closer icons may make it; `row` as `_squeezed`'s)."""
-        bar = self._shows_bar() if row is None else row
-        if not (bar and self._timeshift) or len(self._offered()) < 2:
-            return False
-        return not any(name.startswith(_SCALE) for name in rects)
+    def _scale_pill(self, rects: dict[str, QRectF]) -> Optional[QRectF]:
+        """The scale chip's pill (its segments together), None without it."""
+        segments = [r for name, r in rects.items() if name.startswith(_SCALE)]
+        if not segments:
+            return None
+        return segments[0].united(segments[-1])
+
+    def _chip_at(self, rects: dict[str, QRectF], pos: QPointF) -> Optional[str]:
+        """The scale chip's segment under `pos`: it comes before the bar, whose press area
+        reaches down over it."""
+        for name, rect in rects.items():
+            if name.startswith(_SCALE) and rect.contains(pos):
+                return name
+        return None
 
     def _speed_rects(self, un: Units, x: float, cy: float, room: float) -> dict[str, QRectF]:
         """− 1.25x + from `x`: as wide and tall as their text, whose font stops at a floor
@@ -2488,12 +2505,26 @@ class Transport(Overlay):
         )
 
     def _paint_times(self, p: QPainter, un: Units, rects: dict[str, QRectF]) -> None:
+        """The texts under the bar, at its ends; with the scale chip between them each ends
+        1u short of it, cut short where it would not."""
         first, second = self.texts()
         p.setFont(self._times_font(un))
         p.setPen(qcolor(PALETTE.text, 0.8))
         times = rects["times"]
-        p.drawText(times, Qt.AlignVCenter | Qt.AlignLeft, first)
-        p.drawText(times, Qt.AlignVCenter | Qt.AlignRight, second)
+        pill = self._scale_pill(rects)
+        if pill is None:
+            p.drawText(times, Qt.AlignVCenter | Qt.AlignLeft, first)
+            p.drawText(times, Qt.AlignVCenter | Qt.AlignRight, second)
+            return
+        fm = QFontMetricsF(p.font())
+        gap = un.px(1.0)
+        left = QRectF(times.left(), times.top(), pill.left() - gap - times.left(), times.height())
+        right_x = pill.right() + gap
+        right = QRectF(right_x, times.top(), times.right() - right_x, times.height())
+        for box, text, align in ((left, first, Qt.AlignLeft), (right, second, Qt.AlignRight)):
+            if box.width() > 0:
+                shown = fm.elidedText(text, Qt.ElideRight, box.width())
+                p.drawText(box, Qt.AlignVCenter | align, shown)
 
     def _paint_skips(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
         for name, icon, side in (
@@ -2575,6 +2606,7 @@ class Transport(Overlay):
                 qcolor(PALETTE.live),
                 dot_d / 2,
             )
+        self._paint_scales(p, un, rects, text)  # (under the knob, which may pass over it)
         self._paint_knob(p, un, kc)
         self._paint_bubble(p, un, seek, kc)
         self._paint_times(p, un, rects)
@@ -2582,7 +2614,6 @@ class Transport(Overlay):
         dark = qcolor(PALETTE.canvas)
         self._paint_play(p, rects["play"], dark)
         self._paint_speed(p, un, rects, text)
-        self._paint_scales(p, un, rects, text)
         chip = rects.get("golive")
         if chip is not None:
             fill_round(p, chip, qcolor(PALETTE.accent), chip.height() / 2)
@@ -2601,13 +2632,16 @@ class Transport(Overlay):
 
     def _paint_scales(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
         """The scale chip, as the mockup's: a pill with a thin light ring, a segment per scale,
-        the shown one filled with the accent, its name dark and bold."""
+        the shown one filled with the accent, its name dark and bold; one not offered now
+        (Programme where the guide knows nothing) dim."""
         segments = [(s, rects[_SCALE + s.value]) for s in Scale if _SCALE + s.value in rects]
         if not segments:
             return
         pill = segments[0][1].united(segments[-1][1])
         radius = pill.height() / 2
-        shown = self.scale()
+        shown, offered = self.scale(), self._offered()
+        dim = QColor(text)
+        dim.setAlphaF(text.alphaF() * 0.35)  # as the speed chip's − and + at their ends
         p.save()
         clip = QPainterPath()
         clip.addRoundedRect(pill, radius, radius)
@@ -2617,8 +2651,8 @@ class Transport(Overlay):
             if on:
                 p.fillRect(rect, qcolor(PALETTE.accent))
             p.setFont(self._scale_font(un, on))
-            p.setPen(qcolor(PALETTE.canvas) if on else text)
-            p.drawText(rect, Qt.AlignCenter, translate(SCALE_LABELS[scale]))
+            p.setPen(qcolor(PALETTE.canvas) if on else text if scale in offered else dim)
+            p.drawText(rect, Qt.AlignCenter, _scale_label(scale))
         p.restore()
         p.save()
         p.setPen(QPen(qcolor(PALETTE.text, 0.28), 1.0))
@@ -2779,7 +2813,7 @@ class Transport(Overlay):
             self._set_level_at(pos.x(), always=True)
             return
         seek = rects.get("seek")
-        if seek is not None and self._seekable():
+        if seek is not None and self._seekable() and self._chip_at(rects, pos) is None:
             if self._seek_hit(rects).contains(pos):
                 self._drag = self._frac_at(pos.x())
                 self._idle.stop()
@@ -2838,6 +2872,9 @@ class Transport(Overlay):
             if rect.contains(pos):
                 return name
         layout = self._layout()
+        chip = self._chip_at(layout, pos)
+        if chip is not None:
+            return chip
         for name, rect in self._hits(layout).items():
             if name == "seek":
                 rect = self._seek_hit(layout)
@@ -2962,6 +2999,13 @@ class Transport(Overlay):
             if rect.contains(pos):
                 title_signals[name].emit()
                 return
+        chip = self._chip_at(rects, pos)
+        if chip is not None:  # (the bar's rect reaches over its top)
+            scale = Scale(chip[len(_SCALE) :])
+            if scale in self._offered():  # a dim one does nothing
+                self._scale.choose(scale)
+                self.update()
+            return
         for name, hit in self._hits(rects).items():
             if not hit.contains(pos):
                 continue
@@ -2987,9 +3031,6 @@ class Transport(Overlay):
             elif name == "speed":
                 if self._speed != 1.0:
                     self._choose_speed(1.0, "the chip's 1x")
-            elif name.startswith(_SCALE):
-                self._scale.choose(Scale(name[len(_SCALE) :]))
-                self.update()
             elif name == "fullscreen":
                 self.fullscreenRequested.emit()
             elif name == "audio":
@@ -3126,6 +3167,7 @@ class Transport(Overlay):
         self._ticks = []
         self._spans = ()
         self._scale.reset()  # another channel starts at the default scale
+        self._framed_at = None
         self._edge = True
         self._edge_lag = None
         self._auto = None

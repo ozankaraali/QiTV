@@ -1,16 +1,20 @@
 """The seek bar's scales on the player controls: the programme, the last 3 hours or all of it,
-picked on the chip after the speed chip or with Z."""
+picked on the chip under the bar or with Z."""
 
+import json
 import os
+from pathlib import Path
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QFontMetricsF, QPainter
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
 from test_transport_timeshift import NOW, timeline
 
+from ui.overlays.painting import ui_units
 from ui.overlays.seek_scale import Scale, Span
 from ui.overlays.transport import Transport
 
@@ -18,6 +22,7 @@ DAY = 86_400.0  # a channel's 24 h server window, its live edge at DAY (19:42)
 BEHIND = DAY - 3_600.0  # an hour behind live (18:42)
 FILM = Span(DAY - 4_800.0, DAY + 3_300.0, "The Long Harbour")  # 18:22 to 20:37
 ALL_THREE = (Scale.PROGRAMME, Scale.HOURS, Scale.ALL)
+SEGMENTS = {s: f"scale:{s.value}" for s in ALL_THREE}
 
 
 def day(**changes):
@@ -154,10 +159,152 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(t.texts()[0], "16:42")
         self.assertFalse(t.grab().isNull())
 
+    def chip(self, t):
+        """The chip's pill: its segments' rects together (None without it)."""
+        rects = [r for n, r in t._layout().items() if n.startswith("scale:")]
+        if not rects:
+            return None
+        pill = rects[0]
+        for r in rects[1:]:
+            pill = pill.united(r)
+        return pill
+
+    def row(self, t):
+        """The controls row's rects (all but the bar, its times and the chip)."""
+        return {
+            n: r.getRect()
+            for n, r in t._layout().items()
+            if n not in ("seek", "times") and not n.startswith("scale:")
+        }
+
+    def test_the_chip_sits_under_the_bar_and_the_row_is_as_before(self):
+        t = self.guided()
+        pill, seek, times = self.chip(t), t.seek_rect(), t._layout()["times"]
+        self.assertAlmostEqual(pill.center().x(), seek.center().x(), delta=1.0)
+        self.assertAlmostEqual(pill.center().y(), times.center().y(), delta=1.0)
+        self.assertGreater(pill.top(), seek.center().y() + 4)  # never on the line
+        self.assertLess(pill.bottom(), t.button_rect("play").top())
+        short = self.make()  # under an hour: no chip, the row as it ever was
+        short.show_timeshift("Harbour TV", "The Long Harbour")
+        short.update_timeline(timeline(), [], [FILM])
+        self.assertIsNone(self.chip(short))
+        self.assertEqual(self.row(t), self.row(short))
+        self.assertIn("open_library", self.row(t))  # the Library button stays
+        crowded = self.guided()
+        crowded.set_pip_state(True, False)
+        crowded.set_grid_state(True, False)
+        self.assertEqual(crowded.scales(), ALL_THREE)  # every button and the whole chip
+
+    def test_a_click_on_each_segment_chooses_it_and_never_seeks(self):
+        t = self.guided()
+        to = QSignalSpy(t.seekToRequested)
+        for scale in (Scale.ALL, Scale.HOURS, Scale.PROGRAMME, Scale.ALL):
+            rect = t.button_rect(SEGMENTS[scale])
+            for point in (rect.center(), QPointF(rect.center().x(), rect.top() + 1)):
+                with self.subTest(scale=scale, y=point.y()):
+                    self.assertEqual(t.control_at(point), SEGMENTS[scale])
+                    if point.y() < rect.center().y():  # where a press also reaches the bar
+                        self.assertTrue(t._seek_hit(t._layout()).contains(point))
+                    t.step_scale()  # (another scale first)
+                    QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+                    self.assertIs(t.scale(), scale)
+                    self.assertIsNone(t._drag)
+        self.assertEqual(to.count(), 0)
+
+    def test_a_programme_the_guide_does_not_know_keeps_its_place_dim(self):
+        # Ten hours back nothing in the guide: Programme's segment stays, dim, and does nothing.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        t.update_timeline(day(position=DAY - 36_000.0, lag=36_000.0), [], [FILM])
+        self.assertEqual(t.scales(), (Scale.HOURS, Scale.ALL))
+        self.assertIn("scale:programme", t._layout())
+        self.click(t, "scale:programme")
+        self.assertIs(t.scale(), Scale.HOURS)
+        self.assertTrue(t.step_scale())
+        self.assertIs(t.scale(), Scale.ALL)
+        self.assertTrue(t.step_scale())
+        self.assertIs(t.scale(), Scale.HOURS)  # Z passes over it
+        self.assertFalse(t.grab().isNull())
+
+    def test_the_labels_under_the_bar_leave_the_chip_its_room(self):
+        long_title = "The Long Harbour and the Lighthouse Keepers of the Northern Isles at Dawn"
+        for width, height in ((1280, 720), (480, 270)):
+            t = self.make(width, height)
+            t.show_timeshift("Harbour TV", long_title)
+            t.update_timeline(day(), [], [Span(FILM.start, FILM.end, long_title)])
+            drawn: list = []
+            original = QPainter.drawText
+
+            def record(painter, *args, _drawn=drawn, _original=original):
+                if isinstance(args[0], QRectF) and isinstance(args[-1], str):
+                    _drawn.append((QRectF(args[0]), args[-1]))
+                return _original(painter, *args)
+
+            QPainter.drawText = record
+            try:
+                t.grab()
+            finally:
+                QPainter.drawText = original
+            gap = ui_units(width).px(1.0)
+            pill = self.chip(t)
+            left = [(r, x) for r, x in drawn if x.startswith("18:22")]
+            right = [(r, x) for r, x in drawn if x.startswith("−1:")]  # behind live
+            with self.subTest(width=width):
+                self.assertEqual(len(left), 1, drawn)
+                rect, text = left[0]
+                self.assertTrue(text.endswith("…"), text)
+                self.assertLessEqual(rect.right(), pill.left() - gap + 0.5)
+                rect, text = right[-1]
+                self.assertGreaterEqual(rect.left(), pill.right() + gap - 0.5)
+                font = t._times_font(ui_units(width))
+                self.assertLessEqual(QFontMetricsF(font).horizontalAdvance(text), rect.width() + 1)
+
+    def test_a_seek_while_paused_moves_the_view_and_a_pause_alone_never_does(self):
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        far = DAY - 30_000.0
+        t.update_timeline(day(position=far, lag=30_000.0, paused=True), [])
+        self.assertIs(t.scale(), Scale.HOURS)
+        self.assertAlmostEqual(t.fraction_of(far), 0.5, delta=0.002)  # the 3 h around it
+        seek = far - 18_000.0  # a seek 5 h back while paused: the 3 h move to it
+        t.update_timeline(day(position=seek, lag=48_000.0, paused=True), [])
+        self.assertAlmostEqual(t.fraction_of(seek), 0.5, delta=0.002)
+        for grown in (60.0, 3_600.0):  # paused: the live edge moves on, the position stays
+            t.update_timeline(
+                day(
+                    position=seek,
+                    end=DAY + grown,
+                    live_edge=DAY + grown,
+                    lag=48_000.0 + grown,
+                    paused=True,
+                ),
+                [],
+            )
+            self.assertAlmostEqual(t.fraction_of(seek), 0.5, delta=0.002)
+            self.assertAlmostEqual(t.fraction_of(seek - 5_400.0), 0.0, delta=0.002)
+
+    def test_a_guide_change_while_paused_moves_nothing(self):
+        t = self.guided()
+        t.update_timeline(day(paused=True), [], [FILM])
+        moved = Span(FILM.start - 1_800.0, FILM.end, FILM.title)  # the guide moved its start
+        t.update_timeline(day(paused=True), [], [moved])
+        self.assertEqual(t.texts()[0], "18:22 · The Long Harbour")
+        t.update_timeline(day(), [], [moved])  # playing again: the guide's
+        self.assertEqual(t.texts()[0], "17:52 · The Long Harbour")
+
+    def test_the_chip_labels_have_their_own_context(self):
+        # Never the channel group's "All" (a plural in many languages).
+        path = Path(__file__).resolve().parents[1] / "i18n" / "template.json"
+        template = json.loads(path.read_text(encoding="utf-8"))
+        for text in ("Programme", "3 h", "All"):
+            self.assertIn(f"seek bar scale|{text}", template)
+        self.assertNotIn("seek bar", template["@context"].get("All", ""))
+
     def test_narrow_bar_has_no_chip_and_z_does_nothing(self):
+        # Narrower than the chip with 14 u either side: none (nor in the times row's way).
         t = self.guided()
         self.click(t, "scale:all")
-        t.setGeometry(0, 0, 480, 270)
+        t.setGeometry(0, 0, 160, 90)
         self.assertEqual([n for n in t._layout() if n.startswith("scale:")], [])
         self.assertEqual(t.scales(), ())
         self.assertFalse(t.step_scale())
