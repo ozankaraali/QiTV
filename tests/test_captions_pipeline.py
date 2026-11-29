@@ -2472,6 +2472,7 @@ class StepDownTests(unittest.TestCase):
             "large": True,
             "turkish": True,
             "turkish_lm": True,  # 2.12.1: the Turkish model's LM
+            "turkish_update": True,  # 2.16: the Hub's newer files of it (none newer)
             "european": True,
             "cohere": True,
         }
@@ -2625,6 +2626,78 @@ class StepDownTests(unittest.TestCase):
         self.assertEqual((self.toasts, self.stopped, self.card.asked), ([], [], []))
         self.captions._offer_specialist()
         self.assertEqual(started, ["turkish_lm"])  # not again while QiTV runs
+
+    # ---- 2.16: our models' newest files, from the Hub --------------------------------------
+    def test_the_hub_is_asked_once_while_qitv_runs_on_a_thread_of_its_own(self):
+        import threading
+        from unittest import mock
+
+        asked = []
+
+        def check():
+            asked.append(threading.current_thread().name)
+            return False
+
+        self.captions._hub_asked = False
+        with (
+            mock.patch("services.captions.hub.due", return_value=True),
+            mock.patch("services.captions.hub.check", side_effect=check),
+        ):
+            self.captions._ask_hub()
+            self.captions._ask_hub()  # (captions on again)
+            deadline = time.monotonic() + 5
+            while not asked and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertEqual(asked, ["qitv-captions-hub"])
+
+    def test_newer_files_on_the_hub_come_unasked_for_the_model_in_use(self):
+        from unittest import mock
+
+        self.disk["turkish_update"] = False
+        self.captions._language = ("Turkish", "")
+        started: list = []
+        self.captions._start_download = lambda: started.append(self.captions._fetching)
+        with mock.patch(
+            "services.captions.models.download_size", side_effect=AssertionError("asked")
+        ):
+            self.captions._on_hub_checked(False)  # nothing changed: nothing looked at
+            self.assertEqual(started, [])
+            self.captions._on_hub_checked(True)
+        self.assertEqual((self.card.asked, started), ([], ["turkish_update"]))
+        self.assertFalse(self.captions.downloading())  # quiet: the captions say what they would
+        download = object()
+        self.captions._download = download
+        self.disk["turkish_update"] = True
+        self.sent.clear()
+        with self.assertLogs("ui.captions_controller", "INFO") as logs:
+            self.captions._on_downloaded(download)
+        self.assertIn("from its next load", "\n".join(logs.output))
+        self.assertEqual((self.stopped, self.loaded, self.toasts), ([], [], []))  # no restart
+
+    def test_newer_files_that_fail_are_logged_and_the_model_reads_what_it_has(self):
+        self.disk["turkish_update"] = False
+        self.captions._language = ("Turkish", "")
+        started: list = []
+        self.captions._start_download = lambda: started.append(self.captions._fetching)
+        self.captions._on_hub_checked(True)
+        download = object()
+        self.captions._download = download
+        with self.assertLogs("ui.captions_controller", "WARNING") as logs:
+            self.captions._on_download_failed(download, "Download failed: sha256 mismatch")
+        self.assertIn("newest files", "\n".join(logs.output))
+        self.assertEqual((self.toasts, self.stopped, self.card.asked), ([], [], []))
+        self.captions._offer_specialist()
+        self.assertEqual(started, ["turkish_update"])  # not again while QiTV runs
+
+    def test_the_load_names_the_encoder_and_decoder_read(self):
+        self.captions._load_model()
+        spec = self.loaded[-1]
+        self.assertTrue(spec["turkish_encoder"].endswith("encoder_model_quantized.onnx"))
+        self.assertTrue(spec["turkish_decoder"].endswith("decoder_model_merged_quantized.onnx"))
+        self.disk["turkish"] = False
+        self.captions._load_model()
+        spec = self.loaded[-1]
+        self.assertEqual((spec["turkish_encoder"], spec["turkish_decoder"]), (None, None))
 
     def test_the_load_names_the_lm_once_it_is_here_beside_the_model(self):
         self.captions._load_model()

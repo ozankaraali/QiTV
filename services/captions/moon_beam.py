@@ -240,8 +240,9 @@ class BeamReader:
         threads: int = 2,
         settings: Settings = Settings(),
         library: Union[str, os.PathLike[str], None] = None,
+        files: Optional[dict[str, Union[str, os.PathLike[str]]]] = None,
     ) -> None:
-        self.model = MoonshineOrt(folder, threads, library)
+        self.model = MoonshineOrt(folder, threads, library, files)
         self.lm = NgramLM(lm) if lm else None
         self.scores = LmScores(self.lm) if self.lm is not None else None
         self.settings = settings

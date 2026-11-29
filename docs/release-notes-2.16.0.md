@@ -80,6 +80,13 @@ others' distributions, which may have malware.**
   picture can open a few seconds before a programme's start; the bar shows the programme you
   went to all the same, paused too, and so does a click on a block of **All**.
 
+### AI captions
+- **QiTV's own Turkish model keeps itself up to date.** While AI captions are on, QiTV looks at
+  the model's repository on Hugging Face once a day. When newer files are there, it downloads
+  them quietly, checks each one, and reads Turkish with them from the next time captions start.
+  Until all of them have arrived, the files you have keep working, and the files an older QiTV
+  on the same computer reads stay as they are.
+
 ### On the phone
 - **The Library chooses its provider.** With two providers or more that have films or series,
   the providers are above the genres, as in the channel list, and the phone's choice never moves

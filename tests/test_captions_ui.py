@@ -1055,6 +1055,7 @@ class TranslationTests(unittest.TestCase):
         self.disk["translation"] = True
         self.disk["turkish_lm"] = True  # 2.12.1: the Turkish model's LM
         self.disk["translation_update"] = True  # 2.13.2: the translation model's new graph
+        self.disk["turkish_update"] = True  # 2.16: the Hub's newer files of the Turkish model
         self.captions._here = lambda name: self.disk[name]
         self.toasts = []
         self.captions._toast = lambda text, kind="info": self.toasts.append(text)

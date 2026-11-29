@@ -216,7 +216,13 @@ class _Model:
                 from services.captions.moon_reading import TurkishReader
 
                 lm = spec.get("turkish_lm")
-                beam = BeamReader(folder, None, threads=min(2, threads))
+                # 2.16: its encoder and decoder where the load names them (the Hub's newer ones)
+                files = {
+                    part: spec[f"turkish_{part}"]
+                    for part in ("encoder", "decoder")
+                    if spec.get(f"turkish_{part}")
+                }
+                beam = BeamReader(folder, None, threads=min(2, threads), files=files)
                 self.beam = self.turkish = TurkishReader(beam, Path(lm) if lm else None)
                 self.moonshine = True
             except Exception as error:
