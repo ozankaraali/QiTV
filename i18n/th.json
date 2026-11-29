@@ -212,7 +212,7 @@
   "Clears the username and the password.": "ล้างชื่อผู้ใช้และรหัสผ่าน",
   "Click a programme in the guide below, or record a channel by the clock.": "คลิกรายการในผังรายการด้านล่าง หรือบันทึกช่องตามเวลาที่เลือก",
   "Click to try again": "คลิกเพื่อลองอีกครั้ง",
-  "Click: play it from {time}": "คลิก: เล่นตั้งแต่ {time}",
+  "Click: play it from {time}": "คลิก: เล่นตั้งแต่ต้นรายการ ({time})",
   "Close": "ปิด",
   "Close picture in picture": "ปิดภาพซ้อนภาพ",
   "Close picture-in-picture (P)": "ปิดภาพซ้อนภาพ (P)",

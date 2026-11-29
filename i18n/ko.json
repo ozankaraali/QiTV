@@ -212,7 +212,7 @@
   "Clears the username and the password.": "사용자 이름과 비밀번호를 지워요.",
   "Click a programme in the guide below, or record a channel by the clock.": "아래 편성표에서 프로그램을 클릭하거나, 시간을 지정해 채널을 녹화하세요.",
   "Click to try again": "클릭해 다시 시도",
-  "Click: play it from {time}": "클릭: {time}부터 재생",
+  "Click: play it from {time}": "클릭: 처음부터 재생돼요 ({time})",
   "Close": "닫기",
   "Close picture in picture": "PIP 닫기",
   "Close picture-in-picture (P)": "PIP 닫기 (P)",

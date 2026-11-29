@@ -212,7 +212,7 @@
   "Clears the username and the password.": "Kullanıcı adını ve parolayı temizler.",
   "Click a programme in the guide below, or record a channel by the clock.": "Aşağıdaki rehberden bir programa tıklayın ya da bir kanalı belirli bir saatte kaydedin.",
   "Click to try again": "Yeniden denemek için tıklayın",
-  "Click: play it from {time}": "Tıklayın: {time} saatinden oynatın",
+  "Click: play it from {time}": "Tıklayın: başından oynatılır ({time})",
   "Close": "Kapat",
   "Close picture in picture": "Resim içinde resmi kapat",
   "Close picture-in-picture (P)": "Resim içinde resmi kapat (P)",

@@ -212,7 +212,7 @@
   "Clears the username and the password.": "ユーザー名とパスワードを消去します。",
   "Click a programme in the guide below, or record a channel by the clock.": "下の番組表で番組をクリックするか、時間を指定してチャンネルを録画してください。",
   "Click to try again": "クリックして再試行",
-  "Click: play it from {time}": "クリック: {time}から再生",
+  "Click: play it from {time}": "クリックで最初から再生 ({time})",
   "Close": "閉じる",
   "Close picture in picture": "ピクチャ・イン・ピクチャを閉じる",
   "Close picture-in-picture (P)": "ピクチャ・イン・ピクチャを閉じる（P）",

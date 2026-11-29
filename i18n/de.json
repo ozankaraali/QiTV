@@ -214,7 +214,7 @@
   "Clears the username and the password.": "Löscht Benutzername und Passwort.",
   "Click a programme in the guide below, or record a channel by the clock.": "Klicken Sie unten im TV-Guide auf eine Sendung, oder nehmen Sie einen Sender zu einer Uhrzeit auf.",
   "Click to try again": "Zum erneuten Versuch klicken",
-  "Click: play it from {time}": "Klicken: ab {time} abspielen",
+  "Click: play it from {time}": "Klicken: startet am Anfang der Sendung ({time})",
   "Close": "Schließen",
   "Close picture in picture": "Bild im Bild schließen",
   "Close picture-in-picture (P)": "Bild-in-Bild schließen (P)",

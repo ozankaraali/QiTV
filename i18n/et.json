@@ -214,7 +214,7 @@
   "Clears the username and the password.": "Kustutab kasutajanime ja parooli.",
   "Click a programme in the guide below, or record a channel by the clock.": "Klõpsake allolevas telekavas saatel või salvestage kanalit kindlal ajal.",
   "Click to try again": "Uuesti proovimiseks klõpsake",
-  "Click: play it from {time}": "Klõpsa: esita alates {time}",
+  "Click: play it from {time}": "Klõpsa: algab algusest ({time})",
   "Close": "Sulge",
   "Close picture in picture": "Sulge pilt pildis",
   "Close picture-in-picture (P)": "Sulge pilt pildis (P)",

@@ -214,7 +214,7 @@
   "Clears the username and the password.": "ইউজারনেম ও পাসওয়ার্ড মুছে দেয়।",
   "Click a programme in the guide below, or record a channel by the clock.": "নিচের গাইডে একটি অনুষ্ঠানে ক্লিক করুন, অথবা নির্দিষ্ট সময়ে একটি চ্যানেল রেকর্ড করুন।",
   "Click to try again": "আবার চেষ্টা করতে ক্লিক করুন",
-  "Click: play it from {time}": "ক্লিক করুন: {time} থেকে চালান",
+  "Click: play it from {time}": "ক্লিক করুন: শুরু থেকে চলবে ({time})",
   "Close": "বন্ধ করুন",
   "Close picture in picture": "পিকচার-ইন-পিকচার বন্ধ করুন",
   "Close picture-in-picture (P)": "পিকচার-ইন-পিকচার বন্ধ করুন (P)",
