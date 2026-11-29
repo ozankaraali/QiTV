@@ -75,10 +75,11 @@ the time away (`behind`).
 Scales: the time-shift bar spans the programme watched (the guide's, `spans`), the last 3 hours
 or all it reaches (ui/overlays/seek_scale.py says which a timeline offers and what each spans).
 Where it offers two or more, a chip in the times row under the bar, centred on it, names them
-("Programme | 3 h | All"), the one shown filled with the accent; a click on a segment picks it
-(before the bar, whose press area reaches over its top above the line; All's strip keeps clear
-of it), and Z (`step_scale`) the next. Where the guide knows nothing at the position it reads
-"3 h | All" (centred on the bar, a narrower chip moves no button). The texts under the bar
+("Programme | 3 h | All"), the one shown filled with the accent; its top a little under the
+row's (`_CHIP_DROP_U`: clear of the knob's foot, All's upright one too, and of the bar's press
+area); a click on a segment picks it, and Z (`step_scale`) the next. Where the guide knows
+nothing at the position it reads "3 h | All" (centred on the bar, a narrower chip moves no
+button). The texts under the bar
 end 1u short of the chip, cut short where they would not; the small windows have none (the
 mini window mode: the mini player, the desktop picture
 in picture's controls; and a bar under 560 px), and their bar shows the default scale (the
@@ -368,6 +369,9 @@ SCALE_LABELS = {
 }
 _SCALE = "scale:"  # the chip's segments' names: "scale:programme", "scale:hours", "scale:all"
 _SCALE_MIN_BAR_PX = 560.0  # a narrower seek bar has no scale chip (nor the mini window's)
+# The scale chip's top this far (u) under the times row's: clear of the knob's foot (All's
+# upright knob reaches `_UPRIGHT_OVER_U` under the strip) and of the bar's press area.
+_CHIP_DROP_U = 0.4
 
 
 def _scale_label(scale: Scale) -> str:
@@ -2114,9 +2118,10 @@ class Transport(Overlay):
 
     def _strip_rect(self, line: QRectF, times: QRectF) -> QRectF:
         """All with a guide: the bar's rect is the strip's, `_STRIP_U` tall where the line's
-        was, its bottom clear of the scale chip (which reaches over the times row's top: the
-        band under the blocks would run under it). The times, the chip and the buttons keep
-        their places; the controls reach higher (`controls_top`)."""
+        was, its bottom over the times row by half what a chip outgrows the row and 0.3u (the
+        band under the blocks clear of the times; the upright knob's foot clear of the chip,
+        `_CHIP_DROP_U` under the row's top). The times, the chip and the buttons keep their
+        places; the controls reach higher (`controls_top`)."""
         un = ui_units(self.width())
         h = float(un.px(_STRIP_U))
         clear = max(0.0, (self._chip_h(un) - times.height()) / 2) + un.px(0.3)
@@ -2438,8 +2443,9 @@ class Transport(Overlay):
         return un.font(1.2, QFont.Weight.Bold if on else QFont.Weight.DemiBold)
 
     def _scale_rects(self, un: Units, seek: QRectF, times: QRectF) -> dict[str, QRectF]:
-        """The scale chip in the times row under the bar, centred on the bar's middle (taller
-        than the times, it reaches into the gap above the buttons, never onto the line): a
+        """The scale chip in the times row under the bar, centred on the bar's middle, its top
+        `_CHIP_DROP_U` under the row's (taller than the times, it reaches into the gap above
+        the buttons, never up to the knob's foot): a
         segment per offered scale ("scale:programme" …), each as wide as its label, when the
         timeline offers two or more ("3 h | All" where the guide knows nothing at the
         position: centred, the narrower chip moves no button). None in the small windows: the
@@ -2452,7 +2458,7 @@ class Transport(Overlay):
         pad = un.px(1.0)
         widths = [2 * pad + fm.horizontalAdvance(_scale_label(s)) for s in offered]
         h = self._chip_h(un)
-        x, top = seek.center().x() - sum(widths) / 2, times.center().y() - h / 2
+        x, top = seek.center().x() - sum(widths) / 2, times.top() + un.px(_CHIP_DROP_U)
         rects: dict[str, QRectF] = {}
         for s, w in zip(offered, widths):
             rects[_SCALE + s.value] = QRectF(x, top, w, h)
@@ -2467,8 +2473,8 @@ class Transport(Overlay):
         return segments[0].united(segments[-1])
 
     def _chip_at(self, rects: dict[str, QRectF], pos: QPointF) -> Optional[str]:
-        """The scale chip's segment under `pos`: it comes before the bar, whose press area
-        reaches down over its top above the line (All's strip keeps clear of it)."""
+        """The scale chip's segment under `pos` (under the bar's press area, which ends at the
+        times row)."""
         for name, rect in rects.items():
             if name.startswith(_SCALE) and rect.contains(pos):
                 return name

@@ -287,8 +287,9 @@ class ScaleTests(unittest.TestCase):
         t = self.guided()
         pill, seek, times = self.chip(t), t.seek_rect(), t._layout()["times"]
         self.assertAlmostEqual(pill.center().x(), seek.center().x(), delta=1.0)
-        self.assertAlmostEqual(pill.center().y(), times.center().y(), delta=1.0)
-        self.assertGreater(pill.top(), seek.center().y() + 4)  # never on the line
+        un = ui_units(t.width())
+        self.assertAlmostEqual(pill.top(), times.top() + un.px(0.4), delta=1.0)  # a bit down
+        self.assertGreater(pill.top(), seek.bottom())  # never on the line nor the knob's foot
         self.assertLess(pill.bottom(), t.button_rect("play").top())
         short = self.make()  # under an hour: no chip, the row as it ever was
         short.show_timeshift("Harbour TV", "The Long Harbour")
@@ -309,11 +310,8 @@ class ScaleTests(unittest.TestCase):
             for point in (rect.center(), QPointF(rect.center().x(), rect.top() + 1)):
                 with self.subTest(scale=scale, y=point.y()):
                     self.assertEqual(t.control_at(point), SEGMENTS[scale])
-                    if point.y() < rect.center().y():  # where a press also reaches the line's
-                        # bar (All's strip, taller, keeps clear of the chip: its band would
-                        # run under it)
-                        hit = t._seek_hit(t._layout()).contains(point)
-                        self.assertEqual(hit, not t.blocks())
+                    # the bar's press area ends over the chip's top
+                    self.assertFalse(t._seek_hit(t._layout()).contains(point))
                     t.step_scale()  # (another scale first)
                     QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
                     self.assertIs(t.scale(), scale)
@@ -451,8 +449,10 @@ class ScaleTests(unittest.TestCase):
         self.assertAlmostEqual(t.fraction_of(behind), knob, delta=0.002)
         self.assertAlmostEqual(t.fraction_of(DAY - 10_800.0), 0.0, delta=0.002)
 
-    def test_a_press_on_the_knob_over_the_chip_grabs_the_knob(self):
-        # All, half the day back: the knob sits in the bar's middle, over the chip ("3 h").
+    def test_the_knob_over_the_chip_keeps_clear_of_it(self):
+        # All, half the day back: the knob sits in the bar's middle, over the chip ("3 h"),
+        # its foot clear of the chip's top (the owner, 2.16: "a bit more down"). A press on
+        # the knob's foot holds the knob; one on the chip's top picks its segment.
         t = self.make()
         t.show_timeshift("Harbour TV", "")
         middle = DAY / 2
@@ -463,16 +463,14 @@ class ScaleTests(unittest.TestCase):
         radius = (un.px(1.7) + 2 * un.px(0.35)) / 2
         centre = QPointF(seek.x() + seek.width() * t.fraction_of(middle), seek.center().y())
         under = [n for n in t._layout() if n.startswith("scale:")]
-        segment = next(
-            t.button_rect(n)
-            for n in under
-            if t.button_rect(n).left() <= centre.x() <= t.button_rect(n).right()
+        name = next(
+            n for n in under if t.button_rect(n).left() <= centre.x() <= t.button_rect(n).right()
         )
-        below = QPointF(centre.x(), (segment.top() + centre.y() + radius) / 2)
-        self.assertTrue(segment.contains(below))  # (both the knob's and the chip's)
-        self.assertLess(below.y() - centre.y(), radius)
+        segment = t.button_rect(name)
+        self.assertGreater(segment.top(), centre.y() + radius + 1)  # the knob's foot clear
+        foot = QPointF(centre.x(), centre.y() + radius - 1)
         to = QSignalSpy(t.seekToRequested)
-        for point in (centre, below):
+        for point in (centre, foot):
             with self.subTest(y=point.y()):
                 self.assertEqual(t.control_at(point), "seek")
                 QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
@@ -480,6 +478,7 @@ class ScaleTests(unittest.TestCase):
                 QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
                 self.assertIs(t.scale(), Scale.ALL)
         self.assertEqual(to.count(), 2)  # each a seek where it was let go
+        self.assertEqual(t.control_at(QPointF(centre.x(), segment.top() + 1)), name)
 
     def test_z_steps_from_the_scale_shown_now(self):
         # Programme shown, the controls hidden, a seek 10 h back where the guide knows nothing:
@@ -1209,8 +1208,8 @@ class ScaleTests(unittest.TestCase):
         hover(t, QPointF(times.left() + 20, times.center().y()))
         self.assertIsNone(t.hover_card())
         chip = t.button_rect("scale:hours")
-        top = QPointF(chip.center().x(), chip.top() + 1)  # where it reaches over the bar's foot
-        self.assertTrue(t._seek_hit(layout).contains(top))
+        top = QPointF(chip.center().x(), chip.top() + 1)
+        self.assertFalse(t._seek_hit(layout).contains(top))  # under the bar's press area
         for point in (chip.center(), top, t.button_rect("play").center()):
             with self.subTest(point=point):
                 hover(t, point)
