@@ -26,7 +26,7 @@ L (Go live) is live within 6 s, at most target + 0.75 s (stay-live's band) + the
 segment's length (the starts it can land on are a segment apart) + 0.5 s (VLC's open) behind,
 and at the end of the 6 s it holds there or closes in (2.1's stay-live keeps 1x inside its dead
 band and nudges only after 15 s outside it: not drifting away is enough); ← moves
-the position back 8-12 s; 1.5x is applied and returns to 1x once stay-live is back at live;
+the position back 13-17 s; 1.5x is applied and returns to 1x once stay-live is back at live;
 Catch-up (2.2; 2.7 through the buffer): Channel 3 is given an archive (an M3U "append" type its
 source serves, starting mid-packet and mid-GOP as a real panel's does); a seek 5 minutes before
 its buffer probes the archive and plays it through the buffer (a server part of the live
@@ -231,9 +231,9 @@ GO_LIVE_HOLD_S = 0.5  # how far the lag may rise after landing (VLC's position j
 # slow runner's VLC takes longer to open, so the lag settles higher than where it landed).
 GO_LIVE_STILL_S = 3.0
 GO_LIVE_DRIFT_S_PER_S = 0.06
-HISTORY_S = 14.0  # buffered behind the position before the seek: 10 s back stays inside it
-HISTORY_TIMEOUT_MS = 20_000
-SEEK_BACK = (8.0, 12.0)  # seconds the position may move back for ← (10 s, segment-aligned)
+HISTORY_S = 19.0  # buffered behind the position before the seek: 15 s back stays inside it
+HISTORY_TIMEOUT_MS = 25_000
+SEEK_BACK = (13.0, 17.0)  # seconds the position may move back for ← (15 s, segment-aligned)
 SPEED = 1.5
 SPEED_TIMEOUT_MS = 3_000
 CATCH_UP_TIMEOUT_MS = 60_000  # at 1.5x the lag shrinks by only 0.5 s a second
@@ -254,7 +254,7 @@ PAUSE_CHECK = f"{PIPELINE_PREFIX}a 4 s pause leaves it at least 3 s behind live"
 GO_LIVE_CHECK = (
     f"{PIPELINE_PREFIX}Go live is live within 6 s, at most a segment past the band, and holding"
 )
-SEEK_CHECK = f"{PIPELINE_PREFIX}seeking back 10 s moves the position back 8-12 s"
+SEEK_CHECK = f"{PIPELINE_PREFIX}seeking back 15 s moves the position back 13-17 s"
 SPEED_CHECK = f"{PIPELINE_PREFIX}1.5x is applied while time-shifted"
 LIVE_AGAIN_CHECK = f"{PIPELINE_PREFIX}the speed returns to 1x once back at live"
 NO_HELPER_CHECK = f"{PIPELINE_PREFIX}no live helper process remains after the close"
@@ -1774,8 +1774,8 @@ class Driver:
         yield GO_LIVE_MS
         report.check(GO_LIVE_CHECK, *self._judge_go_live(pressed, segment))
 
-        # 5. Seek back 10 s (←): the position moves back 8-12 s (segments are about 2 s).
-        report.step("pipeline 5. seek back 10 s")
+        # 5. Seek back 15 s (←): the position moves back 13-17 s (segments are about 2 s).
+        report.step("pipeline 5. seek back 15 s")
         buffered = yield from self._wait(lambda: self._history() >= HISTORY_S, HISTORY_TIMEOUT_MS)
         before = yield from self._fresh(time.monotonic())
         pressed = time.monotonic()
