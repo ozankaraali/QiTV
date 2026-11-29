@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import json
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -27,10 +28,12 @@ from services.remote.protocol import (
     Get,
     Held,
     Opened,
+    OpenItem,
     Paired,
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Status,
@@ -40,11 +43,12 @@ from services.remote.protocol import (
     WatchHere,
 )
 from services.search import Hit
-from ui import remote_controller
+from ui import quit_reason, remote_controller
 from ui.keymap import Action
 from ui.library.search_session import SearchSession
 from ui.link_lanes import Target
 from ui.remote_controller import PHONE_GONE_TEXT
+from ui.stream_question import ScheduledRecording
 
 
 class RemoteDispatchTests(WindowCase):
@@ -537,6 +541,84 @@ class PhoneQuestionTests(WindowCase):
         self.assertEqual(asked_on, ["s8"])
 
 
+class PhoneQuitTests(WindowCase):
+    """2.16: the phone's Quit QiTV (its page asked first) quits as QiTV's own Quit does
+    (TVWindow.quit_chosen, stubbed here); while channels record, the desktop's question comes
+    first, on that phone: Quit stops them and quits, Keep recording keeps QiTV open."""
+
+    def connect(self):
+        remote = self.window.remote
+        self.hub = mock.Mock()
+        remote.hub = self.hub
+        self.addCleanup(setattr, remote, "hub", None)
+        remote._phones.add("s8")
+        self.addCleanup(remote._phones.discard, "s8")
+        quitting = mock.patch.object(self.window, "quit_chosen")
+        self.quit_chosen = quitting.start()
+        self.addCleanup(quitting.stop)
+
+    def sent(self, kind):
+        calls = self.hub.send.call_args_list
+        return [c.args[1] for c in calls if c.args[0] == "s8" and c.args[1]["t"] == kind]
+
+    def recording(self):
+        """A channel recording on schedule (it has no player of its own to stop)."""
+        question = self.window.controller._question
+        recordings = question._recordings
+        scheduled = ScheduledRecording("sched", {"name": "Quayside"}, 1.0)
+        question._recordings = lambda: [scheduled]
+        self.addCleanup(setattr, question, "_recordings", recordings)
+
+    def quit(self):
+        self.window.remote.bridge.post(QuitQiTV("s8"))
+        pause(30)
+
+    def test_nothing_recording_quits_as_qitvs_own_quit(self):
+        self.connect()
+        self.quit()
+        self.assertTrue(wait_until(lambda: self.quit_chosen.called))
+        self.quit_chosen.assert_called_once_with(quit_reason.PHONE)  # its log says the phone
+        self.assertEqual(self.sent("ask"), [])
+
+    def test_while_recording_the_phone_is_asked_first_and_quit_quits(self):
+        self.connect()
+        self.recording()
+        self.quit()
+        [ask] = self.sent("ask")
+        self.assertEqual((ask["yes"], ask["no"]), ("Quit", "Keep recording"))
+        self.assertIn("Quayside", ask["text"])
+        self.assertFalse(self.quit_chosen.called)
+        self.window.remote.bridge.post(Answered("s8", ask["id"], True))
+        self.assertTrue(wait_until(lambda: self.quit_chosen.called))
+        self.quit_chosen.assert_called_once_with(quit_reason.PHONE)
+        self.assertEqual(self.sent("play"), [])
+
+    def test_keep_recording_keeps_qitv_open_and_says_nothing_more(self):
+        self.connect()
+        self.recording()
+        self.quit()
+        [ask] = self.sent("ask")
+        self.window.remote.bridge.post(Answered("s8", ask["id"], False))
+        pause(50)
+        self.assertFalse(self.quit_chosen.called)
+        self.assertEqual((self.sent("play"), self.sent("unask")), ([], []))  # not a Watch's
+
+    def test_a_newer_question_closes_it_and_a_phone_that_leaves_keeps_qitv_open(self):
+        self.connect()
+        self.recording()
+        self.quit()
+        [ask] = self.sent("ask")
+        self.window.controller.phoneSettled.emit("s8")  # the TV's question stands for it
+        self.assertEqual(self.sent("unask"), [{"t": "unask", "id": ask["id"]}])
+        self.assertEqual(self.sent("play"), [])
+        self.quit()
+        with mock.patch.object(self.window.controller, "answer_phone") as answer:
+            self.window.remote.bridge.post(Closed("s8", None))
+            self.assertTrue(wait_until(lambda: answer.called))
+        answer.assert_called_once_with(False)
+        self.assertFalse(self.quit_chosen.called)
+
+
 class PhoneTracksTests(WindowCase):
     """2.9: the phone's Subtitles and Sound sheets: the list when one opens and each change
     after it, a pick acting on what plays large only, and AI captions' download question on
@@ -906,6 +988,80 @@ class WatchHereTests(WindowCase):
         with mock.patch.object(controller, "refresh_lists") as refresh:
             self.window.remote.bridge.post(RefreshLists("s8"))
             self.assertTrue(wait_until(lambda: refresh.called))
+
+    def test_the_librarys_providers_are_asked_and_one_chosen(self):  # 2.16
+        self.connect()
+        library = self.window.remote._library("s8")
+        with (
+            mock.patch.object(library, "sources") as sources,
+            mock.patch.object(library, "genres") as genres,
+        ):
+            self.window.remote.bridge.post(Get("s8", "libsources", "", 0, n=2))
+            self.window.remote.bridge.post(
+                Get("s8", "genres", "", 1, "series", "", "x", "", 4, "gkey")
+            )
+            self.assertTrue(wait_until(lambda: genres.called))
+        sources.assert_called_once_with(2)
+        genres.assert_called_once_with("series", 1, "x", 4, "gkey")
+
+    def test_a_phone_that_chose_comes_back_to_its_own_choice(self):  # 2.16
+        remote, window = self.window.remote, self.window
+        for sid in ("s5", "s6"):
+            remote._devices[sid] = "d5"
+            self.addCleanup(remote._devices.pop, sid, None)
+            self.addCleanup(lambda sid=sid: remote._libraries.pop(sid).deleteLater())
+        first = remote._library("s5")
+        self.assertIs(first.catalog, window.library_catalog)  # the TV Library's, until it chose
+        self.assertFalse(first.mine)
+        window.config_manager.library_provider_name = "Somewhere"
+        own = remote._library_catalog("d5")
+        self.assertIsNot(own, window.library_catalog)
+        self.assertEqual(own.config.phone_provider_name, "Somewhere")  # from where the TV's is
+        self.assertIs(remote._library_catalog("d5"), own)
+        again = remote._library("s6")  # the phone slept: another session, the same device
+        self.assertIs(again.catalog, own)
+        self.assertTrue(again.mine)
+        own.config.phone_provider_name = "Elsewhere"  # its choice is never the TV's setting
+        self.assertEqual(window.config_manager.library_provider_name, "Somewhere")
+        renames = SimpleNamespace(names={"Elsewhere": "Far away"}, of=lambda name: name)
+        remote.rename_providers(renames)
+        self.assertEqual(own.config.phone_provider_name, "Far away")
+
+    def test_a_title_of_a_provider_the_tvs_library_doesnt_show_opens_at_its_own(self):  # 2.16
+        """The phone's Library may show another provider than the TV's: a tap on one of its
+        films or series opens it at the provider it came from."""
+        from services.provider_ids import with_provider
+
+        self.connect()
+        remote = self.window.remote
+        library = remote._library("s8")
+        controller = self.window.library_controller
+        with mock.patch.object(controller, "_activate_item") as activate:
+            for kind in ("movie", "series"):
+                item = with_provider({"id": f"{kind}9", "name": "Far Away"}, "Elsewhere")
+                handle = library.handles.issue("title", (item, kind, None))
+                remote.bridge.post(OpenItem("s8", handle))
+            self.assertTrue(wait_until(lambda: activate.call_count == 2))
+        self.assertEqual(
+            [(c.args[1], c.args[2]) for c in activate.call_args_list],
+            [("Elsewhere", "movie"), ("Elsewhere", "series")],
+        )
+
+    def test_the_phones_refresh_reloads_its_own_choice(self):  # 2.16
+        self.connect()
+        remote = self.window.remote
+        remote._devices["s8"] = "d8"
+        self.addCleanup(remote._devices.pop, "s8", None)
+        library = remote._library("s8")
+        library._browse(remote._library_catalog("d8"))
+        controller = self.window.screens.library_controller
+        with (
+            mock.patch.object(library.catalog, "refresh_sections") as own,
+            mock.patch.object(controller, "refresh_lists") as tv,
+        ):
+            self.window.remote.bridge.post(RefreshLists("s8"))
+            self.assertTrue(wait_until(lambda: own.called))
+        tv.assert_not_called()
 
     def test_the_phones_search_done_closes_the_tvs_search(self):
         self.connect()

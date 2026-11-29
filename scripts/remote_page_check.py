@@ -57,6 +57,7 @@ from services.remote.protocol import (  # noqa: E402
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Schedule,
@@ -1613,6 +1614,101 @@ def scenario_library_open(rig: Rig) -> None:
     assert (ask.section, ask.page) == ("series", 0), ask
 
 
+def scenario_library_providers(rig: Rig) -> None:
+    """2.16: with two providers or more that have films, the Library's genres have the
+    providers above them, as the channel list's groups: All providers, then each; the one
+    chosen is asked for once (source) and its genres come under its name. A provider whose
+    lists failed says why, under Continue too, with the providers a tap away. An older QiTV
+    says nothing of providers: no level above (as before), also for a phone that was on it
+    when it came back to such a QiTV; Recordings have none either."""
+    sid = paired_sid(rig)
+    mark = rig.events.mark()
+    rig.page.click("[data-tab=library]")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    assert ask.source == "", ask
+    answer(rig, sid, ask, GENRES)  # an older QiTV's answer
+    rig.page.wait_for_selector("#libraryRows .row.branch >> nth=1")
+    for hidden in ("#libraryUp", "#libraryTitle"):  # no level above, the tabs say where
+        assert rig.page.locator(hidden).is_hidden(), hidden
+    failed = {
+        **GENRES,
+        "rows": [{"id": "g1", "title": "Continue", "count": 2}],
+        "pick": True,
+        "source": "Media Server",
+        "failed": True,
+        "why": "Couldn't reach the provider",
+    }
+    mark = rig.events.mark()
+    rig.page.click("#libraryChips [data-lib=movies]")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    answer(rig, sid, ask, failed)
+    rig.page.locator("#libraryRows .empty .why", has_text="Couldn't reach the provider").wait_for()
+    assert rig.page.locator("#libraryRows .row.branch", has_text="Continue").count() == 1
+    title = rig.page.inner_text("#libraryTitle")
+    assert title == "Media Server", title
+    assert rig.page.inner_text("#libraryUp") == "Providers", rig.page.inner_text("#libraryUp")
+    assert rig.page.locator("#libraryChips").is_visible()
+    rig.shot("library-failed")
+    mark = rig.events.mark()
+    rig.page.click("#libraryUp")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "libsources", after=mark)
+    sources = [
+        {"id": "s0", "title": "All providers"},
+        {"id": "s1", "title": "Media Server", "on": True},
+        {"id": "s2", "title": "Provider B"},
+    ]
+    answer(rig, sid, ask, {"t": "libsources", "rows": sources})
+    rig.page.wait_for_selector("#libraryRows .row.branch >> nth=2")
+    assert rig.page.locator("#libraryRows .row.branch.on", has_text="Media Server").count() == 1
+    assert rig.page.inner_text("#libraryTitle") == "Providers"
+    for hidden in ("#libraryFind", "#libraryUp", "#libraryChips"):
+        assert rig.page.locator(hidden).is_hidden(), hidden
+    rig.shot("library-providers")
+    mark = rig.events.mark()
+    rig.page.locator("#libraryRows .row.branch", has_text="Provider B").click()
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    assert (ask.source, ask.section) == ("s2", "movies"), ask
+    answer(rig, sid, ask, {**GENRES, "pick": True, "source": "Provider B"})
+    rig.page.locator("#libraryTitle", has_text="Provider B").wait_for(timeout=5000)
+    assert rig.page.locator("#libraryRows .empty").count() == 0
+    mark = rig.events.mark()
+    rig.page.fill("#libraryFind", "drama")  # the find asks again, without choosing again
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres" and e.find == "drama", after=mark)
+    assert ask.source == "", ask
+    answer(rig, sid, ask, {**GENRES, "find": "drama", "pick": True, "source": "Provider B"})
+    rig.page.fill("#libraryFind", "")
+    mark = rig.events.mark()
+    rig.page.click("#libraryChips [data-lib=recordings]")
+    ask = rig.events.wait(Get, where=lambda e: e.section == "recordings", after=mark)
+    assert rig.page.locator("#libraryUp").is_hidden()
+    assert rig.page.locator("#libraryTitle").is_hidden()
+    # On the providers level, the phone comes back to a QiTV whose hello doesn't say
+    # "libsources" (another TV, an older QiTV): the genres again, and no level above them.
+    mark = rig.events.mark()
+    rig.page.click("#libraryChips [data-lib=movies]")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    answer(rig, sid, ask, {**GENRES, "pick": True, "source": "Provider B"})
+    rig.page.locator("#libraryTitle", has_text="Provider B").wait_for(timeout=5000)
+    mark = rig.events.mark()
+    rig.page.click("#libraryUp")
+    rig.events.wait(Get, where=lambda e: e.what == "libsources", after=mark)
+    core = rig.hub._core
+    hello = core.hello
+    core.hello = lambda: {k: v for k, v in hello().items() if k != "can"}
+    mark = rig.events.mark()
+    rig.page.evaluate("import('./app.js').then((m) => m.default.conn.ws.close())")  # it slept
+    rig.events.wait(Opened, after=mark, timeout=15)
+    again = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark, timeout=10)
+    answer(rig, again.sid, again, {**GENRES, "pick": True, "source": "Provider B"})
+    rig.page.wait_for_selector("#libraryRows .row.branch >> nth=1")
+    asked = [e.what for e in rig.events.of(Get, after=mark)]
+    assert "libsources" not in asked, asked  # never asked of a QiTV that can't answer it
+    assert rig.page.locator("#libraryChips").is_visible()
+    assert rig.page.locator("#libraryFind").is_visible()
+    for hidden in ("#libraryUp", "#libraryTitle"):  # (its "pick" not trusted)
+        assert rig.page.locator(hidden).is_hidden(), hidden
+
+
 def scenario_recordings(rig: Rig) -> None:
     """2.9.7: the Library's Recordings: its rows, a recording that plays, an airing's own
     actions (a menu of what QiTV listed), each sent back by its row's handle."""
@@ -1853,16 +1949,65 @@ def scenario_more_numpad(rig: Rig) -> None:
 
 
 def scenario_stop(rig: Rig) -> None:
-    """2.6: More's Stop: nothing plays on the TV, nothing streams (as X and ■ there)."""
+    """2.6: Stop: nothing plays on the TV, nothing streams (as X and ■ there); 2.16: on the
+    remote itself, between Search and More (More no longer has it)."""
     paired_sid(rig)
-    rig.page.click("#moreButton")
-    rig.page.wait_for_selector("#moreSheet:not([hidden])")
-    stop = rig.page.locator("#moreSheet [data-key=stop]")
-    assert stop.inner_text().strip() == "Stop", stop.inner_text()
-    rig.shot("more-stop")
+    stop = rig.page.locator(".trio [data-key=stop]")
+    assert stop.is_visible() and stop.inner_text().strip() == "Stop", stop.inner_text()
+    keys = rig.page.evaluate(
+        "[...document.querySelectorAll('.trio > button')].map((b) => b.dataset.key || b.id)"
+    )
+    assert keys == ["back", "searchButton", "stop", "moreButton"], keys
     mark = rig.events.mark()
     stop.click()
     rig.events.wait(Press, where=lambda e: e.button == "stop" and not e.down, after=mark)
+    rig.page.click("#moreButton")
+    rig.page.wait_for_selector("#moreSheet:not([hidden])")
+    assert rig.page.locator("#moreSheet [data-key=stop]").count() == 0, "a second Stop in More"
+
+
+TRIO_LAYOUT = """() => {
+  const all = (s) => [...document.querySelectorAll(s)];
+  const keys = all('.trio > .round').map((b) => b.getBoundingClientRect());
+  const rings = all('.trio .round .b').map((b) => b.getBoundingClientRect());
+  const words = all('.trio .round > span:last-child');
+  const tall = (w) => w.getBoundingClientRect().height > 1.8 * parseFloat(getComputedStyle(w).fontSize);
+  return {
+    keys: keys.length,
+    touching: keys.slice(1).filter((b, i) => b.left < keys[i].right + 2).length,
+    out: keys.filter((b) => b.left < 0 || b.right > innerWidth).length,
+    smallest: Math.min(...rings.map((r) => Math.min(r.width, r.height))),
+    wrapped: words.filter((w) => tall(w) || w.scrollWidth > w.clientWidth + 1).length,
+  };
+}"""
+
+
+def scenario_pad_stop(rig: Rig) -> None:
+    """2.16: the remote's four keys under the pad (Back, Search, Stop, More) on 320, 375 and 430
+    px phones, with Resume and REC shown, in English and in the longest words (Greek): none off
+    the screen, none touching another, each a finger's size, each word on one line."""
+    from services import i18n
+
+    for language in ("", "el"):
+        i18n.set_language(language or None)
+        try:
+            sid = paired_sid(rig)
+        finally:
+            i18n.set_language(None)
+        since = int(time.time()) - 60
+        rec = [{"id": "b1", "name": "Quayside", "since": since}]
+        rig.hub.send(sid, {**STATE, "back": "20:10", "rec": rec})
+        rig.page.locator("#recLine").wait_for()
+        for width, height in ((320, 568), (375, 667), (430, 932)):
+            rig.page.set_viewport_size({"width": width, "height": height})
+            rig.page.wait_for_timeout(200)
+            rig.shot(f"pad-{language or 'en'}-{width}x{height}")
+            fit = rig.page.evaluate(SMALL_LAYOUT)
+            assert fit == {"out": [], "okFits": True}, (language, width, fit)
+            trio = rig.page.evaluate(TRIO_LAYOUT)
+            assert trio["keys"] == 4 and trio["touching"] == 0 and trio["out"] == 0, trio
+            assert trio["smallest"] >= 40 and trio["wrapped"] == 0, (language, width, trio)
+        rig.page.set_viewport_size({"width": 390, "height": 844})
 
 
 def scenario_pip_close(rig: Rig) -> None:
@@ -2066,6 +2211,53 @@ def scenario_forget_clean(rig: Rig) -> None:
     rig.page.wait_for_selector("[data-screen=scan]:not([hidden])")
     rig.page.wait_for_timeout(1500)  # past any retry
     assert rig.page.locator("#banner").is_hidden(), rig.page.inner_text("#banner")
+
+
+def scenario_quit(rig: Rig) -> None:
+    """2.16: More → Quit QiTV (a QiTV whose hello says "quit") asks first, as Forget does: a
+    tap beside the question or Cancel quits nothing; Quit sends it once. QiTV's goodbye then
+    says it was closed. An older QiTV's hello says nothing of it: no Quit QiTV."""
+    sid = paired_sid(rig)
+    rig.hub.send(sid, STATE)
+    mark = rig.events.mark()
+    rig.page.click("#moreButton")
+    rig.page.wait_for_selector("#moreSheet:not([hidden])")
+    button = rig.page.locator("#quitApp")
+    assert button.is_visible() and button.inner_text().strip() == "Quit QiTV", "no Quit QiTV"
+    acts = rig.page.locator("#moreSheet .acts").bounding_box()
+    box = button.bounding_box()
+    assert acts and box and box["width"] > acts["width"] * 0.9, "Quit QiTV is no row of its own"
+    rig.shot("more-quit")
+    button.click()
+    rig.page.locator("#menuList .ask-text", has_text="Quit QiTV on the computer?").wait_for()
+    assert rig.page.inner_text("#menuTitle") == "Quit QiTV"
+    assert rig.page.locator("#moreSheet").is_hidden()
+    rig.shot("quit-ask")
+    rig.page.click("#veil", position={"x": 20, "y": 20})  # tapped away: nothing quits
+    rig.page.wait_for_selector("#menuSheet", state="hidden")
+    rig.page.click("#moreButton")
+    rig.page.click("#quitApp")
+    rig.page.locator("#menuList .ask-buttons .keep", has_text="Cancel").click()
+    rig.page.wait_for_timeout(300)
+    assert not rig.events.of(QuitQiTV, after=mark), "quit without the second tap"
+    rig.page.click("#moreButton")
+    rig.page.click("#quitApp")
+    rig.page.locator("#menuList .ask-buttons .stop", has_text="Quit").click()
+    rig.events.wait(QuitQiTV, where=lambda e: e.sid == sid, after=mark)
+    rig.page.wait_for_timeout(300)
+    assert len(rig.events.of(QuitQiTV, after=mark)) == 1
+    # An older QiTV: no "can" in its hello.
+    core = rig.hub._core
+    hello = core.hello
+    core.hello = lambda: {k: v for k, v in hello().items() if k != "can"}
+    mark = rig.events.mark()
+    rig.page.reload()
+    rig.events.wait(Opened, after=mark)
+    rig.page.wait_for_selector("[data-screen=remote]:not([hidden])")
+    rig.page.wait_for_timeout(300)
+    rig.page.click("#moreButton")
+    rig.page.wait_for_selector("#moreSheet:not([hidden])")
+    assert rig.page.locator("#quitApp").is_hidden(), "Quit QiTV for a QiTV that can't quit"
 
 
 def scenario_choose_tv(rig: Rig) -> None:
@@ -2615,9 +2807,9 @@ def scenario_open_link(rig: Rig) -> None:
     rig.page.click("#moreButton")
     rig.page.wait_for_selector("#moreSheet:not([hidden])")
     assert rig.page.locator("#openLink").is_visible(), "no Open a link"
-    stop = rig.page.locator("#moreSheet [data-key=stop]").bounding_box()
+    last = rig.page.locator("#quitApp").bounding_box()  # 2.16: Quit QiTV's, Stop's before
     acts = rig.page.locator("#moreSheet .acts").bounding_box()
-    assert stop and acts and stop["width"] > acts["width"] * 0.9, "Stop is no row of its own"
+    assert last and acts and last["width"] > acts["width"] * 0.9, "no last row of its own"
     rig.shot("more")
     mark = rig.events.mark()
     rig.page.click("#openLink")
@@ -2778,12 +2970,14 @@ SCENARIOS.update(
         "schedule": scenario_schedule,
         "timer": scenario_timer,
         "forget-clean": scenario_forget_clean,
+        "quit": scenario_quit,  # 2.16
         "hello-keeps-now": scenario_hello_keeps_now,
         "now-playing": scenario_now_playing,
         "screen-reader": scenario_screen_reader,
         "back-to": scenario_back_to,
         "ask": scenario_ask,
         "stop": scenario_stop,
+        "pad-stop": scenario_pad_stop,  # 2.16
         "rec-line": scenario_rec_line,
         "guide-tune": scenario_guide_tune,
         "channel-list": scenario_channel_list,
@@ -2794,6 +2988,7 @@ SCENARIOS.update(
         "timetable": scenario_timetable,
         "search-mirror": scenario_search_mirror,
         "library-open": scenario_library_open,
+        "library-providers": scenario_library_providers,  # 2.16
         "remote-look": scenario_remote_look,
         "guide-look": scenario_guide_look,
         "library-look": scenario_library_look,

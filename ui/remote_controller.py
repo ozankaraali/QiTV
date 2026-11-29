@@ -56,6 +56,7 @@ from services.remote.protocol import (
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Schedule,
@@ -69,6 +70,7 @@ from services.remote.protocol import (
 )
 from services.search import Hit
 from services.vlc_profile import user_agent_for
+from ui import quit_reason
 from ui.find_session import FindSession
 from ui.keymap import Action
 from ui.library.search_session import SearchSession
@@ -112,12 +114,15 @@ HOME_ONLY_TEXT = N_(
 
 class _PhoneChoice:
     """A phone's provider choice for its lists: held here, never saved (the settings keep the
-    TV's), starting where the TV's list is. Every other setting reads the settings."""
+    TV's), starting where the TV's list is (2.16: its Library's, where the TV's Library is:
+    `source` and `every` name those settings). Every other setting reads the settings."""
 
-    def __init__(self, config: Any) -> None:
+    def __init__(
+        self, config: Any, source: str = "selected_provider_name", every: str = "tv_all_providers"
+    ) -> None:
         self.__dict__["_config"] = config
-        self.phone_provider_name = str(getattr(config, "selected_provider_name", "") or "")
-        self.phone_all_providers = bool(getattr(config, "tv_all_providers", False))
+        self.phone_provider_name = str(getattr(config, source, "") or "")
+        self.phone_all_providers = bool(getattr(config, every, False))
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.__dict__["_config"], name)
@@ -173,8 +178,10 @@ class RemoteController(QObject):
         # copies QiTV scales for the hub.
         self.pictures = PhonePictures(window, self._at_home, self._put_picture, self)
         self._last_picture: Optional[tuple[str, str]] = None  # what plays large's, last sent
-        # Each phone's catalog for its lists (its own provider choice), by device.
+        # Each phone's catalog for its lists (its own provider choice), by device; 2.16: and for
+        # its Library, once it chose a provider there.
         self._phone_catalogs: dict[str, BrowsedCatalog] = {}
+        self._library_catalogs: dict[str, BrowsedCatalog] = {}
         self._channel_finder: Optional[FindSession] = None  # the phones' finds, shared
         self._title_searcher: Optional[SearchSession] = None  # and their Library's
         # What each phone searches for on its own (the TV's picture stays), by session; those
@@ -226,6 +233,11 @@ class RemoteController(QObject):
         # 2.9: AI captions' download question on the phones that turned them on: its number
         # on each (the TV's card asks too: either answer goes for both).
         self._caption_asks: dict[str, int] = {}
+        # 2.16: the recordings' question of a phone's Quit QiTV, on that phone: its number
+        # there (its no keeps them, and QiTV open; a Watch's no says nothing opened), and the
+        # phone whose Quit is asking now.
+        self._quit_asks: dict[str, int] = {}
+        self._quitting = ""
         captions = getattr(window, "captions", None)
         if captions is not None:
             captions.changed.connect(self._on_captions_changed)
@@ -421,6 +433,8 @@ class RemoteController(QObject):
             self._watch_gone(event.sid)
             if self._asks.pop(event.sid, None) is not None:
                 self._window.controller.answer_phone(False)  # gone: the recording stays
+            if self._quit_asks.pop(event.sid, None) is not None:
+                self._window.controller.answer_phone(False)  # 2.16: and QiTV stays open
             self._caption_asks.pop(event.sid, None)  # 2.9: the TV's card asks on
             self._track_phones.discard(event.sid)
             if not self._track_phones:
@@ -464,7 +478,7 @@ class RemoteController(QObject):
         elif isinstance(event, ToTv):
             self._to_tv(event.sid)
         elif isinstance(event, RefreshLists):  # 2.8: as the Library's ↻
-            self._window.screens.library_controller.refresh_lists()
+            self._refresh_lists(event.sid)
         elif isinstance(event, CloseSearch):  # the phone's Done: the TV's search closes too
             if self._window.screens.library_shown():
                 self._window.screens.library_controller.close_search()
@@ -472,6 +486,8 @@ class RemoteController(QObject):
             self._typed(event)
         elif isinstance(event, OpenLinkCard):  # 2.15: the phone's Open link
             self._open_link(event.sid)
+        elif isinstance(event, QuitQiTV):  # 2.16: the phone's Quit QiTV
+            self._quit(event.sid)
         elif isinstance(event, Position):
             self._position(event.sid, event.position_ms, event.length_ms, event.play)
         elif isinstance(event, Answered):
@@ -603,7 +619,10 @@ class RemoteController(QObject):
             elif event.what == "channels":
                 self._channel_list(sid).channels(event.list, event.page, event.find, event.n)
             elif event.what == "genres":
-                self._library(sid).genres(section, event.page, event.find, event.n)
+                library = self._library(sid)
+                library.genres(section, event.page, event.find, event.n, event.source)
+            elif event.what == "libsources":  # 2.16: the providers above its genres
+                self._library(sid).sources(event.n)
             elif event.what == "cast":  # 2.8: the devices QiTV can cast to
                 self._send(sid, self._cast_list())
             elif event.what == "tracks":  # 2.9: its Subtitles or Sound sheet opened
@@ -682,10 +701,39 @@ class RemoteController(QObject):
             self._phone_catalogs[device] = catalog
         return catalog
 
+    def _library_catalog(self, device: str) -> BrowsedCatalog:
+        """2.16: the catalog a phone's Library browses once it chose a provider there (All
+        providers: every one, as the desktop Library's All), kept while QiTV runs; until then
+        it browses the TV Library's own."""
+        catalog = self._library_catalogs.get(device)
+        if catalog is None:
+            window = self._window
+            choice = _PhoneChoice(
+                window.config_manager, "library_provider_name", "library_all_providers"
+            )
+            catalog = BrowsedCatalog(
+                window.catalogs,
+                choice,
+                source_key="phone_provider_name",
+                all_key="phone_all_providers",
+                parent=self,
+            )
+            self._library_catalogs[device] = catalog
+        return catalog
+
+    def _refresh_lists(self, sid: str) -> None:
+        """2.8: the phone's Library's ↻, as the TV Library's: the films and series of the
+        providers it shows load again (2.16: those of its own choice, once it chose)."""
+        library = self._libraries.get(sid)
+        if library is not None and library.mine:
+            library.catalog.refresh_sections()
+        else:
+            self._window.screens.library_controller.refresh_lists()
+
     def rename_providers(self, renames: Any) -> None:
         """A renamed provider (`services.provider_rename.Renames`): a phone that showed it
         goes on showing it under its new name."""
-        for catalog in self._phone_catalogs.values():
+        for catalog in [*self._phone_catalogs.values(), *self._library_catalogs.values()]:
             choice = catalog.config
             name = getattr(choice, "phone_provider_name", "")
             if name in renames.names:
@@ -769,8 +817,10 @@ class RemoteController(QObject):
         library = self._libraries.get(sid)
         if library is None:
             window = self._window
+            device = self._device(sid)
+            own = self._library_catalogs.get(device)  # 2.16: the phone chose before it slept
             library = PhoneLibrary(
-                window.library_catalog,
+                own if own is not None else window.library_catalog,
                 window.config_manager,
                 window.watch,
                 lambda message: self._send(sid, message),
@@ -781,6 +831,8 @@ class RemoteController(QObject):
                 rec_library=window.screens.recordings_library,  # 2.9.7: the Recordings tab's
                 rec_entries=window.screens.recordings_desk.entries,
                 pictures=lambda item, kind: self.pictures.title(sid, item, kind),
+                own=lambda: self._library_catalog(device),
+                mine=own is not None,
             )
             window.screens.recordings_desk.refreshed.connect(library.recordings_changed)
             window.screens.recordings.changed.connect(library.recordings_changed)
@@ -1136,26 +1188,58 @@ class RemoteController(QObject):
         if self._phones:
             self._soon.start(AFTER_PRESS_MS)
 
+    def _quit(self, sid: str) -> None:
+        """2.16: the phone's Quit QiTV (its page asked first): QiTV quits as its own Quit does
+        (TVWindow.quit_chosen, its close in steps). While channels record, the desktop's
+        question comes first, on that phone: Quit stops them (their files saved), then QiTV
+        quits; Keep recording keeps them, and QiTV open."""
+        window = self._window
+        quit_now = lambda: window.quit_chosen(quit_reason.PHONE)  # noqa: E731
+        self._quitting = sid
+        try:
+            asked = window.controller.asks_before_quit(quit_now, ask_on=sid)
+        except Exception as error:  # a phone's ask must never take QiTV down
+            logger.error("Phone remote: Quit QiTV failed: %s", safe_message(error))
+            return
+        finally:
+            self._quitting = ""
+        if not asked:
+            QTimer.singleShot(0, self, quit_now)  # (after this event, as a menu's action runs)
+
     def _on_phone_asked(self, sid: str, text: str, yes: str, no: str) -> None:
-        """QiTV asks phone `sid` (2.6: stop a recording for its Watch?)."""
+        """QiTV asks phone `sid` (2.6: stop a recording for its Watch? 2.16: for its Quit
+        QiTV?)."""
         if sid not in self._phones:
             self._window.controller.answer_phone(False)  # gone meanwhile: nothing stops
             return
         self._ask_number = (self._ask_number + 1) % MAX_ASK
-        self._asks[sid] = self._ask_number
+        self._quit_asks.pop(sid, None)  # (a newer question stands for it)
+        if sid == self._quitting:
+            self._asks.pop(sid, None)
+            self._quit_asks[sid] = self._ask_number
+        else:
+            self._asks[sid] = self._ask_number
         self._send(sid, {"t": "ask", "id": self._ask_number, "text": text, "yes": yes, "no": no})
 
     def _on_phone_settled(self, sid: str) -> None:
         """Phone `sid`'s question went otherwise (a newer one, the TV's or another phone's):
-        its sheet closes, and nothing opens there (the phone says so, not "Opening…")."""
+        its sheet closes, and nothing opens there (the phone says so, not "Opening…"; 2.16: a
+        Quit QiTV's only closes)."""
         number = self._asks.pop(sid, None)
         if number is not None:
             self._send(sid, {"t": "unask", "id": number})
             self._send(sid, {"t": "play", "failed": True, "why": "elsewhere"})
+        number = self._quit_asks.pop(sid, None)
+        if number is not None:
+            self._send(sid, {"t": "unask", "id": number})
 
     def _on_answered(self, sid: str, number: int, yes: bool) -> None:
         if self._caption_asks.get(sid) == number:  # 2.9: AI captions' download question
             self._answer_captions(sid, yes)
+            return
+        if self._quit_asks.get(sid) == number:  # 2.16: its Quit QiTV's: Quit, or stay open
+            del self._quit_asks[sid]
+            self._window.controller.answer_phone(yes)
             return
         if self._asks.get(sid) != number:
             return  # a question no longer asked

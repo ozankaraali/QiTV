@@ -165,14 +165,18 @@ class StreamQuestion(QObject):
         question = _Question("", then, [slot], _purpose(slot), ask_on)
         return self._ask(question, translate(TILE_QUESTION, channel=_name(slot)))
 
-    def quit(self, then: Callable[[], object]) -> bool:
-        """QiTV is to close while players record: True, asked; Quit stops them all (their
-        files are saved) and runs `then`. False: nothing records (the caller closes)."""
+    def quit(self, then: Callable[[], object], *, ask_on: Optional[str] = None) -> bool:
+        """QiTV is to close while players record: True, asked (2.16: on phone `ask_on` when
+        its Quit QiTV asked); Quit stops them all (their files are saved) and runs `then`.
+        False: nothing records, or Quit was answered and `then` runs (the caller closes)."""
         recording = self._recordings()
-        if self._closed() or not recording:
+        # (Quit answered, its close runs: one on schedule, which records on until QiTV goes,
+        # is not asked about again)
+        if self._going or self._closed() or not recording:
             return False
         players = [r for r in recording if not isinstance(r, ScheduledRecording)]
-        question = _Question("", then, players, "")  # the scheduler stops its own as QiTV goes
+        # the scheduler stops its own as QiTV goes
+        question = _Question("", then, players, "", ask_on)
         question.replaced = "*"  # no stream to wait for: QiTV closes
         return self._ask(question, quit_text(recording), yes=translate(QUIT))
 

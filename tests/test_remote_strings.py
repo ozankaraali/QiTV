@@ -100,7 +100,8 @@ class PageStringTests(unittest.TestCase):
         from services.remote.hub import RemoteHub
 
         hub = RemoteHub(lambda event: None, WEB)
-        self.assertEqual(hub._core.hello()["can"], ["link", "type"])
+        # 2.16: Quit QiTV, and the providers above the Library's genres
+        self.assertEqual(hub._core.hello()["can"], ["link", "type", "quit", "libsources"])
 
 
 if __name__ == "__main__":

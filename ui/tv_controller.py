@@ -3544,10 +3544,11 @@ class TVController(QObject):
                 self.sessions.recheck_aside()
             self._refresh_rec_sign()
 
-    def asks_before_quit(self, then: Callable[[], object]) -> bool:
+    def asks_before_quit(self, then: Callable[[], object], ask_on: Optional[str] = None) -> bool:
         """QiTV is to close while channels record: True, asked (Quit stops them, saved, then
-        `then` closes); False: nothing records."""
-        return self._question.quit(then)
+        `then` closes; 2.16: on phone `ask_on`, whose Quit QiTV it is); False: nothing
+        records."""
+        return self._question.quit(then, ask_on=ask_on)
 
     def quit_note(self) -> str:
         """The quit question while channels record ("" while none does): the self-update's.

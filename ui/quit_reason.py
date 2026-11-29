@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 MENU = "menu"  # QiTV's Quit, chosen in QiTV (its menu or the shortcut)
 SYSTEM = "system"  # the system asked: the Dock, another app, logging out
+PHONE = "phone"  # 2.16: the phone remote's Quit QiTV
 
 
 def describe(spontaneous: bool, asked: Optional[str]) -> str:
@@ -32,6 +33,8 @@ def describe(spontaneous: bool, asked: Optional[str]) -> str:
         return "the system asked QiTV to quit: the Dock, another app or logging out"
     if asked == MENU:
         return "QiTV's Quit, chosen in QiTV"
+    if asked == PHONE:
+        return "the phone remote's Quit QiTV"
     if spontaneous:
         return "the window's close button or the system"
     return "QiTV closed its window"

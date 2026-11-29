@@ -877,6 +877,8 @@
   "QiTV's own folder": "QiTV 자체 폴더",
   "Quality": "화질",
   "Quit": "종료",
+  "Quit QiTV": "QiTV 종료",
+  "Quit QiTV on the computer? To use it again, open it there.": "컴퓨터의 QiTV를 종료할까요? 다시 쓰려면 컴퓨터에서 여세요.",
   "REC": "녹화",
   "REC {time}": "녹화 {time}",
   "Rating": "평점순",

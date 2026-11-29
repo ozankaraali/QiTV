@@ -43,6 +43,7 @@ from services.remote.protocol import (
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Schedule,
@@ -299,6 +300,8 @@ class Session:
             return Reply(events=[CloseSearch(sid)])
         if t == "link":  # 2.15: the TV's Open Link card
             return Reply(events=[OpenLinkCard(sid)])
+        if t == "quit":  # 2.16: QiTV quits, as its own Quit
+            return Reply(events=[QuitQiTV(sid)])
         if t == "type":  # 2.15: into the TV's text box (its text never logged)
             return Reply(events=[Typed(sid, m["id"], m["s"], m["go"])])
         if t == "pos":

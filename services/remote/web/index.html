@@ -51,6 +51,7 @@
   <symbol id="i-subtitles" viewBox="0 0 24 24"><rect x="3" y="5.5" width="18" height="13" rx="2.4"/><path d="M6.5 10.8H12M14 10.8h3.5M6.5 14.4h3.5M12 14.4h5.5"/></symbol>
   <symbol id="i-sound" viewBox="0 0 24 24"><ellipse cx="7.9" cy="17" rx="3.1" ry="2.6" class="solid"/><path d="M10.6 16.8V4.8l8.6-1.9V12"/><ellipse cx="16.5" cy="13.2" rx="3.1" ry="2.6" class="solid"/></symbol>
   <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.2"/><path d="M6 9.5h.01M9.3 9.5h.01M12.6 9.5h.01M15.9 9.5h.01M18 9.5h.01M6 12h.01M9.3 12h.01M12.6 12h.01M15.9 12h.01M18 12h.01M8 14.8h8"/></symbol>
+  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3.5v8"/><path d="M6.7 6.6a7.5 7.5 0 1 0 10.6 0"/></symbol>
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10.2 13.8a4.2 4.2 0 0 0 5.9 0l3.2-3.2a4.2 4.2 0 0 0-5.9-5.9l-1.3 1.3"/><path d="M13.8 10.2a4.2 4.2 0 0 0-5.9 0l-3.2 3.2a4.2 4.2 0 0 0 5.9 5.9l1.3-1.3"/></symbol>
 </svg>
 
@@ -125,6 +126,8 @@
     <div class="trio">
       <button type="button" class="round" data-key="back"><span class="b"><svg><use href="#i-back"/></svg></span><span data-t="back">Back</span></button>
       <button type="button" class="round" id="searchButton"><span class="b"><svg><use href="#i-search"/></svg></span><span data-t="search">Search</span></button>
+      <!-- 2.16: Stop on the remote itself (More had it): nothing plays on the TV, nothing streams -->
+      <button type="button" class="round" data-key="stop"><span class="b"><svg><use href="#i-stop"/></svg></span><span data-t="stop">Stop</span></button>
       <button type="button" class="round" id="moreButton"><span class="b"><svg><use href="#i-more"/></svg></span><span data-t="more">More</span></button>
     </div>
     <div class="cluster">
@@ -253,7 +256,8 @@
     <button type="button" id="castTo"><svg><use href="#i-cast"/></svg><span data-t="cast_to">Cast to a TV</span></button>
     <!-- 2.15: QiTV's Open Link card on the TV, its field typed into from here (a QiTV whose hello says "link") -->
     <button type="button" id="openLink" hidden><svg><use href="#i-link"/></svg><span data-t="open_link">Open a link</span></button>
-    <button type="button" class="stop" data-key="stop"><svg><use href="#i-stop"/></svg><span data-t="stop">Stop</span></button>
+    <!-- 2.16: QiTV quits, as its own Quit, once the page asked (a QiTV whose hello says "quit") -->
+    <button type="button" class="stop quit" id="quitApp" hidden><svg><use href="#i-power"/></svg><span data-t="quit_qitv">Quit QiTV</span></button>
   </div>
 </div>
 <div class="sheet ask" id="askSheet" role="alertdialog" aria-labelledby="askText" hidden>

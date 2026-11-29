@@ -15,12 +15,16 @@ from test_library_model import FakeCatalog, OnThreads, history, make_config, mov
 from timer_fixtures import pause, wait_until
 
 from services import library
+from services.catalog import PROVIDER_LOADING_MESSAGE
 from services.jobs import JobRunner
 from services.library import LibraryCache, LibraryModel
+from services.provider_ids import ALL_PROVIDERS
 from services.remote.protocol import MAX_MESSAGE
 from services.search import Hit
 from services.watch_state import WatchState
-from ui.remote_library import GENRES_PAGE, LIBRARY_PAGE, PhoneLibrary
+from ui.remote_library import GENRES_PAGE, LIBRARY_PAGE, SETTLE_MS, PhoneLibrary
+
+SETTLE_WAIT_MS = SETTLE_MS + 150  # a push, had there been one
 
 FRAME = 65535
 
@@ -441,6 +445,252 @@ class PhoneLibraryTests(unittest.TestCase):
         message = self.last("genres")
         self.assertEqual((len(message["rows"]), message["pages"]), (GENRES_PAGE, 5))
         self.assertLess(len(json.dumps(message, ensure_ascii=False).encode()), FRAME // 2)
+
+
+class TypedCatalog(FakeCatalog):
+    """A catalog whose providers' entries say which sections they have (P and Q films and
+    series, R a playlist's live channels alone), and which reports a failed setup."""
+
+    providerFailed = Signal(str, str)
+    SECTIONS = {"P": ["live", "movies", "series"], "Q": ["movies", "series"], "R": ["live"]}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.names = ["P", "Q", "R"]
+        self.chosen = []  # what select_provider was asked for
+
+    def sections_of(self, name):
+        return list(self.SECTIONS.get(name, []))
+
+    def sections(self):
+        if self.mixed:
+            return ["live", "movies", "series"]
+        return self.sections_of(self.name)
+
+    def source(self):
+        return ALL_PROVIDERS if self.mixed else self.name
+
+    def select_provider(self, name):
+        self.chosen.append(name)
+        self.mixed = name == ALL_PROVIDERS
+        if not self.mixed:
+            self.name = name
+
+
+def source_key(rows, title):
+    return next(row["id"] for row in rows if row["title"] == title)
+
+
+class ProviderLevelTests(unittest.TestCase):
+    """2.16: with two providers or more that have films or series, the providers are a level
+    above the genres: All providers, then each, the one shown marked. A choice goes through the
+    phone's own catalog: the TV's Library stays where it is."""
+
+    def setUp(self):
+        groups = {"movies": [("1", "Drama", 2)], "series": [("9", "Crime", 1)]}
+        self.tv = TypedCatalog(groups, {("movies", "1"): [movie(1), movie(2)]})
+        self.own = TypedCatalog(groups, {("movies", "1"): [movie(1), movie(2)]})
+        self.config = make_config()
+        self.sent = []
+        self.made = []
+        self.library = PhoneLibrary(
+            self.tv,
+            self.config,
+            WatchState(self.config),
+            self.sent.append,
+            cache=LibraryCache(),
+            own=self.make_own,
+        )
+        self.addCleanup(self.library.deleteLater)
+
+    def make_own(self):
+        self.made.append(self.own)
+        return self.own
+
+    def last(self, kind):
+        return [m for m in self.sent if m["t"] == kind][-1]
+
+    def test_the_providers_with_films_or_series_all_providers_first(self):
+        self.library.sources(3)
+        message = self.last("libsources")
+        self.assertEqual(message["n"], 3)
+        rows = message["rows"]
+        self.assertEqual([row["title"] for row in rows], ["All providers", "P", "Q"])  # not R
+        self.assertEqual([row.get("on", False) for row in rows], [False, True, False])
+        self.assertEqual(len({row["id"] for row in rows}), 3)
+        self.assertNotIn("P", rows[1]["id"])  # a key, naming nothing
+
+    def test_the_genres_say_there_is_a_level_above_and_which_provider_they_are(self):
+        self.library.genres("movies", 0, "")
+        message = self.last("genres")
+        self.assertEqual((message["pick"], message["source"]), (True, "P"))
+        self.library.genres("recordings", 0, "")  # every provider's: no level above
+        self.assertNotIn("pick", self.last("genres"))
+
+    def test_one_provider_with_films_has_no_level_above(self):
+        self.tv.names = ["P", "R"]
+        self.library.sources()
+        self.assertEqual([row["title"] for row in self.last("libsources")["rows"]], ["P"])
+        self.library.genres("movies", 0, "")
+        self.assertEqual((self.last("genres")["pick"], self.last("genres")["source"]), (False, ""))
+
+    def test_a_choice_goes_through_the_phones_own_catalog(self):
+        self.library.sources()
+        q = source_key(self.last("libsources")["rows"], "Q")
+        self.library.genres("movies", 0, "", 5, source=q)
+        self.assertEqual((self.made, self.own.chosen, self.tv.chosen), ([self.own], ["Q"], []))
+        self.assertIs(self.library.catalog, self.own)
+        self.assertTrue(self.library.mine)
+        self.assertIn(("section", "movies"), self.own.requests)  # its own model asks it
+        self.assertEqual(self.last("genres")["source"], "Q")
+        self.library.sources()
+        on = [row["title"] for row in self.last("libsources")["rows"] if row.get("on")]
+        self.assertEqual(on, ["Q"])
+        self.library.genres("movies", 0, "", source=q)  # the same again: nothing chosen again
+        self.assertEqual((self.made, self.own.chosen), ([self.own], ["Q"]))
+
+    def test_all_providers_is_every_one(self):
+        self.library.sources()
+        every = source_key(self.last("libsources")["rows"], "All providers")
+        self.library.genres("movies", 0, "", source=every)
+        self.assertEqual(self.own.chosen, [ALL_PROVIDERS])
+        self.assertEqual(self.last("genres")["source"], "All providers")
+        self.library.sources()
+        self.assertTrue(self.last("libsources")["rows"][0].get("on"))
+
+    def test_an_unknown_key_chooses_nothing(self):
+        self.library.genres("movies", 0, "", source="gnothing")
+        self.assertEqual((self.made, self.tv.chosen), ([], []))
+        self.assertIs(self.library.catalog, self.tv)
+
+    def test_a_section_the_source_lacks_shows_the_provider_that_has_it(self):
+        """As the desktop Library (2.9.3): Movies of a playlist shows the one provider with
+        films, or every provider when several have them; the phone's choice, not the TV's."""
+        self.tv.name = "R"
+        self.tv.names = ["R", "Q"]
+        self.library.genres("movies", 0, "")
+        self.assertEqual((self.own.chosen, self.tv.chosen), (["Q"], []))
+        self.tv.names = self.own.names = ["R", "P", "Q"]
+        self.own.name = "R"
+        self.library.titles("series", "", 0, "")
+        self.assertEqual(self.own.chosen, ["Q", ALL_PROVIDERS])
+
+
+class FailedListTests(unittest.TestCase):
+    """2.16: a provider whose lists fail (a server out of reach) says so on the phone, and why,
+    as the desktop says it, also under Continue or My list; one still setting up shows Loading
+    until it is ready or fails."""
+
+    def setUp(self):
+        self.catalog = TypedCatalog({"movies": []}, {})
+        self.config = make_config()
+        self.sent = []
+        self.library = PhoneLibrary(
+            self.catalog, self.config, WatchState(self.config), self.sent.append
+        )
+        self.addCleanup(self.library.deleteLater)
+
+    def last(self):
+        return [m for m in self.sent if m["t"] == "genres"][-1]
+
+    def test_a_failed_section_says_why(self):
+        self.library.genres("movies", 0, "")
+        self.catalog.sectionFailed.emit("movies", "Couldn't reach the provider")
+        self.assertTrue(wait_until(lambda: self.last().get("failed")))
+        message = self.last()
+        self.assertEqual(message["why"], "Couldn't reach the provider")
+        self.assertFalse(message["loading"])
+        self.assertTrue(message["pick"])  # the providers a tap away
+
+    def test_still_setting_up_is_loading_and_its_failed_setup_says_why(self):
+        self.library.genres("movies", 0, "")
+        self.catalog.sectionFailed.emit("movies", PROVIDER_LOADING_MESSAGE)
+        pause(SETTLE_WAIT_MS)
+        self.assertTrue(self.last()["loading"])
+        self.assertNotIn("failed", self.last())
+        self.catalog.providerFailed.emit("Q", "Couldn't reach the provider")  # not the one shown
+        pause(SETTLE_WAIT_MS)
+        self.assertNotIn("failed", self.last())
+        self.catalog.providerFailed.emit("P", "Couldn't reach the provider")
+        self.assertTrue(wait_until(lambda: self.last().get("failed")))
+        self.assertEqual(self.last()["why"], "Couldn't reach the provider")
+
+    def test_said_under_continue_too(self):
+        film = movie(7, "Salt Roads")
+        history(self.config, film, "movie")
+        resume(self.config, film, "movie")
+        self.library.genres("movies", 0, "")
+        self.catalog.sectionFailed.emit("movies", "Couldn't reach the provider")
+        self.assertTrue(wait_until(lambda: self.last().get("failed")))
+        self.assertEqual([row["title"] for row in self.last()["rows"]], ["Continue"])
+
+    def test_a_why_never_carries_an_address(self):
+        self.library.genres("movies", 0, "")
+        self.catalog.sectionFailed.emit("movies", "Failed: http://user:pw@example.invalid/x")
+        self.assertTrue(wait_until(lambda: self.last().get("failed")))
+        self.assertNotIn("example.invalid", self.last()["why"])
+        self.assertNotIn("pw", self.last()["why"])
+
+
+class UnreachableProviderTests(unittest.TestCase):
+    """2.16, the owner's: the provider the TV's Library shows can't be reached (its setup and
+    its lists fail, real catalogs): the phone's Library says so, and why; it said Loading for
+    ever before (its model never hears a failed setup)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from PySide6.QtWidgets import QApplication
+
+        cls.app = QApplication.instance() or QApplication([])
+
+    def test_the_phone_says_the_provider_cannot_be_reached(self):
+        import tempfile
+
+        from job_fixtures import ImmediateRunner
+        from mixed_fixtures import DEMO, HARBOR, live_content, mixed_config, shut_hub
+        from test_browsed_catalog import FakeEpg, ScriptedFactory
+        from test_catalog_service import FakeWorker
+
+        from services.browsed_catalog import BrowsedCatalog
+        from services.catalogs import Catalogs
+
+        class Unreachable(ScriptedFactory):
+            def xtream(self, *args):
+                return FakeWorker(fail="Couldn't reach the provider")
+
+        directory = tempfile.TemporaryDirectory(prefix="qitv-unreachable-")
+        self.addCleanup(directory.cleanup)
+        config, registry = mixed_config(
+            directory.name, [DEMO, HARBOR], {"Demo TV": live_content(["A"], {"News": [0]})}
+        )
+        self.addCleanup(registry._cache_writer.shutdown, wait=True)
+        factory = Unreachable()
+        factory.fail_setup("Harbor IPTV", "Couldn't reach the provider")
+        catalogs = Catalogs(
+            config,
+            registry,
+            runner=ImmediateRunner(),
+            factory=factory,
+            make_epg=lambda manager: FakeEpg(manager._pinned_provider),
+        )
+        self.addCleanup(shut_hub, catalogs)
+        config.selected_provider_name = "Demo TV"
+        config.library_provider_name = "Harbor IPTV"
+        view = BrowsedCatalog(
+            catalogs,
+            config,
+            source_key="library_provider_name",
+            all_key="library_all_providers",
+            mix_key="library_mix",
+        )
+        sent = []
+        library = PhoneLibrary(view, config, WatchState(config), sent.append)
+        self.addCleanup(library.deleteLater)
+        library.genres("movies", 0, "")
+        last = lambda: [m for m in sent if m["t"] == "genres"][-1]  # noqa: E731
+        self.assertTrue(wait_until(lambda: last().get("failed")))
+        self.assertEqual(last()["why"], "Couldn't reach the provider")
+        self.assertFalse(last()["loading"])
 
 
 class BackgroundFindTests(unittest.TestCase):

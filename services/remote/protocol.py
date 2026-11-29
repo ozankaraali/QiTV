@@ -44,9 +44,10 @@ MAX_STEPS = 100_000
 MAX_TYPED = 4096  # 2.15: a text box's text, as the phone types it in (a long link fits)
 MAX_LABEL = 120  # 2.15: a text box's label, as QiTV names it on the phone's typing sheet
 # 2.15: what this QiTV answers that an older one does not, as its hello says ("can"): the
-# phone's Open link ("link") and its typing into QiTV's text boxes ("type"). A page shows a
+# phone's Open link ("link") and its typing into QiTV's text boxes ("type"); 2.16: its Quit
+# QiTV ("quit") and the providers above its Library's genres ("libsources"). A page shows a
 # control only for what the hello names.
-CAN = ("link", "type")
+CAN = ("link", "type", "quit", "libsources")
 
 _B64 = re.compile(r"[A-Za-z0-9_-]*")
 
@@ -179,8 +180,9 @@ def parse_phone_message(obj: object) -> Optional[dict]:
         return None
     t = obj.get("t")
     # 2.8: the Library's Refresh; closesearch: the search shown on the TV closes (the phone's
-    # Done; an older QiTV ignores it); 2.15: link: the TV's Open Link card opens
-    if t in ("held", "where", "forget", "totv", "refresh", "closesearch", "link"):
+    # Done; an older QiTV ignores it); 2.15: link: the TV's Open Link card opens; 2.16: quit:
+    # QiTV quits, as its own Quit (the page asked first)
+    if t in ("held", "where", "forget", "totv", "refresh", "closesearch", "link", "quit"):
         return {"t": t}
     if t == "type":  # 2.15: the phone's text for the TV's text box QiTV numbered (its "field")
         return _typed(obj)
@@ -246,6 +248,8 @@ def parse_phone_message(obj: object) -> Optional[dict]:
         what = obj.get("what")
         if what in ("library", "genres"):
             return _library_ask(obj)
+        if what == "libsources":  # 2.16: the providers above the Library's genres
+            return _numbered(obj, {"t": "get", "what": "libsources"})
         if what in ("guide", "groups", "channels", "chgroups", "sources", "chsources"):
             return _guide_ask(obj)
         if what == "timetable" and _short_id(obj.get("id")):
@@ -406,13 +410,18 @@ def _guide_ask(obj: dict) -> Optional[dict]:
 
 def _library_ask(obj: dict) -> Optional[dict]:
     """A page of a Library section's genres, or of a genre's titles (its key; "": the first
-    shelf), with what the phone's find box holds."""
+    shelf), with what the phone's find box holds; 2.16: the genres of the provider (or all
+    of them) the phone's Library shows from now on ("source")."""
     asked, section = _page_and_find(obj), obj.get("section", "movies")
     if asked is None or not isinstance(section, str) or section not in LIBRARY_SECTIONS:
         return None
     page, find = asked
     if obj["what"] == "genres":
         ask = {"t": "get", "what": "genres", "section": section, "page": page, "find": find}
+        if "source" in obj:
+            if not _short_id(obj["source"]):
+                return None
+            ask["source"] = obj["source"]
         return _numbered(obj, ask)
     genre = obj.get("genre", "")
     if not (genre == "" or _short_id(genre)):
@@ -529,6 +538,13 @@ class CloseSearch:
 @dataclass(frozen=True)
 class OpenLinkCard:
     """2.15: the phone's Open link: the TV's Open Link card opens, as File → Open Link…"""
+
+    sid: str
+
+
+@dataclass(frozen=True)
+class QuitQiTV:
+    """2.16: the phone's Quit QiTV (its page asked first): QiTV quits as its own Quit does."""
 
     sid: str
 

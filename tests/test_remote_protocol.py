@@ -3,6 +3,7 @@ import unittest
 
 from services.remote.protocol import (
     BUTTON_META,
+    CAN,
     MAX_TYPED,
     b64d,
     b64e,
@@ -276,6 +277,11 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(parse_phone_message({"t": "link"}), {"t": "link"})
         self.assertEqual(parse_phone_message({"t": "link", "s": "x"}), {"t": "link"})
 
+    def test_quit_qitv_carries_nothing_more(self):  # 2.16
+        self.assertEqual(parse_phone_message({"t": "quit"}), {"t": "quit"})
+        self.assertEqual(parse_phone_message({"t": "quit", "now": True}), {"t": "quit"})
+        self.assertIn("quit", CAN)  # the hello says so: a page shows Quit QiTV for it alone
+
     def test_messages_validated(self):
         self.assertEqual(parse_phone_message({"t": "down", "b": "up"}), {"t": "down", "b": "up"})
         self.assertEqual(
@@ -395,6 +401,36 @@ class MessageTests(unittest.TestCase):
             {"t": "get", "what": "channels", "list": "g" * 33},
             {"t": "get", "what": "channels", "page": -1},
             {"t": "get", "what": "chgroups", "find": 5},
+        ):
+            with self.subTest(obj=obj):
+                self.assertIsNone(parse_phone_message(obj))
+
+    def test_the_librarys_providers_and_the_genres_of_one_of_them(self):  # 2.16
+        self.assertIn("libsources", CAN)  # the hello says so: a page shows the level for it alone
+        self.assertEqual(
+            parse_phone_message({"t": "get", "what": "libsources", "n": 4}),
+            {"t": "get", "what": "libsources", "n": 4},
+        )
+        self.assertEqual(
+            parse_phone_message({"t": "get", "what": "genres", "source": "g1a", "n": 5}),
+            {
+                "t": "get",
+                "what": "genres",
+                "section": "movies",
+                "page": 0,
+                "find": "",
+                "source": "g1a",
+                "n": 5,
+            },
+        )
+        self.assertNotIn(  # a genre's titles have no provider of their own to choose
+            "source", parse_phone_message({"t": "get", "what": "library", "source": "g1a"})
+        )
+        for obj in (
+            {"t": "get", "what": "genres", "source": "g" * 33},
+            {"t": "get", "what": "genres", "source": 5},
+            {"t": "get", "what": "genres", "source": ""},
+            {"t": "get", "what": "libsources", "n": -1},
         ):
             with self.subTest(obj=obj):
                 self.assertIsNone(parse_phone_message(obj))
