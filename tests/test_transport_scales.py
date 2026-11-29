@@ -423,6 +423,23 @@ class ScaleTests(unittest.TestCase):
         self.assertAlmostEqual(box.right(), layout["times"].right(), delta=0.5)
         self.assertEqual(t.indicator_text(), "Stay live ● ≈ 1 s behind source")  # whole
 
+    def test_at_the_live_edge_a_click_on_the_faint_future_opens_nothing(self):
+        # Programme at live: the rest of the film is faint after the knob; a click there goes
+        # no further than live, so it asks nothing (the stream is not opened again).
+        t = self.make()
+        t.show_timeshift("Harbour TV", "The Long Harbour")
+        t.update_timeline(at_live(), [], [FILM])
+        self.assertIs(t.scale(), Scale.PROGRAMME)
+        to = QSignalSpy(t.seekToRequested)
+        seek = t.seek_rect()
+        future = QPoint(round(seek.x() + seek.width() * 0.85), round(seek.center().y()))
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, future)
+        self.assertEqual(to.count(), 0)
+        middle = QPoint(round(seek.x() + seek.width() * 0.3), round(seek.center().y()))
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, middle)  # back into the film: seeks
+        self.assertEqual(to.count(), 1)
+        self.assertLess(to.at(0)[0], DAY - 1.0)
+
     def test_where_the_indicator_cannot_follow_the_chip_the_chip_goes_at_the_live_edge(self):
         # The indicator says whether live is healthy: where even its shortest cut has no room
         # after the chip, the chip is left out at the live edge (the default scale shows).
@@ -444,8 +461,8 @@ class ScaleTests(unittest.TestCase):
 
     def test_the_small_windows_at_the_live_edge_show_the_bar_and_the_indicator(self):
         # The mini player and the desktop picture in picture's controls (a mirror): the bar at
-        # live too, the default scale, no chip; the indicator under the bar. Its room comes from
-        # the text at the row's left once the chip went: laid out again once, then it holds.
+        # live too, the default scale, no chip; the indicator under the bar, in the whole times
+        # row (the text at its left gives way to it). Laid out once, the layout holds.
         t = self.make()
         t.show_timeshift("Harbour TV", "The Long Harbour")
         t.update_timeline(at_live(), [], [FILM])

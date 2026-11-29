@@ -4,7 +4,7 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
 from PySide6.QtGui import QFontMetricsF, QPainter
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -364,6 +364,65 @@ class TimeShiftCase(unittest.TestCase):
         fill = image.pixelColor(round(live.left() + live.height() / 3), round(live.center().y()))
         self.assertEqual(fill.name(), PALETTE.live.lower())  # the red badge
         self.assertEqual(t.tooltip_at(live.center()), "")
+
+    def test_at_the_live_edge_the_knob_sits_on_the_live_dot_on_a_short_buffer(self):
+        # A tune's first seconds: stay-live plays 3 s behind a 20 s buffer. The knob and the
+        # played line are on live, not 15% short of it; the bubble reads the moment playing.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        short = dict(start=0.0, end=20.0, live_edge=20.0, position=17.0, lag=3.0)
+        t.update_timeline(timeline(mode="live", **short), [])
+        self.assertAlmostEqual(t._shown_frac(), t.fraction_of(20.0), delta=0.01)
+        self.assertEqual(t.bubble_text(), "19:41:57")
+        self.assertFalse(t.grab().isNull())
+        t.update_timeline(timeline(**short), [])  # behind live: where it plays
+        self.assertAlmostEqual(t._shown_frac(), 17.0 / 20.0, delta=0.01)
+
+    def knob(self, t):
+        """The knob's centre as drawn, and its ring's radius."""
+        seek = t.seek_rect()
+        centre = QPointF(seek.x() + seek.width() * t._shown_frac(), seek.center().y())
+        return centre, (ui_units(t.width()).px(1.7) + 2 * ui_units(t.width()).px(0.35)) / 2
+
+    def test_at_the_live_edge_a_click_on_the_knob_opens_nothing(self):
+        # Nothing is ahead of live: a press let go on the knob (or at or after what plays)
+        # asks no seek, so the stream is not opened again; a drag back seeks.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        to = QSignalSpy(t.seekToRequested)
+        centre, radius = self.knob(t)
+        for dx in (0.0, -radius * 0.6):  # its centre, and its left part (a moment back)
+            self.click(t, QPointF(centre.x() + dx, centre.y()).toPoint())
+        self.assertEqual(to.count(), 0)
+        seek = t.seek_rect()
+        middle = QPoint(round(seek.center().x()), round(seek.center().y()))
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, centre.toPoint())
+        QTest.mouseMove(t, middle)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, middle)
+        self.assertEqual(to.count(), 1)
+        self.assertAlmostEqual(to.at(0)[0], 1740.0, delta=6.0)
+
+    def test_the_texts_under_the_bar_take_no_press(self):
+        # The left text and the Stay live indicator only say: a stray press there seeks
+        # nowhere (it jumped back tens of minutes). Just above the line the bar still takes it.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        to = QSignalSpy(t.seekToRequested)
+        layout = t._layout()
+        times, box = layout["times"], layout["indicator"]
+        for point in (box.center(), QPointF(times.left() + 20, times.center().y())):
+            QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+            self.assertIsNone(t._drag)
+            QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+        self.assertEqual(to.count(), 0)
+        seek = t.seek_rect()
+        above = QPoint(round(seek.x() + seek.width() * 0.3), round(seek.top() - seek.height() / 2))
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, above)
+        self.assertIsNotNone(t._drag)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, above)
+        self.assertEqual(to.count(), 1)
 
     def test_no_timeline_keeps_todays_row(self):
         t = self.make()

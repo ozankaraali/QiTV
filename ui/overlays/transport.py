@@ -673,6 +673,7 @@ class Transport(Overlay):
         self._rate = 1.0
         # A bar fraction, not a time: the knob stays under the cursor while the buffer slides.
         self._drag: float | None = None
+        self._pressed_knob: Optional[QPointF] = None  # the knob's centre a press on it took
         self._last_move = QPointF(-1, -1)
         self._poked_at: Optional[QPointF] = None  # where the last real move poked
         self._pointer: QPointF | None = None  # where the pointer rests over it (None: away)
@@ -1426,18 +1427,12 @@ class Transport(Overlay):
         one (the choice is kept for when the chip shows again)."""
         tl = self._timeline
         assert tl is not None
-        frame = self._framed(any(name.startswith(_SCALE) for name in self._layout()))
-        self._framed_at = tl.position
-        return frame
-
-    def _framed(self, chip: bool) -> Frame:
-        """What the bar spans with the scale chip (`chip`: the chosen scale) or without it (the
-        default one); the layout asks it too, before it has one to look at."""
-        tl = self._timeline
-        assert tl is not None
-        return self._scale.frame(
+        chip = any(name.startswith(_SCALE) for name in self._layout())
+        frame = self._scale.frame(
             tl.start, tl.end, tl.position, self._spans, frozen=self._frozen(), default=not chip
         )
+        self._framed_at = tl.position
+        return frame
 
     def _shown_lag(self) -> float:
         """How far behind now the shown position is: the time away too once there are parts
@@ -1478,8 +1473,13 @@ class Transport(Overlay):
         return datetime.fromtimestamp(moment, timezone.utc).astimezone()
 
     def _shown_frac(self) -> float:
+        """Where the knob is drawn (and the line played up to), 0 to 1. At the live edge it sits
+        on the live dot: stay-live keeps a few seconds behind, which on a short buffer would
+        leave it short of the dot and trembling (the bubble still reads the moment playing)."""
         if self._timeshift:
-            frac = self._bar().frac(self._shown_t())
+            tl = self._timeline
+            assert tl is not None
+            frac = self._bar().frac(tl.end if self._reads_indicator() else self._shown_t())
         else:
             frac = self._shown_ms() / self._length if self._length else 0.0
         return min(1.0, max(0.0, frac))
@@ -1715,8 +1715,6 @@ class Transport(Overlay):
             bar,
             self._timeline is None,
             self._behind(),
-            self._edge_lag is None,
-            self._auto is None,
             indicator,
             self._next_available,
             self._library,
@@ -2559,10 +2557,18 @@ class Transport(Overlay):
     def _on_knob(self, rects: dict[str, QRectF], pos: QPointF) -> bool:
         """`pos` is on the knob as drawn (its ring too): a press there holds it, even where
         it passes over the scale chip."""
+        centre = self._knob_centre(rects)
+        return centre is not None and self._knob_near(centre, pos)
+
+    def _knob_centre(self, rects: dict[str, QRectF]) -> Optional[QPointF]:
+        """The knob's centre as drawn (None without the bar; the audio dock's is its own)."""
         seek = rects.get("seek")
         if seek is None or self._audio:
-            return False
-        centre = QPointF(seek.x() + seek.width() * self._shown_frac(), seek.center().y())
+            return None
+        return QPointF(seek.x() + seek.width() * self._shown_frac(), seek.center().y())
+
+    def _knob_near(self, centre: QPointF, pos: QPointF) -> bool:
+        """`pos` is within the knob's ring around `centre`."""
         radius = self._knob_ring(ui_units(self.width())) / 2
         return math.hypot(pos.x() - centre.x(), pos.y() - centre.y()) <= radius
 
@@ -2929,9 +2935,12 @@ class Transport(Overlay):
             self._set_level_at(pos.x(), always=True)
             return
         seek = rects.get("seek")
-        on_bar = self._on_knob(rects, pos) or self._chip_at(rects, pos) is None
-        if seek is not None and self._seekable() and on_bar:
-            if self._seek_hit(rects).contains(pos):
+        if seek is not None and self._seekable():
+            knob = self._knob_centre(rects) if self._on_knob(rects, pos) else None
+            if knob is not None or (
+                self._chip_at(rects, pos) is None and self._seek_hit(rects).contains(pos)
+            ):
+                self._pressed_knob = knob
                 self._drag = self._frac_at(pos.x())
                 self._idle.stop()
                 self.update()
@@ -2939,13 +2948,16 @@ class Transport(Overlay):
         self._click(rects, pos)
 
     def _seek_hit(self, rects: dict[str, QRectF]) -> QRectF:
-        """Where a press takes the bar: its box and as much again above and below. On the
-        audio dock never down into the buttons' hit areas (a small window brings them close)."""
+        """Where a press takes the bar: its box and as much again above. Under it the texts
+        (the times, the Stay live indicator) only say, so a stray press there goes nowhere; the
+        knob as drawn takes its own (`_on_knob`). The audio dock's reaches as much again below,
+        never into the buttons' hit areas (a small window brings them close)."""
         seek = rects["seek"]
+        if not self._audio:
+            return seek.adjusted(0, -seek.height(), 0, 0)
         hit = seek.adjusted(0, -seek.height(), 0, seek.height())
-        if self._audio:
-            tops = [r.top() for n, r in self._hits(rects).items() if n not in ("seek", "times")]
-            hit.setBottom(min([hit.bottom(), *tops]))
+        tops = [r.top() for n, r in self._hits(rects).items() if n not in ("seek", "times")]
+        hit.setBottom(min([hit.bottom(), *tops]))
         return hit
 
     def _set_level_at(self, x: float, always: bool) -> None:
@@ -3083,6 +3095,7 @@ class Transport(Overlay):
         if self._drag is None:
             return
         self._drag = None
+        self._pressed_knob = None
         self.update()
         self._fade_later()
         self._controls_changed()
@@ -3093,14 +3106,28 @@ class Transport(Overlay):
             self._end_level_drag()
             return
         if event.button() == Qt.LeftButton and self._drag is not None:
-            self._drag = self._frac_at(event.position().x())
+            pos = event.position()
+            self._drag = self._frac_at(pos.x())
             timeshift = self._timeshift
             target_t = self._shown_t() if timeshift else 0.0
             target_ms = 0 if timeshift else self._shown_ms()
+            knob, self._pressed_knob = self._pressed_knob, None
+            tl = self._timeline
+            # At the live edge nothing is ahead and the knob is on live: a press let go at or
+            # after what plays, or on the knob it took, goes nowhere (the stream is not opened
+            # again); a drag back seeks.
+            inert = (
+                timeshift
+                and self._at_live_edge()
+                and tl is not None
+                and (target_t >= tl.position or (knob is not None and self._knob_near(knob, pos)))
+            )
             self._drag = None
             self.update()
             self._fade_later()
             self._controls_changed()  # the bar may go with the drag
+            if inert:
+                return
             if timeshift:
                 self.seekToRequested.emit(target_t)
             else:
