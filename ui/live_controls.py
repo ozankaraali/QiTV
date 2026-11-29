@@ -71,7 +71,7 @@ from PySide6.QtGui import QPixmap
 
 from services import favorites, free_radio, recording
 from services.catchup_memory import CatchupMemory
-from services.epg_view import Programme
+from services.epg_view import PLACEHOLDER_SPAN, Programme
 from services.i18n import N_, tr, tr_n, translate
 from services.live import parts as live_parts
 from services.live.live_session import UNAVAILABLE, LiveSession
@@ -92,6 +92,7 @@ from ui.live_tuner import LiveStart, LiveTuner
 from ui.overlays.back_notice import LEFT_OFF
 from ui.overlays.painting import fmt_clock
 from ui.overlays.retry_notice import ended_text, waiting_text
+from ui.overlays.seek_scale import Span
 from ui.overlays.transport import NO_RECORDING, NOTHING_PLAYING, Transport
 
 logger = logging.getLogger(__name__)
@@ -118,6 +119,7 @@ def _reach(state: dict) -> float:
 
 _AT_START_S = 5.0  # ⏮ this near a programme's start goes to the one before (the archive)
 TICK_PROGRAMMES = 6  # programme starts marked on the time-shift bar
+SPAN_PROGRAMMES = 64  # guide entries the bar's scales look up (from its oldest moment)
 # When its limit is not known (shown with translate()).
 LIMITED_TEXT = N_("Your provider limits concurrent streams")  # i18n: error toast
 ERROR_MS = 6000
@@ -347,6 +349,7 @@ class LiveControls(QObject):
         self._logo = logo
         self._explain = explain
         self._ticks: list[tuple[float, str]] = []
+        self._spans: list[Span] = []
         # 2.7: how far back each channel's own server keeps it (seconds, as last seen this
         # run, by the channel's key), and a guide's start waiting for its window to show.
         self._windows: dict[str, float] = {}
@@ -531,6 +534,7 @@ class LiveControls(QObject):
         self._recording_asked = None
         self._recording_timer.stop()
         self._ticks = []
+        self._spans = []
         self._reconnects = 0
         self._link_tries = 0
         self._link_well_since = None
@@ -746,6 +750,7 @@ class LiveControls(QObject):
         self.catchup.reset()
         self._tuner.stop()
         self._ticks = []
+        self._spans = []
 
     def _stb(self, current: Optional[Target]) -> bool:
         return (
@@ -1140,7 +1145,8 @@ class LiveControls(QObject):
         transport = self._transport
         if transport.isVisible():
             self._ticks = self._programme_ticks(current.item, state)
-        transport.update_timeline(state, self._ticks)
+            self._spans = self._programme_spans(current.item, state)
+        transport.update_timeline(state, self._ticks, self._spans)
 
     def _on_archive_changed(self) -> None:
         """The archive's bar moved (it plays, opened, or was sought): the transport follows."""
@@ -1154,7 +1160,8 @@ class LiveControls(QObject):
         transport = self._transport
         if transport.isVisible():
             self._ticks = self._programme_ticks(current.item, state)
-        transport.update_timeline(state, self._ticks)
+            self._spans = self._programme_spans(current.item, state)
+        transport.update_timeline(state, self._ticks, self._spans)
 
     def _programme_ticks(self, channel: dict, state: dict) -> list[tuple[float, str]]:
         """Programme starts in timeline seconds: the live edge is now (as the transport), and
@@ -1169,6 +1176,36 @@ class LiveControls(QObject):
             if t is not None:
                 ticks.append((t, p.title))
         return ticks
+
+    def _programme_spans(self, channel: dict, state: dict) -> list[Span]:
+        """The guide's programmes in timeline seconds, from the bar's oldest moment through the
+        one on now and the next (a stop past now lies past the live edge). A programme that began
+        where nothing was kept is left out; one that ended there ends where the next part begins;
+        a day-long filler (a placeholder) is no programme."""
+        stamp = self._now().timestamp()
+        oldest = live_parts.wall_in(state, float(state["start"]), stamp)
+        since = datetime.fromtimestamp(min(oldest, stamp), timezone.utc)
+        starts = [part.start for part in live_parts.from_state(state.get("parts"))]
+        spans = []
+        for p in self._programmes(channel, since, SPAN_PROGRAMMES):
+            if p.stop - p.start >= PLACEHOLDER_SPAN:
+                continue
+            begin = live_parts.t_in(state, p.start.timestamp(), stamp)
+            if begin is None:
+                continue
+            end = live_parts.t_in(state, p.stop.timestamp(), stamp)
+            if end is None:  # in a gap: where the part after it begins
+                end = next(
+                    (
+                        t
+                        for t in starts
+                        if live_parts.wall_in(state, t, stamp) >= p.stop.timestamp()
+                    ),
+                    None,
+                )
+            if end is not None:
+                spans.append(Span(begin, end, p.title))
+        return spans
 
     def _on_live_notice(self, text: str) -> None:
         if self._closed():
@@ -1571,6 +1608,12 @@ class LiveControls(QObject):
             # Where it began on the timeline (2.6: by its part; None: where nothing was kept).
             begin = programme.start.timestamp()
             start = live_parts.t_in(state, begin, stamp)
+            if start is not None and position - start < _AT_START_S:
+                # At its start: the one before (through the archive when before the reach).
+                earlier = self._programme_at(current.item, programme.start - timedelta(seconds=1))
+                if earlier is not None:
+                    begin = earlier.start.timestamp()
+                    start = live_parts.t_in(state, begin, stamp)
             if start is not None and start >= oldest:
                 target = start
             elif self._open_archive_moment(begin):
@@ -1618,7 +1661,8 @@ class LiveControls(QObject):
         if timeline is not None:
             timeline = self.catchup.extend(timeline, target)  # into an archive, if any
             self._ticks = self._programme_ticks(target.item, timeline)
-            transport.update_timeline(timeline, self._ticks)
+            self._spans = self._programme_spans(target.item, timeline)
+            transport.update_timeline(timeline, self._ticks, self._spans)
 
 
 def _log_name(item: Optional[dict]) -> str:

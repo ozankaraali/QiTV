@@ -94,7 +94,7 @@ import itertools
 import math
 import re
 import time
-from typing import Any, Callable, Optional, TypeVar, cast
+from typing import Any, Callable, Optional, Sequence, TypeVar, cast
 
 from PySide6.QtCore import (
     QDate,
@@ -149,6 +149,7 @@ from ui.overlays.painting import (
     ui_units,
     volume_icon,
 )
+from ui.overlays.seek_scale import Span
 from ui.pointer import NAV_BUTTONS, PointerHider
 from ui.theme import FOCUS_FILL_ALPHA, PALETTE, qcolor
 
@@ -607,6 +608,7 @@ class Transport(Overlay):
         self._timeline: _Timeline | None = None
         self._claimed: tuple[object, ...] = ()  # what hole_claims() covered last
         self._ticks: list[tuple[float, str]] = []
+        self._spans: tuple[Span, ...] = ()
         self._edge = True
         self._edge_lag: float | None = None
         self._catching_up = False
@@ -753,10 +755,13 @@ class Transport(Overlay):
         return QRectF(un.px(3), y, size, size)
 
     @_mirrored
-    def update_timeline(self, state: dict, ticks: list[tuple[float, str]]) -> None:
+    def update_timeline(
+        self, state: dict, ticks: list[tuple[float, str]], spans: Sequence[Span] = ()
+    ) -> None:
         """Take a `LiveSession.timelineChanged` state; never changes visibility.
 
-        `ticks` are programme starts in timeline seconds with their labels. An optional
+        `ticks` are programme starts in timeline seconds with their labels; `spans` the guide's
+        programmes in timeline seconds (kept for the bar's scales). An optional
         `target` key is the session's effective stay-live target (default: Normal), an optional
         `stalled` key says the source stalled (the live-edge row reads "Waiting for the
         channel…"), and `reconnecting` that a new connection is being opened ("Reconnecting…").
@@ -769,6 +774,7 @@ class Transport(Overlay):
         tl = _Timeline.from_state(state)
         self._timeline = tl
         self._ticks = [(float(t), str(label)) for t, label in ticks]
+        self._spans = tuple(spans)
         live = tl.mode is Mode.LIVE
         self._edge = live
         self._edge_lag = tl.shown
@@ -2905,6 +2911,7 @@ class Transport(Overlay):
     def _clear_timeline(self) -> None:
         self._timeline = None
         self._ticks = []
+        self._spans = ()
         self._edge = True
         self._edge_lag = None
         self._auto = None

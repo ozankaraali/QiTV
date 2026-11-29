@@ -50,6 +50,7 @@ from ui.overlays.drawer import LOADING_TEXT, PROVIDER_ERROR_TEXT, Drawer
 from ui.overlays.guide import Guide
 from ui.overlays.next_card import NextCard
 from ui.overlays.popup_menu import ABOVE
+from ui.overlays.seek_scale import Span
 from ui.overlays.settings_drawer import SettingsDrawer
 from ui.overlays.toast import Toast
 from ui.overlays.transport import SPEEDS, Transport
@@ -695,8 +696,9 @@ class FakeTransport(FakeOverlay):
     def set_logo(self, logo):
         self.record("set_logo", logo)
 
-    def update_timeline(self, state, ticks):
+    def update_timeline(self, state, ticks, spans=()):
         self.record("update_timeline", state, ticks)
+        self.record("timeline_spans", tuple(spans))
         self.speed = 1.0 if state.get("mode") == "live" else state.get("rate", 1.0)
 
     def update_position(self, position, length):
@@ -4365,6 +4367,56 @@ class PipelineControlTests(PipelineCase):
         self.catalog.epg[1] = []  # no guide: the oldest point
         self.transport.programmeStartRequested.emit()
         self.assertEqual(self.live.named("seek_to"), [(1800.0,), (2000.0,), (2000.0,)])
+
+    def test_the_bar_gets_the_guides_programmes_as_spans(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(minutes=30), NOW + timedelta(minutes=60)),
+            Programme("Long Night", NOW + timedelta(hours=1), NOW + timedelta(hours=14)),
+        ]
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        self.live.timelineChanged.emit(dict(self.STATE, live_edge=3480.0, end=3480.0))
+        self.assertEqual(
+            self.transport.named("timeline_spans")[-1][0],
+            (Span(1680.0, 7080.0, "Wild Coasts"),),  # a 13 h placeholder is left out
+        )
+
+    def test_a_programme_ending_in_a_gap_ends_where_the_next_part_begins(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(minutes=45), NOW - timedelta(minutes=30)),
+            Programme("Deep Sea", NOW - timedelta(minutes=30), NOW - timedelta(minutes=10)),
+            Programme("Long Night", NOW - timedelta(minutes=10), NOW + timedelta(minutes=10)),
+        ]
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        now = NOW.timestamp()
+        # Two parts with a gap in the day between them (now-2000 s to now-1500 s).
+        parts = [[0, 0.0, now - 3000.0], [5, 1000.0, now - 1500.0]]
+        state = dict(self.STATE, parts=parts, live_edge=2500.0, end=2500.0, position=2000.0)
+        self.live.timelineChanged.emit(state)
+        self.assertEqual(
+            self.transport.named("timeline_spans")[-1][0],
+            (
+                Span(300.0, 1000.0, "Wild Coasts"),  # its stop is in the gap: the part after
+                Span(1900.0, 3100.0, "Long Night"),  # Deep Sea began in the gap: left out
+            ),
+        )
+
+    def test_programme_start_at_a_programmes_start_goes_to_the_one_before(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(seconds=3000), NOW - timedelta(seconds=600)),
+            Programme("News", NOW - timedelta(seconds=600), NOW + timedelta(minutes=30)),
+        ]
+        everything = self.catalog.epg[1]  # the guide gives what is not over yet, as the real one
+        self.catalog.programmes = lambda channel, now, limit=8: [
+            p for p in everything if p.stop > now
+        ][:limit]
+        self.start_pipeline(0)
+        self.live.timelineChanged.emit(dict(self.STATE, position=3003.0, lag=597.0))
+        self.transport.programmeStartRequested.emit()  # 3 s after News began
+        self.live.timelineChanged.emit(dict(self.STATE, position=3030.0, lag=570.0))
+        self.transport.programmeStartRequested.emit()  # 30 s after: its own start
+        self.assertEqual(self.live.named("seek_to"), [(600.0,), (3000.0,)])
 
     def test_a_latency_change_reaches_the_running_channel(self):
         self.start_pipeline(0)
