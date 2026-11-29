@@ -56,6 +56,7 @@ from services.remote.protocol import (
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Schedule,
@@ -69,6 +70,7 @@ from services.remote.protocol import (
 )
 from services.search import Hit
 from services.vlc_profile import user_agent_for
+from ui import quit_reason
 from ui.find_session import FindSession
 from ui.keymap import Action
 from ui.library.search_session import SearchSession
@@ -226,6 +228,11 @@ class RemoteController(QObject):
         # 2.9: AI captions' download question on the phones that turned them on: its number
         # on each (the TV's card asks too: either answer goes for both).
         self._caption_asks: dict[str, int] = {}
+        # 2.16: the recordings' question of a phone's Quit QiTV, on that phone: its number
+        # there (its no keeps them, and QiTV open; a Watch's no says nothing opened), and the
+        # phone whose Quit is asking now.
+        self._quit_asks: dict[str, int] = {}
+        self._quitting = ""
         captions = getattr(window, "captions", None)
         if captions is not None:
             captions.changed.connect(self._on_captions_changed)
@@ -421,6 +428,8 @@ class RemoteController(QObject):
             self._watch_gone(event.sid)
             if self._asks.pop(event.sid, None) is not None:
                 self._window.controller.answer_phone(False)  # gone: the recording stays
+            if self._quit_asks.pop(event.sid, None) is not None:
+                self._window.controller.answer_phone(False)  # 2.16: and QiTV stays open
             self._caption_asks.pop(event.sid, None)  # 2.9: the TV's card asks on
             self._track_phones.discard(event.sid)
             if not self._track_phones:
@@ -472,6 +481,8 @@ class RemoteController(QObject):
             self._typed(event)
         elif isinstance(event, OpenLinkCard):  # 2.15: the phone's Open link
             self._open_link(event.sid)
+        elif isinstance(event, QuitQiTV):  # 2.16: the phone's Quit QiTV
+            self._quit(event.sid)
         elif isinstance(event, Position):
             self._position(event.sid, event.position_ms, event.length_ms, event.play)
         elif isinstance(event, Answered):
@@ -1136,26 +1147,58 @@ class RemoteController(QObject):
         if self._phones:
             self._soon.start(AFTER_PRESS_MS)
 
+    def _quit(self, sid: str) -> None:
+        """2.16: the phone's Quit QiTV (its page asked first): QiTV quits as its own Quit does
+        (TVWindow.quit_chosen, its close in steps). While channels record, the desktop's
+        question comes first, on that phone: Quit stops them (their files saved), then QiTV
+        quits; Keep recording keeps them, and QiTV open."""
+        window = self._window
+        quit_now = lambda: window.quit_chosen(quit_reason.PHONE)  # noqa: E731
+        self._quitting = sid
+        try:
+            asked = window.controller.asks_before_quit(quit_now, ask_on=sid)
+        except Exception as error:  # a phone's ask must never take QiTV down
+            logger.error("Phone remote: Quit QiTV failed: %s", safe_message(error))
+            return
+        finally:
+            self._quitting = ""
+        if not asked:
+            QTimer.singleShot(0, self, quit_now)  # (after this event, as a menu's action runs)
+
     def _on_phone_asked(self, sid: str, text: str, yes: str, no: str) -> None:
-        """QiTV asks phone `sid` (2.6: stop a recording for its Watch?)."""
+        """QiTV asks phone `sid` (2.6: stop a recording for its Watch? 2.16: for its Quit
+        QiTV?)."""
         if sid not in self._phones:
             self._window.controller.answer_phone(False)  # gone meanwhile: nothing stops
             return
         self._ask_number = (self._ask_number + 1) % MAX_ASK
-        self._asks[sid] = self._ask_number
+        self._quit_asks.pop(sid, None)  # (a newer question stands for it)
+        if sid == self._quitting:
+            self._asks.pop(sid, None)
+            self._quit_asks[sid] = self._ask_number
+        else:
+            self._asks[sid] = self._ask_number
         self._send(sid, {"t": "ask", "id": self._ask_number, "text": text, "yes": yes, "no": no})
 
     def _on_phone_settled(self, sid: str) -> None:
         """Phone `sid`'s question went otherwise (a newer one, the TV's or another phone's):
-        its sheet closes, and nothing opens there (the phone says so, not "Opening…")."""
+        its sheet closes, and nothing opens there (the phone says so, not "Opening…"; 2.16: a
+        Quit QiTV's only closes)."""
         number = self._asks.pop(sid, None)
         if number is not None:
             self._send(sid, {"t": "unask", "id": number})
             self._send(sid, {"t": "play", "failed": True, "why": "elsewhere"})
+        number = self._quit_asks.pop(sid, None)
+        if number is not None:
+            self._send(sid, {"t": "unask", "id": number})
 
     def _on_answered(self, sid: str, number: int, yes: bool) -> None:
         if self._caption_asks.get(sid) == number:  # 2.9: AI captions' download question
             self._answer_captions(sid, yes)
+            return
+        if self._quit_asks.get(sid) == number:  # 2.16: its Quit QiTV's: Quit, or stay open
+            del self._quit_asks[sid]
+            self._window.controller.answer_phone(yes)
             return
         if self._asks.get(sid) != number:
             return  # a question no longer asked

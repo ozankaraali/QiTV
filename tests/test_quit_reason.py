@@ -71,6 +71,11 @@ class DescribeTests(unittest.TestCase):
         )
         self.assertEqual(quit_reason.describe(False, None), "QiTV closed its window")
 
+    def test_the_phones_quit_has_its_own_words(self):  # 2.16
+        self.assertEqual(
+            quit_reason.describe(False, quit_reason.PHONE), "the phone remote's Quit QiTV"
+        )
+
     def test_a_request_from_outside_wins_over_the_window_button(self):
         self.assertIn("asked QiTV to quit", quit_reason.describe(True, quit_reason.SYSTEM))
 

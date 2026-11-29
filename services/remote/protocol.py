@@ -44,9 +44,9 @@ MAX_STEPS = 100_000
 MAX_TYPED = 4096  # 2.15: a text box's text, as the phone types it in (a long link fits)
 MAX_LABEL = 120  # 2.15: a text box's label, as QiTV names it on the phone's typing sheet
 # 2.15: what this QiTV answers that an older one does not, as its hello says ("can"): the
-# phone's Open link ("link") and its typing into QiTV's text boxes ("type"). A page shows a
-# control only for what the hello names.
-CAN = ("link", "type")
+# phone's Open link ("link") and its typing into QiTV's text boxes ("type"); 2.16: its Quit
+# QiTV ("quit"). A page shows a control only for what the hello names.
+CAN = ("link", "type", "quit")
 
 _B64 = re.compile(r"[A-Za-z0-9_-]*")
 
@@ -179,8 +179,9 @@ def parse_phone_message(obj: object) -> Optional[dict]:
         return None
     t = obj.get("t")
     # 2.8: the Library's Refresh; closesearch: the search shown on the TV closes (the phone's
-    # Done; an older QiTV ignores it); 2.15: link: the TV's Open Link card opens
-    if t in ("held", "where", "forget", "totv", "refresh", "closesearch", "link"):
+    # Done; an older QiTV ignores it); 2.15: link: the TV's Open Link card opens; 2.16: quit:
+    # QiTV quits, as its own Quit (the page asked first)
+    if t in ("held", "where", "forget", "totv", "refresh", "closesearch", "link", "quit"):
         return {"t": t}
     if t == "type":  # 2.15: the phone's text for the TV's text box QiTV numbered (its "field")
         return _typed(obj)
@@ -529,6 +530,13 @@ class CloseSearch:
 @dataclass(frozen=True)
 class OpenLinkCard:
     """2.15: the phone's Open link: the TV's Open Link card opens, as File → Open Link…"""
+
+    sid: str
+
+
+@dataclass(frozen=True)
+class QuitQiTV:
+    """2.16: the phone's Quit QiTV (its page asked first): QiTV quits as its own Quit does."""
 
     sid: str
 

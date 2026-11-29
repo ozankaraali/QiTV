@@ -114,5 +114,60 @@ class StreamQuestionTests(unittest.TestCase):
         self.assertEqual(self.ran, ["second"])
 
 
+class QuitQuestionTests(unittest.TestCase):
+    """Quitting while channels record: asked once (2.16: on the phone whose Quit QiTV it is);
+    Quit stops the players, and the close it runs asks nothing again, though a recording on
+    schedule records on until QiTV goes."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.player = Recording("rec1", "One")
+        self.scheduled = stream_question.ScheduledRecording("sched", {"name": "Two"}, 1.0)
+        self.stopped, self.asked, self.closes = [], [], []
+
+        def stop(slot, replaced):
+            slot.on = False
+            self.stopped.append((slot.name, replaced))
+
+        self.question = StreamQuestion(
+            budget=Budget({}),
+            recordings=lambda: [r for r in (self.player,) if r.on] + [self.scheduled],
+            large=lambda: None,
+            card=lambda: None,
+            stop=stop,
+            closed=lambda: False,
+        )
+        self.question.asked.connect(lambda *args: self.asked.append(args))
+
+    def close(self):
+        """The window's close: as closeEvent, it asks first."""
+        if not self.question.quit(self.close):
+            self.closes.append("closed")
+
+    def test_the_phones_quit_is_asked_on_that_phone(self):
+        self.assertTrue(self.question.quit(self.close, ask_on="s8"))
+        [(phone, text, yes, no)] = self.asked
+        self.assertEqual(phone, "s8")
+        self.assertIn("recording", text)
+        self.assertEqual((yes, no), ("Quit", "Keep recording"))
+        self.assertEqual((self.stopped, self.closes), ([], []))
+
+    def test_quit_stops_the_players_and_closes_without_asking_again(self):
+        self.assertTrue(self.question.quit(self.close, ask_on="s8"))
+        self.question.answer(True)
+        self.assertEqual(self.stopped, [("rec1", True)])  # (the scheduler stops its own)
+        self.assertEqual(self.closes, ["closed"])
+        self.assertEqual(len(self.asked), 1)  # the one on schedule: not asked about again
+
+    def test_keep_recording_keeps_qitv_open(self):
+        self.assertTrue(self.question.quit(self.close, ask_on="s8"))
+        self.question.answer(False)
+        self.assertEqual((self.stopped, self.closes), ([], []))
+        self.assertTrue(self.player.on)
+
+
 if __name__ == "__main__":
     unittest.main()

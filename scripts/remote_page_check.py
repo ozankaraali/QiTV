@@ -57,6 +57,7 @@ from services.remote.protocol import (  # noqa: E402
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Schedule,
@@ -2068,6 +2069,53 @@ def scenario_forget_clean(rig: Rig) -> None:
     assert rig.page.locator("#banner").is_hidden(), rig.page.inner_text("#banner")
 
 
+def scenario_quit(rig: Rig) -> None:
+    """2.16: More → Quit QiTV (a QiTV whose hello says "quit") asks first, as Forget does: a
+    tap beside the question or Cancel quits nothing; Quit sends it once. QiTV's goodbye then
+    says it was closed. An older QiTV's hello says nothing of it: no Quit QiTV."""
+    sid = paired_sid(rig)
+    rig.hub.send(sid, STATE)
+    mark = rig.events.mark()
+    rig.page.click("#moreButton")
+    rig.page.wait_for_selector("#moreSheet:not([hidden])")
+    button = rig.page.locator("#quitApp")
+    assert button.is_visible() and button.inner_text().strip() == "Quit QiTV", "no Quit QiTV"
+    acts = rig.page.locator("#moreSheet .acts").bounding_box()
+    box = button.bounding_box()
+    assert acts and box and box["width"] > acts["width"] * 0.9, "Quit QiTV is no row of its own"
+    rig.shot("more-quit")
+    button.click()
+    rig.page.locator("#menuList .ask-text", has_text="Quit QiTV on the computer?").wait_for()
+    assert rig.page.inner_text("#menuTitle") == "Quit QiTV"
+    assert rig.page.locator("#moreSheet").is_hidden()
+    rig.shot("quit-ask")
+    rig.page.click("#veil", position={"x": 20, "y": 20})  # tapped away: nothing quits
+    rig.page.wait_for_selector("#menuSheet", state="hidden")
+    rig.page.click("#moreButton")
+    rig.page.click("#quitApp")
+    rig.page.locator("#menuList .ask-buttons .keep", has_text="Cancel").click()
+    rig.page.wait_for_timeout(300)
+    assert not rig.events.of(QuitQiTV, after=mark), "quit without the second tap"
+    rig.page.click("#moreButton")
+    rig.page.click("#quitApp")
+    rig.page.locator("#menuList .ask-buttons .stop", has_text="Quit").click()
+    rig.events.wait(QuitQiTV, where=lambda e: e.sid == sid, after=mark)
+    rig.page.wait_for_timeout(300)
+    assert len(rig.events.of(QuitQiTV, after=mark)) == 1
+    # An older QiTV: no "can" in its hello.
+    core = rig.hub._core
+    hello = core.hello
+    core.hello = lambda: {k: v for k, v in hello().items() if k != "can"}
+    mark = rig.events.mark()
+    rig.page.reload()
+    rig.events.wait(Opened, after=mark)
+    rig.page.wait_for_selector("[data-screen=remote]:not([hidden])")
+    rig.page.wait_for_timeout(300)
+    rig.page.click("#moreButton")
+    rig.page.wait_for_selector("#moreSheet:not([hidden])")
+    assert rig.page.locator("#quitApp").is_hidden(), "Quit QiTV for a QiTV that can't quit"
+
+
 def scenario_choose_tv(rig: Rig) -> None:
     """Choosing a TV (the one connected too) connects once, with no reconnecting after it; Pair
     another TV then stays on the scan screen."""
@@ -2778,6 +2826,7 @@ SCENARIOS.update(
         "schedule": scenario_schedule,
         "timer": scenario_timer,
         "forget-clean": scenario_forget_clean,
+        "quit": scenario_quit,  # 2.16
         "hello-keeps-now": scenario_hello_keeps_now,
         "now-playing": scenario_now_playing,
         "screen-reader": scenario_screen_reader,

@@ -100,7 +100,7 @@ class PageStringTests(unittest.TestCase):
         from services.remote.hub import RemoteHub
 
         hub = RemoteHub(lambda event: None, WEB)
-        self.assertEqual(hub._core.hello()["can"], ["link", "type"])
+        self.assertEqual(hub._core.hello()["can"], ["link", "type", "quit"])  # 2.16: Quit QiTV
 
 
 if __name__ == "__main__":

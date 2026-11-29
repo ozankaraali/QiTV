@@ -386,6 +386,8 @@ body.sheet-open .remote, body.sheet-open .rows, body.sheet-open .chips { overflo
 .acts button.on svg { color: var(--accent); }
 /* 2.15: Stop on a row of its own under More's keys, so their grid stays whole. */
 .acts .stop { grid-column: 1 / -1; height: 52px; flex-direction: row; gap: 10px; font-size: 15px; }
+/* 2.16: Quit QiTV, the last row: in the menus' destructive red */
+.acts .quit, .acts .quit svg { color: #ff7a6e; }
 /* 2.15: the top line's keyboard: a text box on the TV takes typing (the sheet closed). It sits
    before the line's other buttons at its right end. */
 .top .typer { margin-inline-start: auto; color: var(--accent); }

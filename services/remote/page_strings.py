@@ -196,6 +196,12 @@ PAGE_STRINGS: dict[str, str] = {
     "forget": N_("Forget this TV"),  # i18n: the phone remote's menu: unpair this phone
     # i18n: the phone remote asks before Forget this TV; {tv}: the TV's name ("Living room")
     "forget_ask": N_("Forget {tv}? To use it again, scan the code on the TV."),
+    # 2.16: QiTV quits from the phone, as its own Quit, once the phone asked.
+    # i18n: the phone remote's More: a button quitting QiTV on the computer; its question's title
+    "quit_qitv": N_("Quit QiTV"),
+    # i18n: the phone remote asks before Quit QiTV; "there": on the computer
+    "quit_ask": N_("Quit QiTV on the computer? To use it again, open it there."),
+    "quit": N_("Quit"),  # i18n: the phone remote's Quit QiTV question: its button (QiTV quits)
     "pair_another": N_("Pair another TV"),  # i18n: the phone remote's menu
     "choose_tv": N_("Choose a TV"),  # i18n: the phone remote: the list of paired TVs
     # i18n: the phone remote through the relay: QiTV isn't connected to it

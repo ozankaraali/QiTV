@@ -23,6 +23,7 @@ from services.remote.protocol import (
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Schedule,
@@ -294,6 +295,12 @@ class KkTests(SessionCase):
             ],
         )
         self.assertNotIn("secret", repr(got[1]))  # what is typed is never in a repr (a log)
+
+    def test_quit_qitv_becomes_an_event(self):  # 2.16
+        phone, session, _, _ = self.pair()
+        reply = session.receive(phone.seal({"t": "quit"}))
+        self.assertEqual((reply.events, reply.close), ([QuitQiTV(session.sid)], None))
+        self.assertTrue(self.store.devices)  # (the phone stays paired)
 
     def test_a_message_without_a_route_never_forgets_the_phone(self):  # 2.8
         phone, session, _, _ = self.pair()

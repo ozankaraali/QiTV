@@ -92,6 +92,9 @@ const words = {
   open_link: "Open a link",
   not_live: "This channel isn't live now",
   plays_when_live: "It plays as soon as it's live",
+  quit_qitv: "Quit QiTV",
+  quit_ask: "Quit QiTV on the computer? To use it again, open it there.",
+  quit: "Quit",
 };
 const w = (key) => (t(key) === key ? words[key] || key : t(key));
 
@@ -2063,6 +2066,33 @@ function bindTyping() {
   }
 }
 
+// ---- 2.16: Quit QiTV -----------------------------------------------------------------------
+// More's last row (a QiTV whose hello says "quit"): QiTV quits on the computer as its own Quit
+// does, once the page asked, as Forget asks: the safe answer first and lit; a tap beside it or a
+// swipe quits nothing. While channels record, QiTV's own question follows (Quit stops them).
+
+function confirmQuit() {
+  closeSheets(); // the More sheet
+  const list = $("menuList");
+  list.replaceChildren();
+  $("menuTitle").textContent = w("quit_qitv");
+  const buttons = el("div", "ask-buttons");
+  buttons.append(menuItem(w("cancel"), () => {}, "keep"), menuItem(w("quit"), () => send({ t: "quit" }), "stop"));
+  list.append(el("p", "ask-text", w("quit_ask")), buttons);
+  openSheet("menuSheet");
+}
+
+function onQuitHello(message) {
+  const can = Array.isArray(message && message.can) ? message.can : [];
+  $("quitApp").hidden = !can.includes("quit"); // an older QiTV can't answer it
+}
+
+function bindQuit() {
+  const button = $("quitApp");
+  pressable(button);
+  button.addEventListener("click", confirmQuit);
+}
+
 // ---- wiring -------------------------------------------------------------------------------
 
 // A reconnect (the phone slept, the network changed) is a new session: the rows shown carry the
@@ -2072,6 +2102,7 @@ let hellos = 0;
 function onHello(message) {
   hellos += 1;
   onTypingHello(message); // 2.15
+  onQuitHello(message); // 2.16
   pictures = !!message && message.door === "home"; // QiTV's pictures come its own way alone
   if (zapping()) zap.reopen(); // the Remote tab's list, on the first hello too
   if (hellos === 1) return; // the first: nothing else is open yet
@@ -2133,6 +2164,7 @@ export function install() {
   bindCast();
   bindTracks();
   bindTyping();
+  bindQuit();
   setInterval(() => {
     if (current && !document.hidden) drawNow();
     if (recordings.length && !document.hidden) drawRec();

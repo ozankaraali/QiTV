@@ -3,6 +3,7 @@ import unittest
 
 from services.remote.protocol import (
     BUTTON_META,
+    CAN,
     MAX_TYPED,
     b64d,
     b64e,
@@ -275,6 +276,11 @@ class MessageTests(unittest.TestCase):
     def test_open_link_opens_the_tvs_card(self):  # 2.15
         self.assertEqual(parse_phone_message({"t": "link"}), {"t": "link"})
         self.assertEqual(parse_phone_message({"t": "link", "s": "x"}), {"t": "link"})
+
+    def test_quit_qitv_carries_nothing_more(self):  # 2.16
+        self.assertEqual(parse_phone_message({"t": "quit"}), {"t": "quit"})
+        self.assertEqual(parse_phone_message({"t": "quit", "now": True}), {"t": "quit"})
+        self.assertIn("quit", CAN)  # the hello says so: a page shows Quit QiTV for it alone
 
     def test_messages_validated(self):
         self.assertEqual(parse_phone_message({"t": "down", "b": "up"}), {"t": "down", "b": "up"})

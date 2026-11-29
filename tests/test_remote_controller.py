@@ -31,6 +31,7 @@ from services.remote.protocol import (
     Position,
     Press,
     Query,
+    QuitQiTV,
     RecAct,
     RefreshLists,
     Status,
@@ -40,11 +41,12 @@ from services.remote.protocol import (
     WatchHere,
 )
 from services.search import Hit
-from ui import remote_controller
+from ui import quit_reason, remote_controller
 from ui.keymap import Action
 from ui.library.search_session import SearchSession
 from ui.link_lanes import Target
 from ui.remote_controller import PHONE_GONE_TEXT
+from ui.stream_question import ScheduledRecording
 
 
 class RemoteDispatchTests(WindowCase):
@@ -535,6 +537,84 @@ class PhoneQuestionTests(WindowCase):
             self.window.remote.bridge.post(WatchHere("s8"))
             self.assertTrue(wait_until(lambda: asked_on))
         self.assertEqual(asked_on, ["s8"])
+
+
+class PhoneQuitTests(WindowCase):
+    """2.16: the phone's Quit QiTV (its page asked first) quits as QiTV's own Quit does
+    (TVWindow.quit_chosen, stubbed here); while channels record, the desktop's question comes
+    first, on that phone: Quit stops them and quits, Keep recording keeps QiTV open."""
+
+    def connect(self):
+        remote = self.window.remote
+        self.hub = mock.Mock()
+        remote.hub = self.hub
+        self.addCleanup(setattr, remote, "hub", None)
+        remote._phones.add("s8")
+        self.addCleanup(remote._phones.discard, "s8")
+        quitting = mock.patch.object(self.window, "quit_chosen")
+        self.quit_chosen = quitting.start()
+        self.addCleanup(quitting.stop)
+
+    def sent(self, kind):
+        calls = self.hub.send.call_args_list
+        return [c.args[1] for c in calls if c.args[0] == "s8" and c.args[1]["t"] == kind]
+
+    def recording(self):
+        """A channel recording on schedule (it has no player of its own to stop)."""
+        question = self.window.controller._question
+        recordings = question._recordings
+        scheduled = ScheduledRecording("sched", {"name": "Quayside"}, 1.0)
+        question._recordings = lambda: [scheduled]
+        self.addCleanup(setattr, question, "_recordings", recordings)
+
+    def quit(self):
+        self.window.remote.bridge.post(QuitQiTV("s8"))
+        pause(30)
+
+    def test_nothing_recording_quits_as_qitvs_own_quit(self):
+        self.connect()
+        self.quit()
+        self.assertTrue(wait_until(lambda: self.quit_chosen.called))
+        self.quit_chosen.assert_called_once_with(quit_reason.PHONE)  # its log says the phone
+        self.assertEqual(self.sent("ask"), [])
+
+    def test_while_recording_the_phone_is_asked_first_and_quit_quits(self):
+        self.connect()
+        self.recording()
+        self.quit()
+        [ask] = self.sent("ask")
+        self.assertEqual((ask["yes"], ask["no"]), ("Quit", "Keep recording"))
+        self.assertIn("Quayside", ask["text"])
+        self.assertFalse(self.quit_chosen.called)
+        self.window.remote.bridge.post(Answered("s8", ask["id"], True))
+        self.assertTrue(wait_until(lambda: self.quit_chosen.called))
+        self.quit_chosen.assert_called_once_with(quit_reason.PHONE)
+        self.assertEqual(self.sent("play"), [])
+
+    def test_keep_recording_keeps_qitv_open_and_says_nothing_more(self):
+        self.connect()
+        self.recording()
+        self.quit()
+        [ask] = self.sent("ask")
+        self.window.remote.bridge.post(Answered("s8", ask["id"], False))
+        pause(50)
+        self.assertFalse(self.quit_chosen.called)
+        self.assertEqual((self.sent("play"), self.sent("unask")), ([], []))  # not a Watch's
+
+    def test_a_newer_question_closes_it_and_a_phone_that_leaves_keeps_qitv_open(self):
+        self.connect()
+        self.recording()
+        self.quit()
+        [ask] = self.sent("ask")
+        self.window.controller.phoneSettled.emit("s8")  # the TV's question stands for it
+        self.assertEqual(self.sent("unask"), [{"t": "unask", "id": ask["id"]}])
+        self.assertEqual(self.sent("play"), [])
+        self.quit()
+        with mock.patch.object(self.window.controller, "answer_phone") as answer:
+            self.window.remote.bridge.post(Closed("s8", None))
+            self.assertTrue(wait_until(lambda: answer.called))
+        answer.assert_called_once_with(False)
+        self.assertFalse(self.quit_chosen.called)
 
 
 class PhoneTracksTests(WindowCase):

@@ -3707,11 +3707,12 @@ class TVWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    def quit_chosen(self) -> None:
-        """QiTV's Quit action (menu, ⌘Q, Ctrl+Q): noted for the log, then the window closes."""
+    def quit_chosen(self, by: Optional[str] = None) -> None:
+        """QiTV's Quit action (menu, ⌘Q, Ctrl+Q): noted for the log, then the window closes.
+        2.16: `by` names who chose it otherwise (quit_reason.PHONE: the phone remote's)."""
         if self._quit_asked is None:
             active = self.app.applicationState() == Qt.ApplicationState.ApplicationActive
-            self._quit_asked = quit_reason.asked_by_menu(active)
+            self._quit_asked = by or quit_reason.asked_by_menu(active)
         self.close()
 
     def closeEvent(self, event: QCloseEvent) -> None:
