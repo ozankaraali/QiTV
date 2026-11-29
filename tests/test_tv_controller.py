@@ -725,6 +725,15 @@ class FakeTransport(FakeOverlay):
                 self.speedRequested.emit(self.speed)
         return self.speed_buttons
 
+    offered_scales: tuple = ("hours", "all")  # the scale chip's (Transport.scales)
+
+    def scales(self):
+        return self.offered_scales
+
+    def step_scale(self):
+        self.record("step_scale")
+        return bool(self.offered_scales)
+
     def poke(self):
         self.record("poke")
         self.visible = True
@@ -2127,6 +2136,21 @@ class VodTests(ControllerTestCase):
         self.transport.speed_buttons = True
         self.transport.calls.clear()
         self.controller.handle(Action.SLOWER)
+        self.assertEqual(self.transport.calls, [])
+
+    def test_z_is_the_scale_chips_next_segment(self):
+        # Z steps the seek bar's scale as a click on the chip does, the controls showing so
+        # the chip reads it; where no chip shows (one scale, a narrow bar), nothing.
+        self.play_movie()
+        self.catalog.linkReady.emit(1, "http://vod/heat.mkv")
+        self.transport.dismiss()
+        self.transport.calls.clear()
+        self.controller.handle(Action.SCALE)
+        calls = [c for c in self.transport.calls if c[0] in ("poke", "step_scale")]
+        self.assertEqual(calls, [("poke",), ("step_scale",)])
+        self.transport.offered_scales = ()
+        self.transport.calls.clear()
+        self.controller.handle(Action.SCALE)
         self.assertEqual(self.transport.calls, [])
 
     def test_a_right_click_on_the_picture_offers_what_plays(self):  # 2.9.3

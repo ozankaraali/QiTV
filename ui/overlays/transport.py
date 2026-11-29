@@ -65,6 +65,18 @@ each runs as long as its seconds on the bar, and between two of them, where noth
 the line breaks for `GAP_PX`; a click there goes to the next part. Its times are the real
 ones: "Buffer from" the oldest part's, the bubble the moment watched, and "behind live" counts
 the time away (`behind`).
+Scales: the time-shift bar spans the programme watched (the guide's, `spans`), the last 3 hours
+or all it reaches (ui/overlays/seek_scale.py says which a timeline offers and what each spans).
+Where it offers two or more, a chip after the speed chip names them ("Programme | 3 h | All"),
+the one shown filled with the accent; a click on a segment picks it, and Z (`step_scale`) the
+next. The programme's part past live is drawn faint, and a click or a drag there goes no
+further than live; under the bar its left end reads the programme's start and name, the 3 h's
+its start, All's as before. Its ticks are the programmes starting inside what it spans, else
+round times of the clock ("17:30"). The chip keeps the room of every scale it may offer (the
+buttons keep their places as the guide's programmes come and go): short of it the icons sit
+closer, the Library and the ⚙ give way, then the chip itself, before the speed chip's − and +;
+without it the bar shows the default scale and the choice waits. A drag or a pause keeps what
+the bar spans; another channel starts at the default scale.
 Audio (Plan 4, `show_audio`): over the audio screen (ui/overlays/audio_screen.py) it is the
 screen's dock, as the approved mockup draws it, in the screen's unit: the scrub across the whole
 width (the time played at its left, the song's length at its right), then shuffle, the previous
@@ -118,6 +130,7 @@ from PySide6.QtGui import (
     QLinearGradient,
     QMouseEvent,
     QPainter,
+    QPainterPath,
     QPaintEvent,
     QPen,
     QPixmap,
@@ -149,7 +162,7 @@ from ui.overlays.painting import (
     ui_units,
     volume_icon,
 )
-from ui.overlays.seek_scale import Span
+from ui.overlays.seek_scale import Frame, Scale, ScaleState, Span, round_ticks, tick_step
 from ui.pointer import NAV_BUTTONS, PointerHider
 from ui.theme import FOCUS_FILL_ALPHA, PALETTE, qcolor
 
@@ -158,6 +171,7 @@ TOP_FRACTION = 0.22
 BOTTOM_FRACTION = 0.42
 TICK_LABEL_MAX_U = 25.0
 GAP_PX = 14.0  # 2.6: the break in the bar where nothing was kept between two parts
+_FUTURE_ALPHA = 0.1  # the line past live in the Programme scale: drawn faint, not seekable
 _ICON_GAP_U = 1.8  # between the icon buttons
 # 2.8.12: an icon button takes clicks over this square where its neighbours leave room (half
 # the gap to each), and at least this tall: the 28 px icons (11 px in a mini player) were small
@@ -245,7 +259,25 @@ KEY_HINTS = {
     "picture": (N_("Picture, sleep timer and statistics"), "A"),
     "slower": (N_("Slower"), "["),  # i18n: tooltip of the playback speed's − button
     "faster": (N_("Faster"), "]"),  # i18n: tooltip of the playback speed's + button
+    # The seek bar's scale chip: what each segment makes the bar span.
+    # i18n: tooltip of the seek bar's scale chip's Programme segment
+    "scale:programme": (N_("The bar spans the programme"), "Z"),
+    # i18n: tooltip of the seek bar's scale chip's 3 h segment
+    "scale:hours": (N_("The bar spans the last 3 hours"), "Z"),
+    # i18n: tooltip of the seek bar's scale chip's All segment: the buffer, the server's, the
+    # archive's
+    "scale:all": (N_("The bar spans everything you can go back to"), "Z"),
 }
+# The scale chip's segments (shown with translate()).
+SCALE_LABELS = {
+    # i18n: a segment of the seek bar's scale chip: the bar spans the programme on (short)
+    Scale.PROGRAMME: N_("Programme"),
+    # i18n: a segment of the seek bar's scale chip: the bar spans the last 3 hours (short)
+    Scale.HOURS: N_("3 h"),
+    # i18n: a segment of the seek bar's scale chip: the bar spans all it reaches (short)
+    Scale.ALL: N_("All"),
+}
+_SCALE = "scale:"  # the chip's segments' names: "scale:programme", "scale:hours", "scale:all"
 FAVORITE_KEY = "Ctrl+D"
 GRID_KEY = "V"  # the multiview: its grid, or back to one picture
 RECORD_KEY = "R"  # record the channel, or stop recording (2.2)
@@ -609,6 +641,7 @@ class Transport(Overlay):
         self._claimed: tuple[object, ...] = ()  # what hole_claims() covered last
         self._ticks: list[tuple[float, str]] = []
         self._spans: tuple[Span, ...] = ()
+        self._scale = ScaleState()  # what the bar spans: its own, a mirror's is the mirror's
         self._edge = True
         self._edge_lag: float | None = None
         self._catching_up = False
@@ -1246,23 +1279,25 @@ class Transport(Overlay):
                 return (_live_label(), self.indicator_text())
             tl = self._timeline
             assert tl is not None
+            # i18n: under the time-shift bar, right: how far behind live it plays ("−00:38")
+            right = tr("{behind} behind live", behind=fmt_behind(self._shown_lag()))
+            frame = self._frame()
+            if frame.scale is not Scale.ALL:  # the bar's left end: its time (and programme)
+                left = self._clock_text(self._wall_of(frame.view.start))
+                if frame.scale is Scale.PROGRAMME and frame.programme is not None:
+                    left = f"{left} · {frame.programme.title}"
+                return (left, right)
             if tl.archive:
                 archive_from = fmt_clock(self._wall_of(tl.start))
                 left = tr(
                     "Archive from {time}",  # i18n: under the bar while the provider's archive plays
                     time=archive_from,
                 )
-                behind = fmt_behind(self._shown_lag())
-                # i18n: under the time-shift bar, right: how far behind live it plays ("−00:38")
-                return (left, tr("{behind} behind live", behind=behind))
+                return (left, right)
             buffered = tl.start if tl.buffer_start is None else tl.buffer_start
             buffer_from = fmt_clock(self._wall_of(buffered))
-            return (
-                # i18n: under the time-shift bar, left: the oldest buffered time ("18:44")
-                tr("Buffer from {time}", time=buffer_from),
-                # i18n: under the time-shift bar, right: how far behind live it plays ("−00:38")
-                tr("{behind} behind live", behind=fmt_behind(self._shown_lag())),
-            )
+            # i18n: under the time-shift bar, left: the oldest buffered time ("18:44")
+            return (tr("Buffer from {time}", time=buffer_from), right)
         if self._live:
             return (_live_label(), "")
         shown = self._shown_ms()
@@ -1310,11 +1345,39 @@ class Transport(Overlay):
         return self._position if self._drag is None else round(self._drag * self._length)
 
     def _shown_t(self) -> float:
+        """The moment the knob shows: a drag's within what the bar reaches, never past live."""
         tl = self._timeline
         assert tl is not None
         if self._drag is None:
             return tl.position
-        return self._bar().t(self._drag)
+        view = self._frame().view
+        return min(max(self._bar().t(self._drag), view.start), view.seek_end)
+
+    def _frozen(self) -> bool:
+        """A drag or a pause: the bar keeps what it spans (it moves once they end)."""
+        return self._drag is not None or self._paused
+
+    def _offered(self) -> tuple[Scale, ...]:
+        """The scales the timeline offers (All alone but on a time-shifted channel)."""
+        tl = self._timeline
+        if tl is None or not self._timeshift:
+            return (Scale.ALL,)
+        return self._scale.offers(tl.start, tl.end, tl.position, self._spans, frozen=self._frozen())
+
+    def _frame(self) -> Frame:
+        """What the bar spans now: the chosen scale where the chip shows, else the default
+        one (the choice is kept for when the chip shows again)."""
+        tl = self._timeline
+        assert tl is not None
+        chip = any(name.startswith(_SCALE) for name in self._layout())
+        return self._scale.frame(
+            tl.start,
+            tl.end,
+            tl.position,
+            self._spans,
+            frozen=self._frozen(),
+            default=not chip,
+        )
 
     def _shown_lag(self) -> float:
         """How far behind now the shown position is: the time away too once there are parts
@@ -1328,12 +1391,14 @@ class Transport(Overlay):
         return tl.lag if self._drag is None else _seconds(tl.live_edge - self._shown_t())
 
     def _bar(self) -> _BarMap:
-        """The bar's seconds and fractions now (its gaps are `GAP_PX` at its width)."""
+        """The bar's seconds and fractions now, over what its scale spans (its gaps are
+        `GAP_PX` at its width)."""
         tl = self._timeline
         assert tl is not None
+        view = self._frame().view
         width = self.seek_rect().width() if len(tl.parts) > 1 else 0.0
         gap = GAP_PX / width if width > 0 else 0.0
-        return _BarMap(tl.start, tl.end, junctions(tl.parts), gap)
+        return _BarMap(view.start, view.end, junctions(tl.parts), gap)
 
     def fraction_of(self, t: float) -> float:
         """Where timeline second `t` is on the time-shift bar, 0 to 1 from its left."""
@@ -1584,6 +1649,8 @@ class Transport(Overlay):
             self._grid_shown,
             self._grid_layout,
             self._grid_restorable,
+            self._offered(),  # the scale chip's segments
+            bool(self._spans),  # (and the room it keeps)
         )
 
     def _tick_look(self) -> tuple:
@@ -1601,13 +1668,18 @@ class Transport(Overlay):
             return (self._paused, self._speed)
         width = seek.width()
         look: list = [self._paused, self._speed, round(width * self._shown_frac()), self.texts()]
-        if self._timeshift and self._timeline is not None:
+        tl = self._timeline
+        if self._timeshift and tl is not None:
             bar = self._bar()
+            view = self._frame().view
             look += [
                 self.bubble_text(),
-                tuple((round(width * bar.frac(t)), label) for t, label in self._ticks),
+                tuple((round(width * bar.frac(t)), label) for t, label in self._tick_times()),
                 round(width * self.archive_fraction()),
                 tuple(round(width * bar.frac(cut)) for cut in bar.cuts),
+                self.scale(),  # the chip's lit segment
+                round(width * bar.frac(view.seek_end)),  # where the faint future starts
+                view.end >= tl.end,  # the live dot is on the bar
             ]
         return tuple(look)
 
@@ -1635,10 +1707,10 @@ class Transport(Overlay):
     def _layout_now(self) -> dict[str, QRectF]:
         """The controls' rects; in a row too crowded for them (a small window, a longer
         language, every button of the multiview and the second channel), the icons sit closer
-        before a text gives way: the multiview's chips, the Stay live indicator or the speed
-        chip's − and +. A time-shifted channel spaces them for both its rows, the live edge's
-        and the bar's (2.8.12): the icons keep their places when the bar comes or goes. The
-        audio dock lays out its own (`_dock_layout`)."""
+        before a text gives way: the multiview's chips, the Stay live indicator, the scale chip
+        or the speed chip's − and +. A time-shifted channel spaces them for both its rows, the
+        live edge's and the bar's (2.8.12): the icons keep their places when the bar comes or
+        goes. The audio dock lays out its own (`_dock_layout`)."""
         if self._audio:
             return self._dock_layout()
         rows: tuple[Optional[bool], ...] = (False, True) if self._timeshift else (None,)
@@ -1661,7 +1733,12 @@ class Transport(Overlay):
     ) -> bool:
         """The row (`_layout_at`'s) has room for its chips and texts with `icon_gap`."""
         rects, crowded = self._layout_at(icon_gap, extras, row, library)
-        return not (crowded or self._grid_chips_short(rects) or self._squeezed(rects, row))
+        return not (
+            crowded
+            or self._grid_chips_short(rects)
+            or self._squeezed(rects, row)
+            or self._scale_short(rects, row)
+        )
 
     def _squeezed(self, rects: dict[str, QRectF], row: Optional[bool] = None) -> bool:
         """The Stay live indicator has no room for its settled text (`_steady_width`), or the
@@ -1808,8 +1885,12 @@ class Transport(Overlay):
                 h = self._chip_h(un)
                 rects[side[0]] = QRectF(x - side[1], cy - h / 2, side[1], h)
             chips = [rects[n].left() - un.px(0.8) for n in ("golive", "library") if n in rects]
-            crowded = min(chips, default=x) < speed_x
-            rects.update(self._speed_rects(un, speed_x, cy, min(chips, default=x)))
+            limit = min(chips, default=x)
+            crowded = limit < speed_x
+            speed = self._speed_rects(un, speed_x, cy, limit)
+            rects.update(speed)
+            if shifted and "faster" in speed:  # the scale chip: it gives way before − and +
+                rects.update(self._scale_rects(un, speed["faster"].right() + un.px(1.0), cy, limit))
         return rects, crowded
 
     # ---- the audio dock -----------------------------------------------------------------------
@@ -1893,6 +1974,41 @@ class Transport(Overlay):
         if self._library and not self._live:
             return "library", 2 * un.px(1.0) + fm.horizontalAdvance(translate(LIBRARY_LABEL))
         return None
+
+    @staticmethod
+    def _scale_font(un: Units, on: bool = True) -> QFont:
+        """The scale chip's: the shown segment's bold (each is measured so, holding still)."""
+        return un.font(1.2, QFont.Weight.Bold if on else QFont.Weight.DemiBold)
+
+    def _scale_rects(self, un: Units, x: float, cy: float, room: float) -> dict[str, QRectF]:
+        """The scale chip from `x`: a segment per offered scale ("scale:programme" …), each as
+        wide as its label, when the timeline offers two or more and they fit before `room`. It
+        keeps the room of every scale it may offer (on a channel with a guide the Programme's
+        too), so the buttons keep their places as playback crosses what the guide does not
+        know; else (a mini player's) none."""
+        offered = self._offered()
+        if len(offered) < 2:
+            return {}
+        fm = QFontMetricsF(self._scale_font(un))
+        pad = un.px(1.0)
+        widths = {s: 2 * pad + fm.horizontalAdvance(translate(SCALE_LABELS[s])) for s in Scale}
+        kept = set(offered) | ({Scale.PROGRAMME} if self._spans else set())
+        if x + sum(widths[s] for s in kept) > room:
+            return {}
+        h = self._chip_h(un)
+        rects: dict[str, QRectF] = {}
+        for s in offered:
+            rects[_SCALE + s.value] = QRectF(x, cy - h / 2, widths[s], h)
+            x += widths[s]
+        return rects
+
+    def _scale_short(self, rects: dict[str, QRectF], row: Optional[bool] = None) -> bool:
+        """The bar's row of a time-shifted channel has no room for the scale chip its timeline
+        offers (closer icons may make it; `row` as `_squeezed`'s)."""
+        bar = self._shows_bar() if row is None else row
+        if not (bar and self._timeshift) or len(self._offered()) < 2:
+            return False
+        return not any(name.startswith(_SCALE) for name in rects)
 
     def _speed_rects(self, un: Units, x: float, cy: float, room: float) -> dict[str, QRectF]:
         """− 1.25x + from `x`: as wide and tall as their text, whose font stops at a floor
@@ -2026,9 +2142,34 @@ class Transport(Overlay):
     def _tick_font(un: Units) -> QFont:
         return un.font(1.05)
 
+    def _tick_times(self) -> list[tuple[float, str]]:
+        """The bar's ticks in time order, (timeline second, label): the programmes starting
+        inside what it spans, else (the guide has none there) round times of the clock at
+        `tick_step`'s step, "HH:MM" (each part's by its own time: 2.6)."""
+        tl = self._timeline
+        if tl is None:
+            return []
+        view = self._frame().view
+        if view.end <= view.start:
+            return []
+        inside = sorted((t, label) for t, label in self._ticks if view.start < t < view.end)
+        if inside:
+            return inside
+        step = tick_step(view.end - view.start)
+        cuts = [cut for cut in junctions(tl.parts) if view.start < cut < view.end]
+        ticks: list[tuple[float, str]] = []
+        for start, end in zip([view.start, *cuts], [*cuts, view.end]):
+            wall = self._wall_of(start)
+            offset = wall.utcoffset()  # local round times, in the zone of the part's start
+            local = wall.timestamp() + (offset.total_seconds() if offset else 0.0)
+            for t in round_ticks(start, end, local, step):  # (past live too: the future's)
+                ticks.append((t, fmt_clock(wall + timedelta(seconds=t - start))))
+        return ticks
+
     def _tick_marks(self, un: Units, seek: QRectF) -> list[tuple[float, str, QRectF | None]]:
-        """Ticks inside the buffer, in time order. Each label is elided to TICK_LABEL_MAX_U;
-        a label that would overlap the previous one is dropped, but its tick stays."""
+        """Ticks inside what the bar spans, in time order (`_tick_times`). Each label is elided
+        to TICK_LABEL_MAX_U; a label that would overlap the previous one is dropped, but its
+        tick stays."""
         tl = self._timeline
         span = tl.end - tl.start if tl is not None else 0.0
         if tl is None or span <= 0:
@@ -2040,9 +2181,7 @@ class Transport(Overlay):
         gap = un.px(0.8)
         taken = -math.inf  # right edge of the last label drawn
         marks: list[tuple[float, str, QRectF | None]] = []
-        for t, label in sorted(self._ticks):
-            if not tl.start <= t <= tl.end:
-                continue
+        for t, label in self._tick_times():
             x = seek.x() + seek.width() * bar.frac(t)
             text = fm.elidedText(label, Qt.ElideRight, un.px(TICK_LABEL_MAX_U))
             w = fm.horizontalAdvance(text)
@@ -2312,11 +2451,24 @@ class Transport(Overlay):
             sub = elided(p, self._subtitle, row.clock_rect.left() - un.px(2) - sx)
             p.drawText(QRectF(sx, y, right - sx, row_h), Qt.AlignVCenter | Qt.AlignLeft, sub)
 
-    def _paint_track(self, p: QPainter, un: Units, seek: QRectF, track_alpha: float) -> QPointF:
-        """Draw the line, played up to the shown position; return where the knob goes."""
+    def _paint_track(
+        self, p: QPainter, un: Units, seek: QRectF, track_alpha: float, future: float = 1.0
+    ) -> QPointF:
+        """Draw the line, played up to the shown position, and faint from `future` (a fraction
+        of the bar: past live, not seekable); return where the knob goes."""
         frac = self._shown_frac()
         track = QRectF(seek.x(), seek.center().y() - un.px(0.55) / 2, seek.width(), un.px(0.55))
-        draw_progress(p, track, frac, track_alpha=track_alpha)
+        if future >= 1.0:
+            draw_progress(p, track, frac, track_alpha=track_alpha)
+        else:
+            split = track.x() + track.width() * future
+            band = track.adjusted(-1, -1, 1, 1)
+            p.save()
+            p.setClipRect(QRectF(split, band.y(), band.right() - split, band.height()))
+            fill_round(p, track, qcolor(PALETTE.text, _FUTURE_ALPHA), track.height() / 2)
+            p.setClipRect(QRectF(band.x(), band.y(), split - band.x(), band.height()))
+            draw_progress(p, track, frac, track_alpha=track_alpha)
+            p.restore()
         return QPointF(seek.x() + seek.width() * frac, seek.center().y())
 
     def _paint_knob(self, p: QPainter, un: Units, kc: QPointF) -> None:
@@ -2402,7 +2554,9 @@ class Transport(Overlay):
         assert tl is not None
         seek = rects["seek"]
         cy = seek.center().y()
-        kc = self._paint_track(p, un, seek, 0.3)
+        bar, view = self._bar(), self._frame().view
+        future = bar.frac(view.seek_end) if view.end > view.seek_end else 1.0
+        kc = self._paint_track(p, un, seek, 0.3, future)
         self._paint_archive(p, un, seek)
         self._paint_gaps(p, un, seek)
         p.setFont(self._tick_font(un))
@@ -2412,13 +2566,15 @@ class Transport(Overlay):
             p.fillRect(QRectF(x - 1, cy - tick_h / 2, 2, tick_h), qcolor("#ffffff", 0.55))
             if box is not None:
                 p.drawText(box, Qt.AlignHCenter | Qt.AlignBottom, label)
-        dot_d = un.px(1.1)
-        fill_round(
-            p,
-            QRectF(seek.right() - dot_d, cy - dot_d / 2, dot_d, dot_d),
-            qcolor(PALETTE.live),
-            dot_d / 2,
-        )
+        if view.end >= tl.end:  # live is on the bar: its end, or (the faint future) inside
+            dot_d = un.px(1.1)
+            x = min(seek.x() + seek.width() * bar.frac(tl.end), seek.right() - dot_d / 2)
+            fill_round(
+                p,
+                QRectF(x - dot_d / 2, cy - dot_d / 2, dot_d, dot_d),
+                qcolor(PALETTE.live),
+                dot_d / 2,
+            )
         self._paint_knob(p, un, kc)
         self._paint_bubble(p, un, seek, kc)
         self._paint_times(p, un, rects)
@@ -2426,6 +2582,7 @@ class Transport(Overlay):
         dark = qcolor(PALETTE.canvas)
         self._paint_play(p, rects["play"], dark)
         self._paint_speed(p, un, rects, text)
+        self._paint_scales(p, un, rects, text)
         chip = rects.get("golive")
         if chip is not None:
             fill_round(p, chip, qcolor(PALETTE.accent), chip.height() / 2)
@@ -2441,6 +2598,33 @@ class Transport(Overlay):
                 Qt.AlignVCenter | Qt.AlignLeft,
                 _go_live_label(),
             )
+
+    def _paint_scales(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
+        """The scale chip, as the mockup's: a pill with a thin light ring, a segment per scale,
+        the shown one filled with the accent, its name dark and bold."""
+        segments = [(s, rects[_SCALE + s.value]) for s in Scale if _SCALE + s.value in rects]
+        if not segments:
+            return
+        pill = segments[0][1].united(segments[-1][1])
+        radius = pill.height() / 2
+        shown = self.scale()
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(pill, radius, radius)
+        p.setClipPath(clip)
+        for scale, rect in segments:
+            on = scale is shown
+            if on:
+                p.fillRect(rect, qcolor(PALETTE.accent))
+            p.setFont(self._scale_font(un, on))
+            p.setPen(qcolor(PALETTE.canvas) if on else text)
+            p.drawText(rect, Qt.AlignCenter, translate(SCALE_LABELS[scale]))
+        p.restore()
+        p.save()
+        p.setPen(QPen(qcolor(PALETTE.text, 0.28), 1.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(pill.adjusted(0.5, 0.5, -0.5, -0.5), radius - 0.5, radius - 0.5)
+        p.restore()
 
     def archive_fraction(self) -> float:
         """How much of the bar, from its left, is the provider's archive (0: none)."""
@@ -2497,8 +2681,12 @@ class Transport(Overlay):
 
     def bubble_text(self) -> str:
         """The moment the knob shows ("14:32:05"; another day's with the day: "Sat 14:32:05")."""
-        moment = self._wall(self._shown_lag())
-        label = moment.strftime("%H:%M:%S")
+        return self._clock_text(self._wall(self._shown_lag()), seconds=True)
+
+    def _clock_text(self, moment: datetime, seconds: bool = False) -> str:
+        """A moment as the bubble names it, "14:32" (`seconds`: "14:32:05"), another day's
+        with the day: "Sat 14:32"."""
+        label = moment.strftime("%H:%M:%S" if seconds else "%H:%M")
         if moment.date() != self._wall(0.0).date():
             day = QDate(moment.year, moment.month, moment.day).dayOfWeek()
             name = i18n.app_locale().dayName(day, QLocale.FormatType.ShortFormat)
@@ -2799,6 +2987,9 @@ class Transport(Overlay):
             elif name == "speed":
                 if self._speed != 1.0:
                     self._choose_speed(1.0, "the chip's 1x")
+            elif name.startswith(_SCALE):
+                self._scale.choose(Scale(name[len(_SCALE) :]))
+                self.update()
             elif name == "fullscreen":
                 self.fullscreenRequested.emit()
             elif name == "audio":
@@ -2879,6 +3070,28 @@ class Transport(Overlay):
     def _nearest_speed(self) -> int:
         return min(range(len(SPEEDS)), key=lambda i: abs(SPEEDS[i] - self._speed))
 
+    def scale(self) -> Scale:
+        """What the time-shift bar spans now (All without one: a film's bar, live TV's)."""
+        if not self._timeshift or self._timeline is None:
+            return Scale.ALL
+        return self._frame().scale
+
+    def scales(self) -> tuple[Scale, ...]:
+        """The scales its chip offers, in its order; () while no chip shows (the timeline
+        offers one, the bar's row has no room for it, or no bar shows)."""
+        rects = self._layout()
+        return tuple(s for s in self._offered() if _SCALE + s.value in rects)
+
+    def step_scale(self) -> bool:
+        """Z: the chip's next scale (after the last, the first again), as a click on it. False,
+        and nothing changes, while no chip shows (`scales`)."""
+        offered = self.scales()
+        if not offered:
+            return False
+        self._scale.step(offered)
+        self.update()
+        return True
+
     def _set_mode(
         self,
         live: bool,
@@ -2912,6 +3125,7 @@ class Transport(Overlay):
         self._timeline = None
         self._ticks = []
         self._spans = ()
+        self._scale.reset()  # another channel starts at the default scale
         self._edge = True
         self._edge_lag = None
         self._auto = None

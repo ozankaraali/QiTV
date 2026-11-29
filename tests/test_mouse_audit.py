@@ -102,6 +102,8 @@ ON_SCREEN: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     # Movies and a channel behind live: ◀15 10▶; at a time-shifted channel's live edge: ◀10.
     ("player", "Left, Right"): (("transport", "back15"), ("transport", "fwd10")),
     ("player", "[, ]"): (("transport", "slower"), ("transport", "faster")),  # the speed chip's
+    # The seek bar's scale chip after it: "3 h | All" (with a guide "Programme | 3 h | All").
+    ("player", "Z"): (("transport", "scale:hours"),),
     ("player", "Space"): (("transport", "play"),),
     ("player", "X"): (("transport", "stop"),),  # 2.6: ■ beside ▶
     ("player", "L"): (("transport", "golive"),),
@@ -301,6 +303,7 @@ AUDIO_EXEMPT: dict[tuple[str, str], str] = {
     ("player", "V"): _LIVE + " (the multiview)",
     ("player", "Tab, Shift+Tab"): _LIVE + " (the multiview's tiles)",
     ("player", "[, ]"): "the dock has no speed chip (no − and + to click): on a song, nothing",
+    ("player", "Z"): "the dock's scrub has no scales (a song's length): on a song, nothing",
     ("menu", "Ctrl+4"): _LIVE + " (the multiview)",
     ("menu", "Ctrl+Q"): EXEMPT[("menu", "Ctrl+Q")],
 }
@@ -325,8 +328,8 @@ def _host() -> QWidget:
 
 
 def _transport(host: QWidget) -> set[str]:
-    """Every control the player controls lay out: live, at the live edge, behind it, a movie
-    from the Library."""
+    """Every control the player controls lay out: live, at the live edge, behind it (a day
+    behind it too), a movie from the Library."""
     t = Transport(host)
     t.set_pip_state(True, False)
     t.set_grid_state(True, False)
@@ -342,6 +345,10 @@ def _transport(host: QWidget) -> set[str]:
     t.update_timeline(TIMELINE, [])
     take()
     t.update_timeline(dict(TIMELINE, position=300.0, lag=300.0, mode="shifted"), [])
+    take()
+    # A day of the channel's server window, an hour behind live: the scale chip shows.
+    day = dict(TIMELINE, end=86_400.0, live_edge=86_400.0, position=82_800.0, lag=3_600.0)
+    t.update_timeline(dict(day, mode="shifted"), [])
     take()
     t.set_library_available(True)
     t.show_vod("Film", "")

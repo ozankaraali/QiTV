@@ -2102,6 +2102,7 @@ class TVController(QObject):
             Action.VOL_DOWN: lambda: self._change_volume(-VOLUME_STEP),
             Action.SLOWER: lambda: self._step_speed(-1),
             Action.FASTER: lambda: self._step_speed(1),
+            Action.SCALE: self._step_scale,
             Action.ESCAPE: self._escape,
             Action.NAV_UP: lambda: drawer.move_by(-1),
             Action.NAV_DOWN: lambda: drawer.move_by(1),
@@ -2127,6 +2128,16 @@ class TVController(QObject):
             return
         self._show_transport()
         transport.step_speed(step, "the ] key" if step > 0 else "the [ key")
+
+    def _step_scale(self) -> None:
+        """Z: the seek bar's next scale, as a click on the scale chip; the controls show, so
+        the chip reads it. Where no chip shows (the timeline offers one scale, the bar's row
+        has no room for it, no bar), nothing."""
+        transport = self.overlays.transport
+        if self._current is None or not transport.scales():
+            return
+        self._show_transport()
+        transport.step_scale()
 
     def _play_pause(self) -> None:
         if self._stopped is not None and self._current is None:
