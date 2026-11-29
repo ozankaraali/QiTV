@@ -19,8 +19,8 @@ others' distributions, which may have malware.**
   could reach any moment, but not aim at a scene in a film. The bar now spans the programme
   you are watching, 3 hours, or everything you can go back to (your buffer, the channel's
   server window and a provider's archive). A chip centred under the bar shows which one is on
-  and switches with a click, and **Z** steps to the next. The chip names the scale at all
-  times, so you always see which one you are in, and it never moves a button.
+  and switches with a click, and **Z** steps to the next. While it shows, the chip names the
+  scale that is on, so you always see which one you are in, and it never moves a button.
 - **Programme where the guide knows it.** Where the guide has the programme on, the bar runs
   from its start to its end, and the part still to come is drawn faint: a click or a drag
   there goes no further than live. In a buffer kept while you were away, a programme that
