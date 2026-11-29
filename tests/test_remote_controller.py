@@ -28,6 +28,7 @@ from services.remote.protocol import (
     Get,
     Held,
     Opened,
+    OpenItem,
     Paired,
     Position,
     Press,
@@ -1025,6 +1026,26 @@ class WatchHereTests(WindowCase):
         renames = SimpleNamespace(names={"Elsewhere": "Far away"}, of=lambda name: name)
         remote.rename_providers(renames)
         self.assertEqual(own.config.phone_provider_name, "Far away")
+
+    def test_a_title_of_a_provider_the_tvs_library_doesnt_show_opens_at_its_own(self):  # 2.16
+        """The phone's Library may show another provider than the TV's: a tap on one of its
+        films or series opens it at the provider it came from."""
+        from services.provider_ids import with_provider
+
+        self.connect()
+        remote = self.window.remote
+        library = remote._library("s8")
+        controller = self.window.library_controller
+        with mock.patch.object(controller, "_activate_item") as activate:
+            for kind in ("movie", "series"):
+                item = with_provider({"id": f"{kind}9", "name": "Far Away"}, "Elsewhere")
+                handle = library.handles.issue("title", (item, kind, None))
+                remote.bridge.post(OpenItem("s8", handle))
+            self.assertTrue(wait_until(lambda: activate.call_count == 2))
+        self.assertEqual(
+            [(c.args[1], c.args[2]) for c in activate.call_args_list],
+            [("Elsewhere", "movie"), ("Elsewhere", "series")],
+        )
 
     def test_the_phones_refresh_reloads_its_own_choice(self):  # 2.16
         self.connect()
