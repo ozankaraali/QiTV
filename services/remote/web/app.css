@@ -312,6 +312,7 @@ body[data-shown="remote"][data-watching] .top .lister { display: none; } /* watc
 .row .prog { margin-top: 6px; height: 2px; }
 .row-next { margin-top: 5px; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .empty { margin: 32px 24px; text-align: center; color: var(--muted); font-size: 15px; line-height: 1.5; }
+.empty .why { font-size: 13px; color: var(--faint); } /* 2.16: why a list failed, as QiTV says */
 .row.split { padding: 0; }
 .row-tap { flex: 1; min-width: 0; display: flex; gap: 12px; align-items: center; padding: 11px 0 11px 8px; text-align: left; border-radius: 12px; }
 .row .side { flex: none; align-self: stretch; width: 52px; display: grid; place-items: center; color: var(--accent); border-radius: 12px; }

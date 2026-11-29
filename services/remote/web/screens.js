@@ -1118,8 +1118,10 @@ function branchRow(entry, open) {
   return row;
 }
 
-function failedNotice(retry) {
+// A list that failed, and (2.16) why, as QiTV says it: a tap asks again.
+function failedNotice(retry, why = "") {
   const box = el("div", "empty", w("load_failed"));
+  if (why) box.append(el("br"), el("span", "why", why));
   const again = el("button", "again", w("try_again"));
   again.type = "button";
   again.addEventListener("click", retry);
@@ -1148,7 +1150,7 @@ function placePage(box, list, message, rows, retry) {
     list.opening = false;
     list.lo = list.hi = page;
     if (rows.length) box.replaceChildren(...rows);
-    else if (message.failed) box.replaceChildren(failedNotice(retry));
+    else if (message.failed) box.replaceChildren(failedNotice(retry, message.why));
     else box.replaceChildren(el("div", "empty", w(emptyWord(message))));
     box.scrollTop = 0;
   } else if (old.length) {
@@ -1265,27 +1267,39 @@ function bindSearch() {
 // A section's genres as the TV lists them (Continue, New and My list first), then a genre's
 // titles a page at a time; the find box searches the level shown. QiTV browses with the phone's
 // own copy of its Library: the TV stays where it is until a title is tapped.
+// 2.16: with two providers or more that have films or series, the providers are a level above
+// the genres (`pick`), as in the channel list: All providers, then each; the one chosen is the
+// phone's Library's (`source`), never the TV's. Recordings are every provider's: none there.
 
 // 2.9.7: Recordings opens on its home (`recView` "home"); All recordings › shows its rows
 // ("rows"), from the answer kept (`recMessage`).
-const library = newList({ section: "movies", level: "genres", genre: "", title: "", total: null, recView: "home", recMessage: null });
+const library = newList({ section: "movies", level: "genres", genre: "", title: "", total: null, recView: "home", recMessage: null, pick: false, source: "", switchTo: "" });
 let libraryTimer = null;
 
 function showLibraryLevel() {
-  const genres = library.level === "genres";
-  if (genres) $("libraryRows").classList.remove("cards");
-  const recRows = genres && library.section === "recordings" && library.recView === "rows"; // 2.9.7
-  $("libraryUp").hidden = genres && !recRows;
-  $("libraryUp").querySelector("span").textContent = w(library.section === "recordings" ? "recordings" : "genres");
+  const { level, section } = library;
+  const genres = level === "genres";
+  const sources = level === "sources"; // 2.16
+  const picks = genres && library.pick && section !== "recordings"; // the providers above
+  if (genres || sources) $("libraryRows").classList.remove("cards");
+  const recRows = genres && section === "recordings" && library.recView === "rows"; // 2.9.7
+  const up = $("libraryUp");
+  up.hidden = sources || (genres && !recRows && !picks);
+  up.querySelector("span").textContent = w(picks ? "providers" : section === "recordings" ? "recordings" : "genres");
   $("libraryChips").hidden = !genres;
-  setTitle($("libraryTitle"), genres ? w("library") : library.title, genres ? null : library.total);
-  $("libraryTitle").hidden = genres; // 2.9.7: the tabs say where; a genre's name is its heading
+  let title = genres ? w("library") : library.title;
+  if (sources) title = w("providers");
+  else if (picks) title = library.source || w("library");
+  setTitle($("libraryTitle"), title, level === "titles" ? library.total : null);
+  $("libraryTitle").hidden = genres && !picks; // 2.9.7: the tabs say where; a genre's name is its heading
+  $("libraryFind").hidden = sources; // no find box there
   $("libraryFind").placeholder = genres ? w("find_genre") : w("find_title");
   nameField($("libraryFind"));
 }
 
-function openLibraryAt(level, genre = "", title = "", find = "") {
-  Object.assign(library, { level, genre, title, total: null, find });
+function openLibraryAt(level, genre = "", title = "", find = "", source = "") {
+  if (level === "sources") find = "";
+  Object.assign(library, { level, genre, title, total: null, find, switchTo: source });
   $("libraryFind").value = find;
   showLibraryLevel();
   startList($("libraryRows"), library);
@@ -1295,13 +1309,33 @@ function openLibraryAt(level, genre = "", title = "", find = "") {
 function openLibrary() {
   // the tab: where the phone was, its find too (as the Guide's)
   if (library.level === "titles") openLibraryAt("titles", library.genre, library.title, library.find);
+  else if (library.level === "sources") openLibraryAt("sources");
   else openLibraryAt("genres", "", "", library.find);
 }
 
 function askLibrary(page) {
   const { section, find } = library;
-  if (library.level === "genres") ask(library, { what: "genres", section, page, find });
-  else ask(library, { what: "library", section, genre: library.genre, page, find });
+  if (library.level === "sources") {
+    ask(library, { what: "libsources" }); // 2.16
+  } else if (library.level === "genres") {
+    const message = { what: "genres", section, page, find };
+    if (library.switchTo) message.source = library.switchTo; // 2.16: the provider chosen, once
+    library.switchTo = "";
+    ask(library, message);
+  } else {
+    ask(library, { what: "library", section, genre: library.genre, page, find });
+  }
+}
+
+// 2.16: the providers, the one shown marked; a tap shows its genres from now on.
+function onLibSources(message) {
+  if (library.level !== "sources" || !answers(library, message)) return;
+  const rows = message.rows.map((source) => {
+    const item = branchRow(source, () => openLibraryAt("genres", "", "", "", source.id));
+    item.classList.toggle("on", !!source.on);
+    return item;
+  });
+  placePage($("libraryRows"), library, { ...message, page: 0, pages: 1, find: "" }, rows, () => openLibraryAt("sources"));
 }
 
 // 2.9.7: a title as the TV Library's own generated card: a gradient in its hue (the TV's,
@@ -1377,6 +1411,8 @@ function onGenres(message) {
   if (!answers(library, message)) return;
   // 2.9.7: the home is one page; the rows' later pages belong to All recordings ›
   if (library.section === "recordings" && !library.find && library.recView === "home" && message.page > 0) return;
+  Object.assign(library, { pick: !!message.pick, source: message.source || "" }); // 2.16
+  showLibraryLevel();
   drawGenres(message);
 }
 
@@ -1395,7 +1431,10 @@ function drawGenres(message) {
   const titles = message.titles || []; // what the find found in the whole section, below its genres
   if (titles.length && (message.page === 0 || rows.length)) rows.push(el("div", "group", w(library.section))); // where they begin
   rows.push(...titles.map(libraryRow));
-  placePage($("libraryRows"), library, message, rows, () => openLibraryAt("genres"));
+  const retry = () => openLibraryAt("genres");
+  // 2.16: the section's lists failed under Continue or My list: said below them, and why
+  if (message.failed && rows.length && message.page === 0) rows.push(failedNotice(retry, message.why));
+  placePage($("libraryRows"), library, message, rows, retry);
 }
 
 function onLibrary(message) {
@@ -1573,7 +1612,8 @@ function bindLibrary() {
     });
   }
   $("libraryUp").addEventListener("click", () => {
-    if (library.level === "genres" && library.recView === "rows") showRecView("home"); // 2.9.7
+    if (library.level === "genres" && library.section === "recordings") showRecView("home"); // 2.9.7
+    else if (library.level === "genres") openLibraryAt("sources"); // 2.16: up to the providers
     else openLibraryAt("genres");
   });
   $("libraryRefresh").addEventListener("click", () => {  // 2.8: as the TV Library's ↻
@@ -2131,6 +2171,7 @@ app.handlers.timer = onTimer;
 app.handlers.results = onResults;
 app.handlers.genres = onGenres;
 app.handlers.library = onLibrary;
+app.handlers.libsources = onLibSources; // 2.16
 app.handlers.play = onPlay;
 app.handlers.stop = onStop;
 app.handlers.ask = onAsk;

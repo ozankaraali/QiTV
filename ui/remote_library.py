@@ -15,6 +15,13 @@ provider's own ids.
 its rows Coming up, All and each channel's; a recording plays on the phone as a film does; an
 airing of Coming up carries its own actions (Stop, Try now, Skip, Cancel, Remove: never Edit,
 a desktop dialog), each pressed through its handle ("desk").
+
+2.16: with two providers or more that have films or series, the providers are a level above
+the genres, as in the channel list: All providers, then each. The phone browses what the TV's
+Library shows until it chooses (or asks for a section the TV's source lacks: the provider
+that has it, or every provider, as the desktop Library does); from then on through a catalog
+of its own (`own`), whose choice never moves the TV's Library. A provider whose lists fail
+(a server out of reach) says so, and why, with that level a tap away.
 """
 
 from __future__ import annotations
@@ -26,10 +33,13 @@ from typing import Any, Callable, Optional
 from PySide6.QtCore import QObject, QTimer
 
 from services import i18n, recording_desk as desk, recordings_library as rl
+from services.catalog import PROVIDER_LOADING_MESSAGE
+from services.failure_reasons import shown_message
 from services.i18n import translate
 from services.library import Genre, LibraryCache, LibraryModel, title_of
 from services.navigation import item_key
-from services.provider_ids import ALL_PROVIDERS, provider_of
+from services.provider_ids import ALL_PROVIDERS, ALL_PROVIDERS_TITLE, provider_of
+from services.redact import scrub
 from services.search import Hit
 from services.text_fold import fold
 from ui.library.poster_grid import card_hue
@@ -38,6 +48,7 @@ from ui.remote_snapshots import Handles, find_page, stable_key, tint
 GENRES_PAGE = 100
 LIBRARY_PAGE = 50
 TITLE_CHARS = 80
+WHY_CHARS = 160  # 2.16: why a list failed, as the desktop says it
 SETTLE_MS = 250  # loads arriving together (several providers) answer once
 RECORDINGS = "recordings"  # 2.9.7: the phone's Recordings section
 # 2.9.7: what an airing's row lets the phone press (Edit… opens a desktop dialog: not offered)
@@ -67,18 +78,25 @@ class PhoneLibrary(QObject):
         rec_library: Any = None,
         rec_entries: Callable[[], list] = lambda: [],
         pictures: Optional[Callable[[dict, str], str]] = None,
+        own: Optional[Callable[[], Any]] = None,
+        mine: bool = False,
     ) -> None:
         """2.9.7: `rec_library` (services.recordings_library) and `rec_entries()` (the
         Recordings page's rows) make the "recordings" section. `pictures(item, kind)`: the
-        token of a title's poster for this phone ("" for none: through the relay, say)."""
+        token of a title's poster for this phone ("" for none: through the relay, say).
+        2.16: `own()` makes (or finds) the phone's own catalog its provider choice goes
+        through; `mine`: `catalog` is it already (the phone chose before it slept)."""
         super().__init__(parent)
         self._pictures = pictures
         self._rec_library = rec_library
         self._rec_entries = rec_entries
         self._rec_genre = rl.ALL
+        self._config, self._watch = config, watch
         self.model = LibraryModel(catalog, config, watch, self, cache=cache, recordings=recordings)
         self._recordings = recordings
         self._catalog = catalog
+        self._own = own
+        self.mine = mine  # whether `catalog` is the phone's own (else the TV Library's)
         # The desktop Library's search, shared: what a find reaches past the level shown.
         self._searcher = searcher
         if searcher is not None:
@@ -90,6 +108,7 @@ class PhoneLibrary(QObject):
         self._wanted: Optional[str] = None  # a genre asked for before its section listed it
         self._asked = False
         self._failed = False
+        self._failure = ""  # 2.16: why (the catalog's English, as the desktop gets it)
         self._view: Optional[tuple] = None  # ("genres", find) or ("titles", find)
         self._anchor = 0  # the page the view opened on: the one sent again
         self._shown: Optional[tuple] = None  # what that page showed, as last sent
@@ -99,16 +118,27 @@ class PhoneLibrary(QObject):
         self._settle.timeout.connect(self._push)
         self.model.changed.connect(self._changed)
         self.model.failed.connect(self._on_failed)
+        self._hear(catalog)
+
+    @property
+    def catalog(self) -> Any:
+        """The catalog the phone's Library browses (2.16: its own, once it chose)."""
+        return self._catalog
 
     # ---- the phone's asks ------------------------------------------------------------------
 
-    def genres(self, section: str, page: int, find: str, n: int = -1) -> None:
+    def genres(self, section: str, page: int, find: str, n: int = -1, source: str = "") -> None:
+        """A page of a section's genres; 2.16: `source` (a key `sources` gave) shows another
+        provider's, or every provider's, from now on."""
         if section == RECORDINGS:
             if self._recordings is not None:
                 self._recordings.refresh()  # the folders read again: a new recording shows
             self._asked = True
             self._answer_page(("genres", section, find), page, n)
             return
+        if source:
+            self._choose(_source_named(source, self._library_providers()))
+        self._source_for(section)
         self._section(section, page)
         self._wanted = None
         self._answer_page(("genres", section, find), page, n)
@@ -121,6 +151,7 @@ class PhoneLibrary(QObject):
             self._rec_genre = self._ids.get(genre_key, rl.ALL) if genre_key else rl.ALL
             self._answer_page(("titles", section, self._rec_genre, find), page, n)
             return
+        self._source_for(section)
         self._section(section, page)
         self._wanted = genre_key or None
         self._choose_wanted()
@@ -144,10 +175,111 @@ class PhoneLibrary(QObject):
         found = self._ids.get(key)
         return found if found in listed else None
 
+    def sources(self, n: int = -1) -> None:
+        """2.16: the providers above the genres (two or more with films or series): All
+        providers, then each, the one shown marked."""
+        names = self._library_providers()
+        chosen = self._chosen()
+        rows = []
+        for name in ([ALL_PROVIDERS] if len(names) >= 2 else []) + names:
+            row: dict[str, Any] = {"id": _source_key(name), "title": _source_title(name)}
+            if name == chosen:
+                row["on"] = True
+            rows.append(row)
+        message: dict = {"t": "libsources", "rows": rows}
+        if n >= 0:
+            message["n"] = n
+        self._send(message)
+
+    def _library_providers(self) -> list[str]:
+        """The providers with films or series (from their entries: known before their setup),
+        in Settings order."""
+        names = [str(name) for name in self._catalog.provider_names()]
+        sections_of = getattr(self._catalog, "sections_of", None)
+        if sections_of is None:
+            return names
+        return [name for name in names if {"movies", "series"} & set(sections_of(name))]
+
+    def _chosen(self) -> str:
+        """What the Library shows: a provider, ALL_PROVIDERS (every one), or "" (some of them
+        mixed: the TV Library's ticks)."""
+        if not self._catalog.all_providers():
+            return _shown(self._catalog)
+        mixed = getattr(self._catalog, "mixed_names", None)
+        if mixed is not None and not set(self._library_providers()) <= set(mixed()):
+            return ""
+        return ALL_PROVIDERS
+
+    def _shown_title(self) -> str:
+        """The Library's source as the desktop's names it: a provider, the providers it mixes,
+        or All providers."""
+        chosen = self._chosen()
+        if chosen:
+            return _source_title(chosen)
+        mixed = [name for name in self._catalog.mixed_names() if name in self._library_providers()]
+        return ", ".join(mixed)[:TITLE_CHARS]
+
+    def _choose(self, name: Optional[str]) -> None:
+        """The provider (ALL_PROVIDERS: every one) the phone's Library shows from now on,
+        through its own catalog (made at its first choice): the TV's Library stays where it
+        is. What showed is asked for again."""
+        if name is None:
+            return
+        if not self.mine and self._own is not None:
+            self._browse(self._own())
+        if not self.mine:
+            return  # (nothing of its own to choose with)
+        catalog = self._catalog
+        if name == ALL_PROVIDERS and not catalog.all_providers():
+            catalog.select_provider(ALL_PROVIDERS)
+        elif name != ALL_PROVIDERS and (catalog.all_providers() or name != _shown(catalog)):
+            catalog.select_provider(name)
+        else:
+            return
+        self._asked = False  # its section asked of it anew: "Loading…" while it sets up
+
+    def _browse(self, catalog: Any) -> None:
+        """From now on through `catalog`, the phone's own: a model of its own over it (on the
+        same shared cache); the section shown is asked for again."""
+        old = self.model
+        old.changed.disconnect(self._changed)
+        old.failed.disconnect(self._on_failed)
+        failed = getattr(self._catalog, "providerFailed", None)
+        if failed is not None:
+            failed.disconnect(self._on_provider_failed)
+        self.model = LibraryModel(
+            catalog, self._config, self._watch, self, cache=old.cache, recordings=self._recordings
+        )
+        self.model.changed.connect(self._changed)
+        self.model.failed.connect(self._on_failed)
+        old.deleteLater()
+        self._catalog, self.mine = catalog, True
+        self._asked, self._failed, self._failure, self._wanted = False, False, "", None
+        self._hear(catalog)
+
+    def _hear(self, catalog: Any) -> None:
+        failed = getattr(catalog, "providerFailed", None)
+        if failed is not None:  # (a test's catalog may have none)
+            failed.connect(self._on_provider_failed)
+
+    def _source_for(self, section: str) -> None:
+        """2.9.3, as the desktop Library: Movies or Series asked of a source without them (a
+        playlist) shows the provider that has them, or every provider when several do (one
+        provider: as in 2.0, nothing)."""
+        if section not in ("movies", "series") or section in self._catalog.sections():
+            return
+        names = list(self._catalog.provider_names())
+        sections_of = getattr(self._catalog, "sections_of", None)
+        if len(names) < 2 or sections_of is None:
+            return
+        having = [name for name in names if section in sections_of(name)]
+        if having:
+            self._choose(having[0] if len(having) == 1 else ALL_PROVIDERS)
+
     def _section(self, section: str, page: int) -> None:
         model = self.model
         if not self._asked or model.section != section or (self._failed and page == 0):
-            self._asked, self._failed = True, False
+            self._asked, self._failed, self._failure = True, False, ""
             model.set_section(section)  # a failed load is asked for again
 
     def _answer_page(self, view: tuple, page: int, n: int = -1) -> None:
@@ -204,6 +336,9 @@ class PhoneLibrary(QObject):
         shown = genres[listed]
         found = [hit.item for hit in hits[at]]
         loading = not model.ready and not self._failed
+        # 2.16: the providers' level above, with two or more; and which one these genres are
+        pick = len(self._library_providers()) >= 2
+        source = self._shown_title() if pick else ""
         message: dict = {
             "t": "genres",
             "section": model.section,
@@ -215,9 +350,13 @@ class PhoneLibrary(QObject):
             "found": len(hits),
             "loading": loading,
             "searching": searching,  # every provider's, still on its way
+            "pick": pick,
+            "source": source,
         }
-        if self._failed and not genres:
-            message["failed"] = True
+        # The section's lists failed (Continue or My list may still show: 2.16, said under
+        # them, and why)
+        if self._failed and not any(not g.pinned and not g.header for g in model.genres()):
+            message.update(self._failure_note())
         signature = (
             model.section,
             tuple((g.id, g.title, g.count) for g in shown),
@@ -226,8 +365,17 @@ class PhoneLibrary(QObject):
             loading,
             searching,
             self._failed,
+            source,
         )
         return message, signature
+
+    def _failure_note(self) -> dict:
+        """What a failed list says: that it failed and (2.16) why, as the desktop says it."""
+        note: dict = {"failed": True}
+        why = scrub(shown_message(self._failure)) if self._failure else ""
+        if why:
+            note["why"] = why[:WHY_CHARS]
+        return note
 
     def _found_row(self, item: dict) -> dict:
         """A title the find found in the section: a film or a series whatever genre the model
@@ -305,7 +453,7 @@ class PhoneLibrary(QObject):
             "searching": searching,
         }
         if items is None and self._failed:
-            message["failed"] = True
+            message.update(self._failure_note())
         signature = (
             model.section,
             genre,
@@ -572,9 +720,17 @@ class PhoneLibrary(QObject):
         if self._asked:
             self._settle.start()
 
-    def _on_failed(self, _message: str) -> None:
-        self._failed = True
+    def _on_failed(self, message: str) -> None:
+        if message == PROVIDER_LOADING_MESSAGE:
+            return  # the model asks again once the provider is ready (or its setup fails)
+        self._failed, self._failure = True, message
         self._settle.start()
+
+    def _on_provider_failed(self, name: str, message: str) -> None:
+        """2.16: the provider shown failed to set up (a server out of reach): its lists never
+        come; the page says so. With every provider, the others' still come."""
+        if self._asked and not self._catalog.all_providers() and name == _shown(self._catalog):
+            self._on_failed(message)
 
     def _push(self) -> None:
         recordings = self._view is not None and self._view[1] == RECORDINGS
@@ -598,6 +754,21 @@ def _shown(catalog: Any) -> str:
     """The provider `catalog` shows (ALL_PROVIDERS for all of them)."""
     source = getattr(catalog, "source", None)
     return str(source() if callable(source) else catalog.current_provider_name())
+
+
+def _source_key(name: str) -> str:
+    """2.16: a provider's key (or All providers'), as the phone names it: the same in every
+    session."""
+    return stable_key(f"source:{name}")
+
+
+def _source_named(key: str, names: list[str]) -> Optional[str]:
+    """The provider (or ALL_PROVIDERS) of the phone's `key`; None for none of them."""
+    return next((name for name in [ALL_PROVIDERS, *names] if _source_key(name) == key), None)
+
+
+def _source_title(name: str) -> str:
+    return (translate(ALL_PROVIDERS_TITLE) if name == ALL_PROVIDERS else name)[:TITLE_CHARS]
 
 
 def _short_day(moment: datetime) -> str:

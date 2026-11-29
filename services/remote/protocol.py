@@ -247,6 +247,8 @@ def parse_phone_message(obj: object) -> Optional[dict]:
         what = obj.get("what")
         if what in ("library", "genres"):
             return _library_ask(obj)
+        if what == "libsources":  # 2.16: the providers above the Library's genres
+            return _numbered(obj, {"t": "get", "what": "libsources"})
         if what in ("guide", "groups", "channels", "chgroups", "sources", "chsources"):
             return _guide_ask(obj)
         if what == "timetable" and _short_id(obj.get("id")):
@@ -407,13 +409,18 @@ def _guide_ask(obj: dict) -> Optional[dict]:
 
 def _library_ask(obj: dict) -> Optional[dict]:
     """A page of a Library section's genres, or of a genre's titles (its key; "": the first
-    shelf), with what the phone's find box holds."""
+    shelf), with what the phone's find box holds; 2.16: the genres of the provider (or all
+    of them) the phone's Library shows from now on ("source")."""
     asked, section = _page_and_find(obj), obj.get("section", "movies")
     if asked is None or not isinstance(section, str) or section not in LIBRARY_SECTIONS:
         return None
     page, find = asked
     if obj["what"] == "genres":
         ask = {"t": "get", "what": "genres", "section": section, "page": page, "find": find}
+        if "source" in obj:
+            if not _short_id(obj["source"]):
+                return None
+            ask["source"] = obj["source"]
         return _numbered(obj, ask)
     genre = obj.get("genre", "")
     if not (genre == "" or _short_id(genre)):

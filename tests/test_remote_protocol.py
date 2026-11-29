@@ -405,6 +405,35 @@ class MessageTests(unittest.TestCase):
             with self.subTest(obj=obj):
                 self.assertIsNone(parse_phone_message(obj))
 
+    def test_the_librarys_providers_and_the_genres_of_one_of_them(self):  # 2.16
+        self.assertEqual(
+            parse_phone_message({"t": "get", "what": "libsources", "n": 4}),
+            {"t": "get", "what": "libsources", "n": 4},
+        )
+        self.assertEqual(
+            parse_phone_message({"t": "get", "what": "genres", "source": "g1a", "n": 5}),
+            {
+                "t": "get",
+                "what": "genres",
+                "section": "movies",
+                "page": 0,
+                "find": "",
+                "source": "g1a",
+                "n": 5,
+            },
+        )
+        self.assertNotIn(  # a genre's titles have no provider of their own to choose
+            "source", parse_phone_message({"t": "get", "what": "library", "source": "g1a"})
+        )
+        for obj in (
+            {"t": "get", "what": "genres", "source": "g" * 33},
+            {"t": "get", "what": "genres", "source": 5},
+            {"t": "get", "what": "genres", "source": ""},
+            {"t": "get", "what": "libsources", "n": -1},
+        ):
+            with self.subTest(obj=obj):
+                self.assertIsNone(parse_phone_message(obj))
+
     def test_bad_messages(self):
         for obj in (
             {"t": "nope"},

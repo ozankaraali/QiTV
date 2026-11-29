@@ -5,6 +5,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import json
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -986,6 +987,60 @@ class WatchHereTests(WindowCase):
         with mock.patch.object(controller, "refresh_lists") as refresh:
             self.window.remote.bridge.post(RefreshLists("s8"))
             self.assertTrue(wait_until(lambda: refresh.called))
+
+    def test_the_librarys_providers_are_asked_and_one_chosen(self):  # 2.16
+        self.connect()
+        library = self.window.remote._library("s8")
+        with (
+            mock.patch.object(library, "sources") as sources,
+            mock.patch.object(library, "genres") as genres,
+        ):
+            self.window.remote.bridge.post(Get("s8", "libsources", "", 0, n=2))
+            self.window.remote.bridge.post(
+                Get("s8", "genres", "", 1, "series", "", "x", "", 4, "gkey")
+            )
+            self.assertTrue(wait_until(lambda: genres.called))
+        sources.assert_called_once_with(2)
+        genres.assert_called_once_with("series", 1, "x", 4, "gkey")
+
+    def test_a_phone_that_chose_comes_back_to_its_own_choice(self):  # 2.16
+        remote, window = self.window.remote, self.window
+        for sid in ("s5", "s6"):
+            remote._devices[sid] = "d5"
+            self.addCleanup(remote._devices.pop, sid, None)
+            self.addCleanup(lambda sid=sid: remote._libraries.pop(sid).deleteLater())
+        first = remote._library("s5")
+        self.assertIs(first.catalog, window.library_catalog)  # the TV Library's, until it chose
+        self.assertFalse(first.mine)
+        window.config_manager.library_provider_name = "Somewhere"
+        own = remote._library_catalog("d5")
+        self.assertIsNot(own, window.library_catalog)
+        self.assertEqual(own.config.phone_provider_name, "Somewhere")  # from where the TV's is
+        self.assertIs(remote._library_catalog("d5"), own)
+        again = remote._library("s6")  # the phone slept: another session, the same device
+        self.assertIs(again.catalog, own)
+        self.assertTrue(again.mine)
+        own.config.phone_provider_name = "Elsewhere"  # its choice is never the TV's setting
+        self.assertEqual(window.config_manager.library_provider_name, "Somewhere")
+        renames = SimpleNamespace(names={"Elsewhere": "Far away"}, of=lambda name: name)
+        remote.rename_providers(renames)
+        self.assertEqual(own.config.phone_provider_name, "Far away")
+
+    def test_the_phones_refresh_reloads_its_own_choice(self):  # 2.16
+        self.connect()
+        remote = self.window.remote
+        remote._devices["s8"] = "d8"
+        self.addCleanup(remote._devices.pop, "s8", None)
+        library = remote._library("s8")
+        library._browse(remote._library_catalog("d8"))
+        controller = self.window.screens.library_controller
+        with (
+            mock.patch.object(library.catalog, "refresh_sections") as own,
+            mock.patch.object(controller, "refresh_lists") as tv,
+        ):
+            self.window.remote.bridge.post(RefreshLists("s8"))
+            self.assertTrue(wait_until(lambda: own.called))
+        tv.assert_not_called()
 
     def test_the_phones_search_done_closes_the_tvs_search(self):
         self.connect()

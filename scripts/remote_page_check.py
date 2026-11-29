@@ -1614,6 +1614,75 @@ def scenario_library_open(rig: Rig) -> None:
     assert (ask.section, ask.page) == ("series", 0), ask
 
 
+def scenario_library_providers(rig: Rig) -> None:
+    """2.16: with two providers or more that have films, the Library's genres have the
+    providers above them, as the channel list's groups: All providers, then each; the one
+    chosen is asked for once (source) and its genres come under its name. A provider whose
+    lists failed says why, under Continue too, with the providers a tap away. An older QiTV
+    says nothing of providers: no level above (as before); Recordings have none either."""
+    sid = paired_sid(rig)
+    mark = rig.events.mark()
+    rig.page.click("[data-tab=library]")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    assert ask.source == "", ask
+    answer(rig, sid, ask, GENRES)  # an older QiTV's answer
+    rig.page.wait_for_selector("#libraryRows .row.branch >> nth=1")
+    for hidden in ("#libraryUp", "#libraryTitle"):  # no level above, the tabs say where
+        assert rig.page.locator(hidden).is_hidden(), hidden
+    failed = {
+        **GENRES,
+        "rows": [{"id": "g1", "title": "Continue", "count": 2}],
+        "pick": True,
+        "source": "Media Server",
+        "failed": True,
+        "why": "Couldn't reach the provider",
+    }
+    mark = rig.events.mark()
+    rig.page.click("#libraryChips [data-lib=movies]")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    answer(rig, sid, ask, failed)
+    rig.page.locator("#libraryRows .empty .why", has_text="Couldn't reach the provider").wait_for()
+    assert rig.page.locator("#libraryRows .row.branch", has_text="Continue").count() == 1
+    title = rig.page.inner_text("#libraryTitle")
+    assert title == "Media Server", title
+    assert rig.page.inner_text("#libraryUp") == "Providers", rig.page.inner_text("#libraryUp")
+    assert rig.page.locator("#libraryChips").is_visible()
+    rig.shot("library-failed")
+    mark = rig.events.mark()
+    rig.page.click("#libraryUp")
+    ask = rig.events.wait(Get, where=lambda e: e.what == "libsources", after=mark)
+    sources = [
+        {"id": "s0", "title": "All providers"},
+        {"id": "s1", "title": "Media Server", "on": True},
+        {"id": "s2", "title": "Provider B"},
+    ]
+    answer(rig, sid, ask, {"t": "libsources", "rows": sources})
+    rig.page.wait_for_selector("#libraryRows .row.branch >> nth=2")
+    assert rig.page.locator("#libraryRows .row.branch.on", has_text="Media Server").count() == 1
+    assert rig.page.inner_text("#libraryTitle") == "Providers"
+    for hidden in ("#libraryFind", "#libraryUp", "#libraryChips"):
+        assert rig.page.locator(hidden).is_hidden(), hidden
+    rig.shot("library-providers")
+    mark = rig.events.mark()
+    rig.page.locator("#libraryRows .row.branch", has_text="Provider B").click()
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres", after=mark)
+    assert (ask.source, ask.section) == ("s2", "movies"), ask
+    answer(rig, sid, ask, {**GENRES, "pick": True, "source": "Provider B"})
+    rig.page.locator("#libraryTitle", has_text="Provider B").wait_for(timeout=5000)
+    assert rig.page.locator("#libraryRows .empty").count() == 0
+    mark = rig.events.mark()
+    rig.page.fill("#libraryFind", "drama")  # the find asks again, without choosing again
+    ask = rig.events.wait(Get, where=lambda e: e.what == "genres" and e.find == "drama", after=mark)
+    assert ask.source == "", ask
+    answer(rig, sid, ask, {**GENRES, "find": "drama", "pick": True, "source": "Provider B"})
+    rig.page.fill("#libraryFind", "")
+    mark = rig.events.mark()
+    rig.page.click("#libraryChips [data-lib=recordings]")
+    ask = rig.events.wait(Get, where=lambda e: e.section == "recordings", after=mark)
+    assert rig.page.locator("#libraryUp").is_hidden()
+    assert rig.page.locator("#libraryTitle").is_hidden()
+
+
 def scenario_recordings(rig: Rig) -> None:
     """2.9.7: the Library's Recordings: its rows, a recording that plays, an airing's own
     actions (a menu of what QiTV listed), each sent back by its row's handle."""
@@ -2893,6 +2962,7 @@ SCENARIOS.update(
         "timetable": scenario_timetable,
         "search-mirror": scenario_search_mirror,
         "library-open": scenario_library_open,
+        "library-providers": scenario_library_providers,  # 2.16
         "remote-look": scenario_remote_look,
         "guide-look": scenario_guide_look,
         "library-look": scenario_library_look,
