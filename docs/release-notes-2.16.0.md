@@ -84,8 +84,8 @@ others' distributions, which may have malware.**
 - **QiTV's own Turkish model keeps itself up to date.** While AI captions are on, QiTV looks at
   the model's repository on Hugging Face once a day. When newer files are there, it downloads
   them quietly, checks each one, and reads Turkish with them from the next time captions start.
-  Until all of them have arrived, the files you have keep working. An older QiTV on the same
-  computer keeps its own files and doesn't download them again.
+  Until all of them have arrived, the files you have keep working, and the files an older QiTV
+  on the same computer reads stay as they are.
 
 ### On the phone
 - **The Library chooses its provider.** With two providers or more that have films or series,
