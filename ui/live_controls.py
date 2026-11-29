@@ -301,7 +301,7 @@ class LiveControls(QObject):
         super().__init__(parent)
         self._pictures = pictures
         if pictures is not None:
-            pictures.ready.connect(lambda: self._transport.picture_ready())
+            pictures.ready.connect(self._on_picture_ready)
         self._waits_for_live = waits_for_live
         self._recording_of = recording_of
         # the ask made: (the target, its live session, that session's start count); once a start
@@ -1664,6 +1664,9 @@ class LiveControls(QObject):
             return None
         key, url = found
         return pictures.picture(key, url, fetch)
+
+    def _on_picture_ready(self) -> None:
+        self._transport.picture_ready()
 
     def shutdown(self) -> None:
         """QiTV closes: the pictures' worker stops."""
