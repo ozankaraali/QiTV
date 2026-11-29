@@ -18,12 +18,17 @@ from test_transport_timeshift import NOW, timeline
 from ui.overlays.painting import ui_units
 from ui.overlays.seek_scale import Scale, Span
 from ui.overlays.transport import Transport
+from ui.theme import PALETTE
 
 DAY = 86_400.0  # a channel's 24 h server window, its live edge at DAY (19:42)
 BEHIND = DAY - 3_600.0  # an hour behind live (18:42)
 FILM = Span(DAY - 4_800.0, DAY + 3_300.0, "The Long Harbour")  # 18:22 to 20:37
+QUIZ = Span(DAY - 16_200.0, DAY - 9_000.0, "Quay Quiz")  # 15:12 to 17:12
+NEWS = Span(DAY - 9_000.0, DAY - 4_800.0, "Evening News")  # 17:12 to 18:22
+GUIDE = [FILM, QUIZ, NEWS]  # (not in time order) and nothing before 15:12
 ALL_THREE = (Scale.PROGRAMME, Scale.HOURS, Scale.ALL)
 SEGMENTS = {s: f"scale:{s.value}" for s in ALL_THREE}
+DAY_HOURS = ["21:00", "00:00", "03:00", "06:00", "09:00", "12:00", "15:00", "18:00"]
 
 
 def day(**changes):
@@ -209,8 +214,11 @@ class ScaleTests(unittest.TestCase):
             for point in (rect.center(), QPointF(rect.center().x(), rect.top() + 1)):
                 with self.subTest(scale=scale, y=point.y()):
                     self.assertEqual(t.control_at(point), SEGMENTS[scale])
-                    if point.y() < rect.center().y():  # where a press also reaches the bar
-                        self.assertTrue(t._seek_hit(t._layout()).contains(point))
+                    if point.y() < rect.center().y():  # where a press also reaches the line's
+                        # bar (All's strip, taller, keeps clear of the chip: its band would
+                        # run under it)
+                        hit = t._seek_hit(t._layout()).contains(point)
+                        self.assertEqual(hit, not t.blocks())
                     t.step_scale()  # (another scale first)
                     QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
                     self.assertIs(t.scale(), scale)
@@ -493,6 +501,202 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(t.scales(), ())
         self.assertIs(t.scale(), Scale.ALL)
         self.assertFalse(t.step_scale())
+
+    # ---- All with a guide: the programme strip (the approved mockup's Day frame) ----------
+
+    def strip_day(self, state=None):
+        """Harbour TV an hour behind live in the film, All chosen: the guide's strip."""
+        t = self.make()
+        t.show_timeshift("Harbour TV", "The Long Harbour")
+        starts = [(s.start, f"{s.title}") for s in GUIDE]  # (the programmes' ticks)
+        t.update_timeline(state or day(), starts, GUIDE)
+        self.click(t, "scale:all")
+        self.assertIs(t.scale(), Scale.ALL)
+        return t
+
+    def block(self, t, span):
+        return next(rect for rect, s in t.blocks() if s == span)
+
+    def test_all_with_a_guide_draws_blocks(self):
+        t = self.strip_day()
+        blocks = t.blocks()
+        self.assertEqual([s for _r, s in blocks], [QUIZ, NEWS, FILM])  # in time order
+        self.assertEqual(t.watched_block(), FILM)  # the one playing, outlined
+        seek = t.seek_rect()
+        un = ui_units(1280)
+        self.assertEqual(seek.height(), un.px(2.6))  # the strip: taller than the line
+        for rect, span in blocks:
+            with self.subTest(span=span.title):
+                self.assertTrue(seek.contains(rect), (rect, seek))
+                left = seek.x() + seek.width() * t.fraction_of(span.start)
+                self.assertAlmostEqual(rect.left(), left, delta=1.0)
+                self.assertLess(rect.bottom(), seek.bottom() - 3)  # the band under them
+        self.assertAlmostEqual(self.block(t, FILM).right(), seek.right(), delta=1.0)  # (cut)
+        self.assertAlmostEqual(  # 1 px apart
+            self.block(t, NEWS).left() - self.block(t, QUIZ).right(), 1.0, delta=0.01
+        )
+        # The clock's round times label it, above the strip (the blocks name the programmes).
+        marks = t.tick_marks()
+        self.assertEqual([label for _x, label, _box in marks], DAY_HOURS)
+        for _x, _label, box in marks:
+            self.assertLessEqual(box.bottom(), seek.top())
+        # Where the guide has nothing (before 15:12) the plain line shows, played in the
+        # accent; under a block it does not.
+        image = t.grab().toImage()
+        ratio = image.devicePixelRatio()
+        y = round(seek.center().y() * ratio)
+        gap_x = round((seek.x() + seek.width() * 0.4) * ratio)
+        self.assertEqual(image.pixelColor(gap_x, y).name(), PALETTE.accent.lower())
+        quiz_x = round((self.block(t, QUIZ).right() - 3) * ratio)
+        self.assertNotEqual(image.pixelColor(quiz_x, y).name(), PALETTE.accent.lower())
+
+    def test_click_on_a_block_plays_it_from_its_start(self):
+        early = Span(-1_800.0, 3_600.0, "Night Owls")  # began before the bar reaches
+        t = self.strip_day()
+        t.update_timeline(day(), [], [*GUIDE, early])
+        self.assertEqual(t.blocks()[0][1], early)
+        to = QSignalSpy(t.seekToRequested)
+        for span, start in ((NEWS, NEWS.start), (QUIZ, QUIZ.start), (early, 0.0)):
+            with self.subTest(span=span.title):
+                QTest.mouseClick(
+                    t, Qt.LeftButton, Qt.NoModifier, self.block(t, span).center().toPoint()
+                )
+                self.assertEqual(to.at(to.count() - 1)[0], start)
+        self.assertEqual(to.count(), 3)
+        # A press let go within 0.6u counts as a click.
+        news = self.block(t, NEWS).center().toPoint()
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, news)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, news + QPoint(5, 0))
+        self.assertEqual(to.count(), 4)
+        self.assertEqual(to.at(3)[0], NEWS.start)
+        # Above the strip (the bar's press area) a click goes to the point.
+        seek = t.seek_rect()
+        above = QPoint(news.x(), round(seek.top() - seek.height() / 2))
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, above)
+        self.assertEqual(to.count(), 5)
+        point = DAY * (above.x() - seek.x()) / seek.width()
+        self.assertAlmostEqual(to.at(4)[0], point, delta=1.0)
+
+    def test_drag_on_the_strip_seeks_to_the_point(self):
+        t = self.strip_day()
+        to = QSignalSpy(t.seekToRequested)
+        seek = t.seek_rect()
+        news = self.block(t, NEWS).center().toPoint()
+        quiz = self.block(t, QUIZ).center().toPoint()
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, news)
+        QTest.mouseMove(t, QPoint(quiz.x(), news.y()))
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, QPoint(quiz.x(), news.y()))
+        self.assertEqual(to.count(), 1)
+        point = DAY * (quiz.x() - seek.x()) / seek.width()
+        self.assertAlmostEqual(to.at(0)[0], point, delta=1.0)
+        self.assertNotEqual(to.at(0)[0], QUIZ.start)
+        # Back to where it was pressed after a drag: still the point, not the block's start.
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, news)
+        QTest.mouseMove(t, quiz)
+        QTest.mouseMove(t, news)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, news)
+        self.assertEqual(to.count(), 2)
+        self.assertAlmostEqual(to.at(1)[0], DAY * (news.x() - seek.x()) / seek.width(), delta=1.0)
+
+    def test_all_without_a_guide_keeps_the_line(self):
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        t.update_timeline(day(), [])
+        line = t.seek_rect()
+        self.click(t, "scale:all")
+        self.assertIs(t.scale(), Scale.ALL)
+        self.assertEqual(t.blocks(), [])
+        self.assertIsNone(t.watched_block())
+        self.assertEqual(t.seek_rect(), line)  # the line's, as tall as ever
+        self.assertEqual([label for _x, label, _box in t.tick_marks()], DAY_HOURS)
+        # A guide that knows nothing of what the bar reaches (tomorrow's): the line too.
+        t.update_timeline(day(), [], [Span(DAY + 7_200.0, DAY + 9_000.0, "Tomorrow's Quiz")])
+        self.assertIs(t.scale(), Scale.ALL)
+        self.assertEqual(t.blocks(), [])
+        self.assertEqual(t.seek_rect(), line)
+        self.assertFalse(t.grab().isNull())
+
+    def test_a_press_on_the_knob_over_a_block_grabs_the_knob(self):
+        t = self.strip_day()
+        self.assertEqual(t.watched_block(), FILM)  # the knob is over the film's block
+        seek = t.seek_rect()
+        knob = QPointF(seek.x() + seek.width() * t.fraction_of(BEHIND), seek.center().y())
+        top = QPointF(knob.x(), seek.top() - 3)  # the upright knob reaches over the strip
+        to = QSignalSpy(t.seekToRequested)
+        for point in (knob, top):
+            with self.subTest(y=point.y()):
+                self.assertEqual(t.control_at(point), "seek")
+                QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+                self.assertIsNotNone(t._drag)  # the knob is held, not the film's block
+                self.assertIsNone(t._pressed_block)
+                QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+        self.assertEqual(to.count(), 2)
+        for i in range(2):  # each a seek where it was let go, never the film's start
+            self.assertAlmostEqual(to.at(i)[0], BEHIND, delta=2 * DAY / seek.width())
+        # A few pixels beside it the film's block takes the click.
+        beside = QPointF(knob.x() - 12, knob.y())
+        self.assertEqual(t.control_at(beside), "seek")
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, beside.toPoint())
+        self.assertEqual(to.at(2)[0], FILM.start)
+
+    def test_at_the_live_edge_a_click_on_the_playing_block_seeks_once(self):
+        t = self.strip_day(at_live())
+        self.assertEqual(t.watched_block(), FILM)
+        self.assertTrue(t.texts()[1].startswith("Stay live"), t.texts())
+        to = QSignalSpy(t.seekToRequested)
+        film = self.block(t, FILM)
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, film.center().toPoint())
+        self.assertEqual(to.count(), 1)  # its start is before the position: it seeks, once
+        self.assertEqual(to.at(0)[0], FILM.start)
+        seek = t.seek_rect()
+        live = QPoint(round(seek.right()) - 1, round(seek.center().y()))  # the knob, on live
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, live)
+        self.assertEqual(to.count(), 1)  # the knob let go where it was: nothing
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, self.block(t, NEWS).center().toPoint())
+        self.assertEqual(to.count(), 2)
+        self.assertEqual(to.at(1)[0], NEWS.start)
+
+    def test_switching_to_all_with_a_guide_moves_the_band(self):
+        t = self.make()
+        t.show_timeshift("Harbour TV", "The Long Harbour")
+        t.update_timeline(day(), [], GUIDE)
+        self.assertIs(t.scale(), Scale.PROGRAMME)
+        top, line = t.controls_top(), t.seek_rect()
+        band = QSignalSpy(t.bandChanged)
+        self.click(t, "scale:all")
+        self.assertGreater(band.count(), 0)
+        strip = t.seek_rect()
+        self.assertLess(strip.top(), line.top())  # taller, upwards: the row keeps its place
+        self.assertLess(strip.bottom(), t._layout()["times"].top())
+        self.assertLess(t.controls_top(), top)
+        changed = band.count()
+        self.assertTrue(t.step_scale())  # Z: Programme again, the line
+        self.assertIs(t.scale(), Scale.PROGRAMME)
+        self.assertGreater(band.count(), changed)
+        self.assertEqual(t.controls_top(), top)
+        self.assertEqual(t.seek_rect(), line)
+
+    def test_the_mirror_draws_the_strip_only_as_its_default(self):
+        # The small windows show the default scale: the strip only on a short timeline,
+        # where All is the only scale.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "Tides")
+        mirror = self.make(480, 270)
+        t.add_mirror(mirror)
+        mirror.set_window_mode(mini=True, fullscreen=False)
+        t.update_timeline(day(), [], GUIDE)
+        self.click(t, "scale:all")
+        self.assertEqual(len(t.blocks()), 3)
+        self.assertIs(mirror.scale(), Scale.PROGRAMME)
+        self.assertEqual(mirror.blocks(), [])
+        short = [Span(-600.0, 1_000.0, "Morning Quay"), Span(1_000.0, 7_000.0, "Tides")]
+        t.update_timeline(timeline(), [], short)  # 58 min: All alone
+        for each in (t, mirror):
+            self.assertEqual(each.scales(), ())
+            self.assertIs(each.scale(), Scale.ALL)
+            self.assertEqual([s for _r, s in each.blocks()], short)
+            self.assertEqual(each.watched_block(), short[1])
+            self.assertFalse(each.grab().isNull())
 
 
 if __name__ == "__main__":

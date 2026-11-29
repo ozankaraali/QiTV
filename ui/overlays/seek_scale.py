@@ -170,7 +170,7 @@ class ScaleState:
             self._programme = p
 
         offers = self._offers(start, end, p)
-        scale = offers[0] if default else self._current(offers)
+        scale = self.shown_for(offers, default=default)
         if not default:
             self._shown = scale
         if scale == Scale.PROGRAMME and p is not None:
@@ -179,6 +179,10 @@ class ScaleState:
         if scale == Scale.HOURS:
             return Frame(scale, offers, self._hours_view(start, end, position, frozen), p)
         return Frame(scale, offers, View(start, end, end), p)
+
+    def shown_for(self, offers: tuple[Scale, ...], *, default: bool = False) -> Scale:
+        """The scale `frame` shows for `offers` (`default`: the first), changing nothing."""
+        return offers[0] if default else self._current(offers)
 
     def _programme_for(
         self, start: float, end: float, position: float, spans: Sequence[Span], frozen: bool

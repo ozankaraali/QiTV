@@ -84,7 +84,12 @@ in picture's controls; and a bar under 560 px), and their bar shows the default 
 choice waits). The programme's part past live is drawn faint, and
 a click or a drag there goes no further than live; under the bar its left end reads the
 programme's start and name, the 3 h's its start, All's as before. Its ticks are the programmes
-starting inside what it spans, else round times of the clock ("17:30"). A drag keeps what the
+starting inside what it spans, else round times of the clock ("17:30"). All with a guide (the
+approved mockup's Day frame) is a taller strip of the guide's programmes as blocks (`blocks`),
+named inside where they fit, the one playing in the accent and outlined, the plain line where
+the guide has none, QiTV's own buffer a band under them, the knob an upright bar, the clock's
+round times above it; a click on a block plays it from its start (from what the bar reaches
+of it), a drag goes to the point, a press on the knob holds it. A drag keeps what the
 bar spans, and so does a pause while the position stays (a seek or a step while paused moves
 it); another channel starts at the default scale.
 Audio (Plan 4, `show_audio`): over the audio screen (ui/overlays/audio_screen.py) it is the
@@ -182,6 +187,18 @@ BOTTOM_FRACTION = 0.42
 TICK_LABEL_MAX_U = 25.0
 GAP_PX = 14.0  # 2.6: the break in the bar where nothing was kept between two parts
 _FUTURE_ALPHA = 0.1  # the line past live in the Programme scale: drawn faint, not seekable
+# All with a guide (the approved mockup's Day frame): the bar is a strip of the guide's
+# programmes this tall (u), its blocks this round (u), a name inside one at least this wide (u);
+# QiTV's own buffer a band this tall (px) under them; the knob an upright bar this wide (px),
+# reaching this far (u) over and under the strip. A press let go this near (u) on a block plays
+# it from its start.
+_STRIP_U = 2.6
+_BLOCK_RADIUS_U = 0.35
+_BLOCK_NAME_U = 6.0
+_BAND_PX = 3.0
+_UPRIGHT_KNOB_PX = 4.0
+_UPRIGHT_OVER_U = 0.45
+_CLICK_SLOP_U = 0.6
 _ICON_GAP_U = 1.8  # between the icon buttons
 # 2.8.12: an icon button takes clicks over this square where its neighbours leave room (half
 # the gap to each), and at least this tall: the 28 px icons (11 px in a mini player) were small
@@ -674,6 +691,8 @@ class Transport(Overlay):
         # A bar fraction, not a time: the knob stays under the cursor while the buffer slides.
         self._drag: float | None = None
         self._pressed_knob: Optional[QPointF] = None  # the knob's centre a press on it took
+        self._pressed_at: Optional[QPointF] = None  # where the bar was pressed
+        self._pressed_block: Optional[Span] = None  # the strip's block pressed (All, a guide)
         self._last_move = QPointF(-1, -1)
         self._poked_at: Optional[QPointF] = None  # where the last real move poked
         self._pointer: QPointF | None = None  # where the pointer rests over it (None: away)
@@ -1089,7 +1108,7 @@ class Transport(Overlay):
             bubble = max(
                 float(un.px(2.1)), QFontMetricsF(un.font(1.05, QFont.Weight.Bold)).height()
             )
-            top = min(top, seek.center().y() - un.px(2.7) - bubble)
+            top = min(top, self._bar_middle(un, seek) - un.px(2.7) - bubble)
         return self.geometry().top() + math.floor(top)
 
     def top_band_bottom(self) -> int:
@@ -1113,9 +1132,11 @@ class Transport(Overlay):
         self._band_stale = False
         layout = self._layout()
         grid = self._grid_shown  # over the grid its labels and subtitle are claimed too
+        seek = layout.get("seek")
         claimed = (
             self.size(),
             tuple(sorted(n for n in layout if n not in _LABELS)),
+            seek.getRect() if seek is not None else (),  # All's strip is taller than the line
             tuple((n, r.getRect()) for n, r in self.title_rects().items()),  # moves with the name
             self.rec_rect().getRect() if grid else (),
             grid,
@@ -1706,6 +1727,7 @@ class Transport(Overlay):
                 self._catching_up,
                 self._rate,
             )
+        offered = self._offered()
         return (
             size,
             i18n.language(),
@@ -1725,8 +1747,10 @@ class Transport(Overlay):
             self._grid_shown,
             self._grid_layout,
             self._grid_restorable,
-            self._offered(),  # the scale chip's segments
+            offered,  # the scale chip's segments
             bool(self._spans),  # (and the room it keeps)
+            self._scale.shown_for(offered),  # the chosen scale: All with a guide on the
+            self._guide_on_bar(),  # timeline is the strip, taller than the line (`_strip_for`)
             self._mini,  # (none in the mini window)
         )
 
@@ -1758,6 +1782,15 @@ class Transport(Overlay):
                 round(width * bar.frac(view.seek_end)),  # where the faint future starts
                 view.end >= tl.end,  # the live dot is on the bar
             ]
+            blocks = self.blocks()  # All's strip: its blocks, their names, the one playing
+            if blocks:
+                watched = self._watched(blocks)
+                look.append(
+                    tuple(
+                        (round(r.left()), round(r.right()), s.title, s is watched)
+                        for r, s in blocks
+                    )
+                )
         return tuple(look)
 
     def _repaint_tick(self) -> None:
@@ -1783,14 +1816,53 @@ class Transport(Overlay):
 
     def _layout_now(self) -> dict[str, QRectF]:
         """The controls' rects (`_spaced`), and at a time-shifted channel's live edge the Stay
-        live indicator in the times row (`_put_indicator`). The audio dock lays out its own
-        (`_dock_layout`)."""
+        live indicator in the times row (`_put_indicator`); in All with a guide the bar's rect
+        is the strip's (`_strip_rect`), once the chip is known to show or not. The audio dock
+        lays out its own (`_dock_layout`)."""
         if self._audio:
             return self._dock_layout()
         rects = self._spaced()
         if self._at_live_edge():
             self._put_indicator(rects)
+        seek = rects.get("seek")
+        if seek is not None and self._strip_for(any(n.startswith(_SCALE) for n in rects)):
+            rects["seek"] = self._strip_rect(seek, rects["times"])
         return rects
+
+    def _strip_rect(self, line: QRectF, times: QRectF) -> QRectF:
+        """All with a guide: the bar's rect is the strip's, `_STRIP_U` tall where the line's
+        was, its bottom clear of the scale chip (which reaches over the times row's top: the
+        band under the blocks would run under it). The times, the chip and the buttons keep
+        their places; the controls reach higher (`controls_top`)."""
+        un = ui_units(self.width())
+        h = float(un.px(_STRIP_U))
+        clear = max(0.0, (self._chip_h(un) - times.height()) / 2) + un.px(0.3)
+        bottom = times.top() - clear
+        return QRectF(line.x(), bottom - h, line.width(), h)
+
+    def _guide_on_bar(self) -> bool:
+        """The guide has a programme over the timeline (All draws the strip of them)."""
+        tl = self._timeline
+        return tl is not None and any(
+            s.start < s.end and s.end > tl.start and s.start < tl.end for s in self._spans
+        )
+
+    def _strip_for(self, chip: bool) -> bool:
+        """The bar is All's strip of the guide's programmes (`blocks`): a time-shifted channel's
+        timeline in All, with a guide over it. `chip`: the scale chip shows (the chosen scale
+        shows), else the default one does (a mirror, the mini player, a narrow bar: All with a
+        guide only on a short timeline). Pure: the layout asks it before the bar's frame (which
+        reads the layout) can be taken."""
+        tl = self._timeline
+        if not self._timeshift or self._audio or tl is None or tl.end <= tl.start:
+            return False
+        shown = self._scale.shown_for(self._offered(), default=not chip)
+        return shown is Scale.ALL and self._guide_on_bar()
+
+    def _strip(self) -> bool:
+        """The bar is All's strip of the guide's programmes now (as laid out)."""
+        layout = self._layout()
+        return "seek" in layout and self._strip_for(any(n.startswith(_SCALE) for n in layout))
 
     def _put_indicator(self, rects: dict[str, QRectF]) -> None:
         """The Stay live indicator as the times row's right text, at its right end: after the
@@ -2216,6 +2288,78 @@ class Transport(Overlay):
             return []
         return self._tick_marks(ui_units(self.width()), seek)
 
+    def blocks(self) -> list[tuple[QRectF, Span]]:
+        """All with a guide: the strip's blocks as drawn, in time order, each with its
+        programme (the guide's whole: a block is cut to what the bar spans); [] without the
+        strip."""
+        if not self._strip():
+            return []
+        return self._blocks(ui_units(self.width()), self.seek_rect())
+
+    def watched_block(self) -> Optional[Span]:
+        """The strip's block of the programme playing (outlined in the accent), else None."""
+        return self._watched(self.blocks())
+
+    def _blocks(self, un: Units, seek: QRectF) -> list[tuple[QRectF, Span]]:
+        """The guide's programmes over the strip in time order, 1 px apart, over its height
+        but the band under them (QiTV's own buffer). Where two entries overlap the earlier
+        keeps its part; one under a pixel wide is not drawn (the line shows there)."""
+        view = self._frame().view
+        bar = self._bar()
+        h = seek.height() - _BAND_PX - un.px(0.15)
+        blocks: list[tuple[QRectF, Span]] = []
+        taken = seek.left()
+        for span in sorted(self._spans, key=lambda s: (s.start, s.end)):
+            if span.end <= span.start or span.end <= view.start or span.start >= view.end:
+                continue
+            left = max(taken, seek.x() + seek.width() * bar.frac(span.start))
+            right = seek.x() + seek.width() * bar.frac(span.end)
+            if right - left < 2.0:
+                continue
+            taken = right
+            blocks.append((QRectF(left + 0.5, seek.top(), right - left - 1.0, h), span))
+        return blocks
+
+    def _watched(self, blocks: list[tuple[QRectF, Span]]) -> Optional[Span]:
+        """Of `blocks`, the programme playing (at the position: at the live edge too, where
+        the knob sits on live a few seconds after it)."""
+        tl = self._timeline
+        if tl is None:
+            return None
+        return next((s for _r, s in blocks if s.start <= tl.position < s.end), None)
+
+    def _block_at(self, pos: QPointF) -> Optional[Span]:
+        """The strip's block under `pos` (its band too, and the pixel between two blocks);
+        None off the strip (the press area above it seeks to the point), or without one."""
+        seek = self.seek_rect()
+        if not seek.top() <= pos.y() <= seek.bottom():
+            return None
+        for rect, span in self.blocks():
+            if rect.left() - 0.5 <= pos.x() <= rect.right() + 0.5:
+                return span
+        return None
+
+    def _breaks(self, seek: QRectF) -> list[QRectF]:
+        """Where nothing was kept between two parts (2.6): the bar's gaps, its height."""
+        tl = self._timeline
+        if tl is None or len(tl.parts) < 2:
+            return []
+        bar = self._bar()
+        breaks: list[QRectF] = []
+        for cut in bar.cuts:
+            right = seek.x() + seek.width() * bar.frac(cut)
+            left = right - seek.width() * bar.gap
+            breaks.append(QRectF(left, seek.top(), right - left, seek.height()))
+        return breaks
+
+    def _bar_middle(self, un: Units, seek: QRectF) -> float:
+        """Where the bubble over the knob and the ticks' labels hang from (`controls_top`
+        too): the line's middle; over All's strip as though its top were a tick's, so they go
+        above it, as far over the upright knob's top as over the round knob's."""
+        if self._strip():
+            return seek.top() + un.px(1.5) / 2
+        return seek.center().y()
+
     @staticmethod
     def _tick_font(un: Units) -> QFont:
         return un.font(1.05)
@@ -2223,7 +2367,8 @@ class Transport(Overlay):
     def _tick_times(self) -> list[tuple[float, str]]:
         """The bar's ticks in time order, (timeline second, label): the programmes starting
         inside what it spans, else (the guide has none there) round times of the clock at
-        `tick_step`'s step, "HH:MM" (each part's by its own time: 2.6)."""
+        `tick_step`'s step, "HH:MM" (each part's by its own time: 2.6). All's strip names its
+        programmes in its blocks: the clock's round times label it."""
         tl = self._timeline
         if tl is None:
             return []
@@ -2231,7 +2376,7 @@ class Transport(Overlay):
         if view.end <= view.start:
             return []
         inside = sorted((t, label) for t, label in self._ticks if view.start < t < view.end)
-        if inside:
+        if inside and not self._strip():
             return inside
         step = tick_step(view.end - view.start)
         cuts = [cut for cut in junctions(tl.parts) if view.start < cut < view.end]
@@ -2255,7 +2400,7 @@ class Transport(Overlay):
         bar = self._bar()
         fm = QFontMetricsF(self._tick_font(un))
         label_h = max(float(un.px(1.5)), fm.height())
-        top = seek.center().y() - un.px(1.5) / 2 - un.px(0.3) - label_h
+        top = self._bar_middle(un, seek) - un.px(1.5) / 2 - un.px(0.3) - label_h
         gap = un.px(0.8)
         taken = -math.inf  # right edge of the last label drawn
         marks: list[tuple[float, str, QRectF | None]] = []
@@ -2568,8 +2713,14 @@ class Transport(Overlay):
         return QPointF(seek.x() + seek.width() * self._shown_frac(), seek.center().y())
 
     def _knob_near(self, centre: QPointF, pos: QPointF) -> bool:
-        """`pos` is within the knob's ring around `centre`."""
-        radius = self._knob_ring(ui_units(self.width())) / 2
+        """`pos` is within the knob's ring around `centre`; on All's strip within the upright
+        knob, a few pixels to its sides (a narrow block beside it keeps its clicks)."""
+        un = ui_units(self.width())
+        if self._strip():
+            reach = self.seek_rect().height() / 2 + un.px(_UPRIGHT_OVER_U)
+            side = max(6.0, float(un.px(0.6)))
+            return abs(pos.x() - centre.x()) <= side and abs(pos.y() - centre.y()) <= reach
+        radius = self._knob_ring(un) / 2
         return math.hypot(pos.x() - centre.x(), pos.y() - centre.y()) <= radius
 
     def _paint_knob(self, p: QPainter, un: Units, kc: QPointF) -> None:
@@ -2695,14 +2846,20 @@ class Transport(Overlay):
         cy = seek.center().y()
         bar, view = self._bar(), self._frame().view
         future = bar.frac(view.seek_end) if view.end > view.seek_end else 1.0
-        kc = self._paint_track(p, un, seek, 0.3, future)
-        self._paint_archive(p, un, seek)
-        self._paint_gaps(p, un, seek)
+        blocks = self._blocks(un, seek) if self._strip() else None
+        if blocks is None:
+            kc = self._paint_track(p, un, seek, 0.3, future)
+            self._paint_archive(p, un, seek)
+            self._paint_gaps(p, un, seek)
+        else:
+            kc = self._paint_strip(p, un, seek, blocks)
+        covered = [(r.left() - 0.5, r.right() + 0.5) for r, _span in blocks or []]
         p.setFont(self._tick_font(un))
         p.setPen(qcolor(PALETTE.text, 0.75))
         tick_h = un.px(1.5)
         for x, label, box in self._tick_marks(un, seek):
-            p.fillRect(QRectF(x - 1, cy - tick_h / 2, 2, tick_h), qcolor("#ffffff", 0.55))
+            if not any(a <= x <= b for a, b in covered):  # over a block its label alone
+                p.fillRect(QRectF(x - 1, cy - tick_h / 2, 2, tick_h), qcolor("#ffffff", 0.55))
             if box is not None:
                 p.drawText(box, Qt.AlignHCenter | Qt.AlignBottom, label)
         if view.end >= tl.end:  # live is on the bar: its end, or (the faint future) inside
@@ -2715,7 +2872,10 @@ class Transport(Overlay):
                 dot_d / 2,
             )
         self._paint_scales(p, un, rects, text)  # (under the knob, which may pass over it)
-        self._paint_knob(p, un, kc)
+        if blocks is None:
+            self._paint_knob(p, un, kc)
+        else:
+            self._paint_upright_knob(p, un, seek, kc)
         self._paint_bubble(p, un, seek, kc)
         self._paint_times(p, un, rects)
         box = rects.get("indicator")
@@ -2797,7 +2957,7 @@ class Transport(Overlay):
         part = QRectF(seek.x(), seek.center().y() - h / 2 - 1, seek.width() * fraction, h + 2)
         step, gap = max(4.0, un.px(1.0)), max(1.5, un.px(0.35))
         p.save()
-        p.setClipRect(part)
+        p.setClipRect(part, Qt.ClipOperation.IntersectClip)  # (All's strip: the line's gaps)
         x = part.left() + step - gap
         while x < part.right():
             p.fillRect(QRectF(x, part.top(), gap, part.height()), qcolor(PALETTE.canvas, 0.9))
@@ -2830,6 +2990,74 @@ class Transport(Overlay):
             for x in (left, right - 1):
                 p.fillRect(QRectF(x, cy - cap / 2, 1.0, cap), qcolor("#ffffff", 0.55))
 
+    def _paint_strip(
+        self, p: QPainter, un: Units, seek: QRectF, blocks: list[tuple[QRectF, Span]]
+    ) -> QPointF:
+        """All with a guide, as the approved mockup's Day frame: the guide's programmes as
+        blocks (faint white; the one playing in the accent, outlined), each named inside where
+        it is `_BLOCK_NAME_U` wide and as tall as its name; the plain line where the guide has
+        none (played in the accent, the archive's part dashed, as ever); QiTV's own buffer a
+        band under the blocks, from where it starts (none while the archive plays); where
+        nothing was kept between two parts (2.6) the strip breaks, a stroke closing each side.
+        Returns where the knob goes."""
+        breaks = self._breaks(seek)
+        keep = QPainterPath()
+        keep.addRect(seek.adjusted(-2, -2, 2, 2))
+        cut = QPainterPath()
+        for gap in breaks:
+            cut.addRect(gap.adjusted(0, -2, 0, 2))
+        keep = keep.subtracted(cut)
+        covered = QPainterPath()
+        for rect, _span in blocks:
+            covered.addRect(
+                QRectF(rect.left() - 0.5, seek.top() - 2, rect.width() + 1, seek.height() + 4)
+            )
+        p.save()
+        p.setClipPath(keep.subtracted(covered))
+        kc = self._paint_track(p, un, seek, 0.3)
+        self._paint_archive(p, un, seek)
+        p.setClipPath(keep)
+        radius = float(un.px(_BLOCK_RADIUS_U))
+        watched = self._watched(blocks)
+        font = self._tick_font(un)
+        fm = QFontMetricsF(font)
+        p.setFont(font)
+        pad = un.px(0.4)
+        for rect, span in blocks:
+            on = span is watched
+            fill_round(
+                p, rect, qcolor(PALETTE.accent, 0.38) if on else qcolor("#ffffff", 0.16), radius
+            )
+            if on:  # its outline inside it
+                inner = max(0.0, radius - 1.0)
+                p.setPen(QPen(qcolor(PALETTE.accent), 2.0))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), inner, inner)
+            if rect.width() < un.px(_BLOCK_NAME_U) or fm.height() > rect.height():
+                continue
+            room = rect.adjusted(pad, 0, -pad, 0)
+            name = fm.elidedText(span.title, Qt.ElideRight, room.width())
+            if name:
+                p.setPen(qcolor(PALETTE.text, 0.92))
+                p.drawText(room, Qt.AlignVCenter | Qt.AlignLeft, name)
+        band_x = seek.x() + seek.width() * self.archive_fraction()
+        if band_x < seek.right():
+            band = QRectF(band_x, seek.bottom() - _BAND_PX, seek.right() - band_x, _BAND_PX)
+            fill_round(p, band, qcolor("#ffffff", 0.9), _BAND_PX / 2)
+        p.restore()
+        for gap in breaks:
+            for x in (gap.left(), gap.right() - 1):
+                p.fillRect(QRectF(x, seek.top(), 1.0, seek.height()), qcolor("#ffffff", 0.55))
+        return kc
+
+    def _paint_upright_knob(self, p: QPainter, un: Units, seek: QRectF, kc: QPointF) -> None:
+        """All's strip: the knob an upright bar over it and past it, ringed in the accent."""
+        over = un.px(_UPRIGHT_OVER_U)
+        w = _UPRIGHT_KNOB_PX
+        knob = QRectF(kc.x() - w / 2, seek.top() - over, w, seek.height() + 2 * over)
+        fill_round(p, knob.adjusted(-2, -2, 2, 2), qcolor(PALETTE.accent, 0.6), w / 2 + 2)
+        fill_round(p, knob, qcolor("#ffffff"), w / 2)
+
     def bubble_text(self) -> str:
         """The moment the knob shows ("14:32:05"; another day's with the day: "Sat 14:32:05")."""
         return self._clock_text(self._wall(self._shown_lag()), seconds=True)
@@ -2851,7 +3079,7 @@ class Transport(Overlay):
         w = p.fontMetrics().horizontalAdvance(label) + 2 * un.px(0.6)
         h = max(float(un.px(2.1)), p.fontMetrics().height())
         x = min(max(kc.x() - w / 2, seek.x()), seek.right() - w)
-        bubble = QRectF(x, seek.center().y() - un.px(2.7) - h, w, h)
+        bubble = QRectF(x, self._bar_middle(un, seek) - un.px(2.7) - h, w, h)
         p.save()
         p.setPen(QPen(qcolor(PALETTE.accent, 0.8), max(1.0, un.u * 0.1)))
         p.setBrush(qcolor(PALETTE.canvas, 0.92))
@@ -2941,6 +3169,9 @@ class Transport(Overlay):
                 self._chip_at(rects, pos) is None and self._seek_hit(rects).contains(pos)
             ):
                 self._pressed_knob = knob
+                self._pressed_at = QPointF(pos)
+                # All's strip: a block pressed and let go there plays from its start
+                self._pressed_block = self._block_at(pos) if knob is None else None
                 self._drag = self._frac_at(pos.x())
                 self._idle.stop()
                 self.update()
@@ -3056,8 +3287,18 @@ class Transport(Overlay):
             if not event.buttons() & Qt.LeftButton:
                 self._end_drag()  # its release went elsewhere (a focus switch, a lost grab)
                 return
+            if self._pressed_block is not None and not self._near_press(pos):
+                self._pressed_block = None  # a drag from a block: to the point
             self._drag = self._frac_at(event.position().x())
             self.update()
+
+    def _near_press(self, pos: QPointF) -> bool:
+        """`pos` is within `_CLICK_SLOP_U` of where the bar was pressed (a click, not a drag)."""
+        at = self._pressed_at
+        if at is None:
+            return False
+        slop = ui_units(self.width()).px(_CLICK_SLOP_U)
+        return math.hypot(pos.x() - at.x(), pos.y() - at.y()) <= slop
 
     def _point_at(self, pos: QPointF) -> None:
         """A pointing hand over the title row's controls: they are not drawn as buttons."""
@@ -3095,7 +3336,7 @@ class Transport(Overlay):
         if self._drag is None:
             return
         self._drag = None
-        self._pressed_knob = None
+        self._pressed_knob = self._pressed_at = self._pressed_block = None
         self.update()
         self._fade_later()
         self._controls_changed()
@@ -3111,7 +3352,13 @@ class Transport(Overlay):
             timeshift = self._timeshift
             target_t = self._shown_t() if timeshift else 0.0
             target_ms = 0 if timeshift else self._shown_ms()
+            block, self._pressed_block = self._pressed_block, None
+            if timeshift and block is not None and self._near_press(pos):
+                # A click on a block of All's strip: that programme from its start (from what
+                # the bar reaches of it), as ⏮ for the one on now.
+                target_t = max(block.start, self._frame().view.start)
             knob, self._pressed_knob = self._pressed_knob, None
+            self._pressed_at = None
             tl = self._timeline
             # At the live edge nothing is ahead and the knob is on live: a press let go at or
             # after what plays, or on the knob it took, goes nowhere (the stream is not opened
@@ -3151,6 +3398,7 @@ class Transport(Overlay):
             if scale in self._offered():  # a dim one does nothing
                 self._scale.choose(scale)
                 self.update()
+                self._controls_changed()  # (All's strip is taller than the line)
             return
         for name, hit in self._hits(rects).items():
             if not hit.contains(pos):
@@ -3284,6 +3532,7 @@ class Transport(Overlay):
             return False
         self._scale.step(offered)
         self.update()
+        self._controls_changed()  # (All's strip is taller than the line)
         return True
 
     def _set_mode(
