@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import unittest
 
@@ -1355,10 +1356,14 @@ class SmallWidthLayoutTests(unittest.TestCase):
             fm = QFontMetricsF(t._indicator_font(un))
 
             def needs(head, tail):
-                return t._indicator_bare(un, fm, head) + fm.horizontalAdvance(tail)
+                return t._indicator_bare(un, head) + fm.horizontalAdvance(tail)
 
-            # Between ◀15 and the LIVE badge.
-            room = layout["live"].x() - un.px(0.8) - (layout["back15"].right() + un.px(1.5))
+            # In the times row under the bar, after the text at its left (no scale chip here).
+            left = QFontMetricsF(t._times_font(un)).horizontalAdvance(
+                re.sub(r"\d", "0", t.texts()[0])  # (its widest reading's room)
+            )
+            room = layout["times"].width() - left - un.px(1.5)
+            self.assertAlmostEqual(box.right(), layout["times"].right(), delta=0.01)
             head, tail, _ = t._indicator_fit(un, box.width() + 0.01)
             with self.subTest(width=width):
                 fitting = [v for v in variants if needs(*v) <= room + 0.01]

@@ -115,17 +115,22 @@ class TickTests(unittest.TestCase):
         self.assertEqual(t.bubble_text(), "19:41:23")
 
     def test_the_clock_at_the_top_right_turns_with_the_minute(self):
-        # A tick repaints the band alone: the title row's clock waited for the 30 s timer.
+        # A tick repaints the band alone: the title row's clock waited for the 30 s timer. At
+        # the live edge the bar's bubble and the text at its left turn too: the band, not a
+        # control (the indicator keeps its place as the clock turns).
         clock = [NOW + timedelta(seconds=59.9)]
         t = self.make(now=lambda: clock[0])
         t.update_timeline(at_edge(), PROGRAMME)
+        layout = t._layout()
         updates = self.updates(t)
         clock[0] = NOW + timedelta(seconds=60.1)
-        t.update_timeline(at_edge(), PROGRAMME)  # at the live edge: only the clock changed
-        [call] = updates.call_args_list
-        [rect] = call.args
-        self.assertEqual((rect.left(), rect.top(), rect.right()), (0, 0, 1279))
-        self.assertLess(rect.bottom(), 720 * 0.2)  # the title row
+        t.update_timeline(at_edge(), PROGRAMME)
+        self.assertEqual(t.texts()[0], "Buffer from 18:45")
+        self.assertIs(t._layout(), layout)
+        band, title = (call.args[0] for call in updates.call_args_list)
+        self.assertGreater(band.top(), 720 * 0.6)
+        self.assertEqual((title.left(), title.top(), title.right()), (0, 0, 1279))
+        self.assertLess(title.bottom(), 720 * 0.2)  # the title row
         self.assertEqual(t._title_row().clock, "19:43")
 
     def test_a_film_repaints_its_band_once_a_second_not_at_every_tick(self):
@@ -159,12 +164,15 @@ class TickTests(unittest.TestCase):
         self.addCleanup(i18n.set_language, "en")
         self.assertIsNot(t._layout()["live"], english)
 
-    def test_the_settled_indicator_width_is_measured_once_for_a_width_and_language(self):
+    def test_the_indicator_is_measured_once_for_what_it_reads(self):
+        # At the live edge the Stay live indicator reads as its layout fit it: reading it
+        # (the band's look does at every tick) measures nothing again.
         t = self.make()
-        un = ui_units(t.width())
-        width = t._steady_width(un)
+        text = t.indicator_text()
         measured = self.measured()
-        self.assertEqual(t._steady_width(un), width)
+        for _ in range(3):
+            self.assertEqual(t.indicator_text(), text)
+            self.assertEqual(t.texts()[1], text)
         self.assertEqual(measured, [])
 
 

@@ -99,7 +99,7 @@ ON_SCREEN: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ),
     ("player", "Backspace"): (("transport", "previous"),),
     ("player", "Return"): (("picture", "click"),),
-    # Movies and a channel behind live: ◀15 10▶; at a time-shifted channel's live edge: ◀10.
+    # Movies and a time-shifted channel: ◀15 10▶ (at its live edge 10▶ is dim: nothing ahead).
     ("player", "Left, Right"): (("transport", "back15"), ("transport", "fwd10")),
     ("player", "[, ]"): (("transport", "slower"), ("transport", "faster")),  # the speed chip's
     # The scale chip under the seek bar: "3 h | All" (with a guide "Programme | 3 h | All").

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -31,6 +32,11 @@ def day(**changes):
     )
     state.update(changes)
     return state
+
+
+def at_live(**changes):
+    """The same day at its live edge (stay-live's LIVE mode, a second behind)."""
+    return day(position=DAY - 1.0, lag=1.0, mode="live", **changes)
 
 
 class ScaleTests(unittest.TestCase):
@@ -387,6 +393,81 @@ class ScaleTests(unittest.TestCase):
         self.assertFalse(t.grab().isNull())
         t.setGeometry(0, 0, 1280, 720)
         self.assertIs(t.scale(), Scale.ALL)  # the choice was kept
+
+    def test_at_the_live_edge_the_knob_sits_on_the_live_dot(self):
+        # Programme: the film from its start, live inside it and the rest of it faint after
+        # the knob; 3 h: the last three hours, the knob at the bar's right end.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "The Long Harbour")
+        t.update_timeline(at_live(), [], [FILM])
+        self.assertIs(t.scale(), Scale.PROGRAMME)
+        live = 4_800.0 / 8_100.0
+        self.assertAlmostEqual(t.fraction_of(DAY - 1.0), live, delta=0.002)  # the knob
+        self.assertAlmostEqual(t.fraction_of(DAY), live, delta=0.002)  # the live dot
+        self.assertEqual(t.texts()[0], "18:22 · The Long Harbour")
+        self.assertTrue(t.texts()[1].startswith("Stay live"), t.texts())
+        self.click(t, "scale:hours")
+        self.assertAlmostEqual(t.fraction_of(DAY - 1.0), 1.0, delta=0.001)
+        self.assertEqual(t.texts()[0], "16:42")
+        self.assertFalse(t.grab().isNull())
+
+    def test_at_the_live_edge_the_indicator_follows_the_chip(self):
+        t = self.guided()
+        behind = self.chip(t)
+        t.update_timeline(at_live(), [], [FILM])
+        layout = t._layout()
+        pill, box = self.chip(t), layout["indicator"]
+        self.assertEqual(pill, behind)  # the chip keeps its place
+        self.assertEqual(t.scales(), ALL_THREE)
+        self.assertGreaterEqual(box.left(), pill.right() + ui_units(1280).px(1.0) - 0.5)
+        self.assertAlmostEqual(box.right(), layout["times"].right(), delta=0.5)
+        self.assertEqual(t.indicator_text(), "Stay live ● ≈ 1 s behind source")  # whole
+
+    def test_where_the_indicator_cannot_follow_the_chip_the_chip_goes_at_the_live_edge(self):
+        # The indicator says whether live is healthy: where even its shortest cut has no room
+        # after the chip, the chip is left out at the live edge (the default scale shows).
+        t = self.guided()
+        self.click(t, "scale:all")
+        layout = t._layout()
+        after = layout["times"].right() - self.chip(t).right() - ui_units(1280).px(1.0)
+        least = classmethod(lambda cls, un: after + 1.0)
+        with mock.patch.object(Transport, "_indicator_least", least):
+            t.update_timeline(at_live(), [], [FILM])
+            self.assertIsNone(self.chip(t))
+            self.assertEqual(t.scales(), ())
+            self.assertFalse(t.step_scale())
+            self.assertIs(t.scale(), Scale.PROGRAMME)
+            self.assertIn("indicator", t._layout())
+            t.update_timeline(day(), [], [FILM])  # behind live it is back, the choice kept
+            self.assertEqual(t.scales(), ALL_THREE)
+            self.assertIs(t.scale(), Scale.ALL)
+
+    def test_the_small_windows_at_the_live_edge_show_the_bar_and_the_indicator(self):
+        # The mini player and the desktop picture in picture's controls (a mirror): the bar at
+        # live too, the default scale, no chip; the indicator under the bar. Its room comes from
+        # the text at the row's left once the chip went: laid out again once, then it holds.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "The Long Harbour")
+        t.update_timeline(at_live(), [], [FILM])
+        self.assertEqual(t.scales(), ALL_THREE)  # the main window's, at 1280
+        mirror = self.make(480, 270)
+        t.add_mirror(mirror)
+        mirror.set_window_mode(mini=True, fullscreen=False)
+        t.set_window_mode(mini=True, fullscreen=False)  # a mini player as wide as the window
+        for each in (t, mirror):
+            first = each._layout()
+            each._layout()
+            settled = each._layout()
+            self.assertIs(each._layout(), settled)
+            self.assertEqual(first, settled)
+            for name in ("seek", "live", "indicator"):
+                self.assertIn(name, settled)
+            self.assertNotIn("golive", settled)
+            self.assertTrue(settled["times"].contains(settled["indicator"]))
+            self.assertEqual([n for n in settled if n.startswith("scale:")], [])
+            self.assertIs(each.scale(), Scale.PROGRAMME)
+            self.assertTrue(each.texts()[1].startswith("Stay live"), each.texts())
+            self.assertFalse(each.grab().isNull())
 
     def test_a_short_timeline_has_no_chip(self):
         t = self.make()

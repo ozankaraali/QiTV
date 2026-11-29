@@ -1,16 +1,20 @@
 """Transport overlay: title row on top, seek line and buttons at the bottom.
 
 Modes: VOD, plain live (direct play) and time-shift (live through the pipeline). Time-shift shows
-the bar over the buffered range, or, while the session's stay-live mode is LIVE, the stay-live
-latency indicator (it reads "catching up" while stay-live nudges the rate up, "adding buffer"
-while it nudges it down, "Waiting for the channel…" while the source has stalled, and
-"Reconnecting…" once the helper opens a new connection to it). It shows the settled
-lag (2.1: in half seconds, changed only once the lag moved for a few seconds): "≈ 2.5 s behind
-source"; under Auto latency "≈ 7 s behind", with "adjusted" while trouble holds the channel's
-learned target up (its starvation prior's margin; not what its arrivals need). Its dot is green
-while stay-live plays at 1x and amber whenever the rate is another (0.95x included) or the
-source stalled. The bar and the Go live chip show only when the viewer left live (shifted, or a
-chosen speed); a drag keeps the bar.
+the bar over the buffered range from the session's first state on, at the live edge too: the
+row is the one behind live, with the LIVE badge (not a button) where Go live sits behind it, and
+10▶, 60▶ and the speed chip dim and doing nothing there (nothing is ahead of live, and stay-live
+chooses no speed: [ and ] do nothing either). The knob sits on the live dot. While the session's
+stay-live mode is LIVE the times row's right text, where "−1:09 behind live" reads behind it, is
+the stay-live latency indicator (it reads "catching up" while stay-live nudges the rate up,
+"adding buffer" while it nudges it down, "Waiting for the channel…" while the source has
+stalled, and "Reconnecting…" once the helper opens a new connection to it); a drag there reads
+where it would go, as behind live. It shows the settled lag (2.1: in half seconds, changed only
+once the lag moved for a few seconds): "≈ 2.5 s behind source"; under Auto latency "≈ 7 s
+behind", with "adjusted" while trouble holds the channel's learned target up (its starvation
+prior's margin; not what its arrivals need). Its dot is green while stay-live plays at 1x and
+amber whenever the rate is another (0.95x included) or the source stalled. Before the first
+state the row is the live edge's own: play, ■, ◀15 and the LIVE badge.
 
 Left of fullscreen sit the mini player (the whole window small in a corner, Alt+P), on live
 TV while the window offers picture in picture the second channel (P) and the multiview (V;
@@ -30,7 +34,8 @@ button beside them the Picture panel (ui/picture_controls.py): the controls stay
 shows (`hold`).
 Without a keyboard every key of the player has a control here too: left of the speaker sit
 Search, and on live TV the Library, the guide and the previous channel; a time-shifted channel
-at its live edge has ◀15 beside play; on live TV the channel's name (and logo) shows its info,
+has ◀15 at its live edge too (after ⏮, beside play before its first state); on live TV the
+channel's name (and logo) shows its info,
 and a star after the name adds or removes it from the favorites. Each names its key when
 hovered. A movie or an episode played from the Library has "‹ Library" at the left of the
 right-hand buttons: back to where it came from, as Esc. 2.9.3: a movie or an episode has a
@@ -38,17 +43,18 @@ TV button too: live TV again (the channel that was on before), as Ctrl/⌘+1; th
 remote's TV button does the same. 2.11.2: live TV has a Library button (the clapper, as the
 channel bar's) in that very place: the Library at the section used last, as Ctrl/⌘+2.
 The buttons keep their places (2.8.12), so a second click on the same spot does the same thing:
-play comes first in every mode, and what the time-shift bar adds comes after the live edge's
-buttons (▶ ■ ◀15 at the live edge; ▶ ⏮ ◀15 ▶10 +60 ■ behind it: ◀15 stays put, and the
-steps forward lie where the live edge shows only its indicator); the right-hand buttons keep
-one order. A channel that failed to open (`show_failed`) keeps live TV's controls: ▶ tries it
-again, with no LIVE badge, and the record button says nothing plays.
-At a small width (or in a longer language) the Stay live indicator first leaves out "adjusted",
-then its name (the LIVE badge beside it says live), then its text is cut short, or the
-indicator left out, so it never runs under the play button. A row whose LIVE, Go live or
-‹ Library chip would still run into the buttons at its left sets its icons closer together;
-2.11.2: where they still would, live TV's Library button gives way first (the channel bar's
-reaches the Library).
+play comes first in every mode, and what the time-shift bar adds comes after the first
+state's buttons (▶ ■ ◀15 before it; ▶ ⏮ ◀15 ▶10 +60 ■ from it on, at the live edge and
+behind it alike: ◀15 stays put); the right-hand buttons keep one order. A channel that failed
+to open (`show_failed`) keeps live TV's controls: ▶ tries it again, with no LIVE badge, and the
+record button says nothing plays.
+With less room (a small width, a longer language) the Stay live indicator first leaves out
+"adjusted", then its name (the LIVE badge says live), then its text is cut short, or the
+indicator left out, after the scale chip (or the text at the times row's left); where even its
+shortest cut cannot follow the chip, the chip is left out at the live edge: the indicator says
+whether live is healthy. A row whose LIVE, Go live or ‹ Library chip would still run into the
+buttons at its left sets its icons closer together; 2.11.2: where they still would, live TV's
+Library button gives way first (the channel bar's reaches the Library).
 Catch-up (2.2): on a channel whose provider keeps an archive the time-shift bar reaches
 further back than the buffer (`buffer_start` in the state: where the buffer starts); that
 part of the line is dashed. While the archive plays (`archive` in the state) the whole line
@@ -59,7 +65,7 @@ channel's as the star is: it records a time-shifted channel from where it plays,
 records it is lit and a "● REC 01:23" chip after it counts the time; a channel played directly
 shows it dimmed, and hovering it says why it cannot record (a press asks anyway: the shell
 says why too). It sits up there because the bottom row has no room to spare for it in longer
-languages (the Stay live indicator's).
+languages.
 Kept buffers (2.6): a channel the user left and came back to has parts (`parts` in the state):
 each runs as long as its seconds on the bar, and between two of them, where nothing was kept,
 the line breaks for `GAP_PX`; a click there goes to the next part. Its times are the real
@@ -321,6 +327,9 @@ _AGAIN = (
     "more",
 )
 _REPEATS = ("back15", "fwd10", "fwd60", "slower", "faster", "prev_track", "next_track")
+# At a time-shifted channel's live edge these are dim and do nothing: nothing is ahead of live,
+# and stay-live's rate is no chosen speed.
+_INERT_AT_EDGE = ("fwd10", "fwd60", "slower", "speed", "faster")
 # The audio dock's (Plan 4): its buttons take clicks past their icons as the icon buttons do.
 _DOCK_BUTTONS = ("shuffle", "prev_track", "next_track", "repeat", "more", "level")
 # Its sizes are the approved mockup's px at its 920 px wide page (the audio screen's unit).
@@ -654,7 +663,6 @@ class Transport(Overlay):
         self._spans: tuple[Span, ...] = ()
         self._scale = ScaleState()  # what the bar spans: its own, a mirror's is the mirror's
         self._framed_at: Optional[float] = None  # the position the bar was last drawn for
-        self._edge = True
         self._edge_lag: float | None = None
         self._catching_up = False
         self._stalled = False  # the source stalled at the live edge: `WAITING` ...
@@ -679,7 +687,7 @@ class Transport(Overlay):
         # texts, the width and language): a tick laid the row out again 4 times a second.
         self._layout_cache: Optional[tuple[tuple, dict[str, QRectF]]] = None
         self._title_cache: Optional[tuple[tuple, _TitleRow]] = None
-        self._steady_cache: Optional[tuple[tuple, float]] = None
+        self._fitted = ("", "")  # the Stay live indicator's (name, text) as the layout fit it
         self._band_stale = False  # hidden, its controls changed: told as it shows
         self._look: Optional[tuple] = None  # the last tick's (`_tick_look`); None: hidden
         if parent is not None:
@@ -808,8 +816,8 @@ class Transport(Overlay):
         `ticks` are programme starts in timeline seconds with their labels; `spans` the guide's
         programmes in timeline seconds (kept for the bar's scales). An optional
         `target` key is the session's effective stay-live target (default: Normal), an optional
-        `stalled` key says the source stalled (the live-edge row reads "Waiting for the
-        channel…"), and `reconnecting` that a new connection is being opened ("Reconnecting…").
+        `stalled` key says the source stalled (at the live edge the indicator reads "Waiting for
+        the channel…"), and `reconnecting` that a new connection is being opened ("Reconnecting…").
         Optional `auto` and `adjusted` keys: Auto latency, and its target for the channel moved.
         Catch-up: `buffer_start`, where the buffer starts on a bar that reaches into the
         provider's archive; `archive`, the archive plays (the bar is its own).
@@ -821,7 +829,6 @@ class Transport(Overlay):
         self._ticks = [(float(t), str(label)) for t, label in ticks]
         self._spans = tuple(spans)
         live = tl.mode is Mode.LIVE
-        self._edge = live
         self._edge_lag = tl.shown
         self._auto = tl.adjusted if tl.auto else None
         self._stalled = live and tl.stalled
@@ -1292,40 +1299,42 @@ class Transport(Overlay):
         if self._timeshift:
             if not self._shows_bar():
                 return (_live_label(), self.indicator_text())
-            tl = self._timeline
-            assert tl is not None
+            left = self._left_text(self._frame())
+            if self._reads_indicator():
+                return (left, self.indicator_text())
             # i18n: under the time-shift bar, right: how far behind live it plays ("−00:38")
-            right = tr("{behind} behind live", behind=fmt_behind(self._shown_lag()))
-            frame = self._frame()
-            if frame.scale is not Scale.ALL:  # the bar's left end: its time (and programme)
-                left = self._clock_text(self._wall_of(frame.view.start))
-                if frame.scale is Scale.PROGRAMME and frame.programme is not None:
-                    left = f"{left} · {frame.programme.title}"
-                return (left, right)
-            if tl.archive:
-                archive_from = fmt_clock(self._wall_of(tl.start))
-                left = tr(
-                    "Archive from {time}",  # i18n: under the bar while the provider's archive plays
-                    time=archive_from,
-                )
-                return (left, right)
-            buffered = tl.start if tl.buffer_start is None else tl.buffer_start
-            buffer_from = fmt_clock(self._wall_of(buffered))
-            # i18n: under the time-shift bar, left: the oldest buffered time ("18:44")
-            return (tr("Buffer from {time}", time=buffer_from), right)
+            return (left, tr("{behind} behind live", behind=fmt_behind(self._shown_lag())))
         if self._live:
             return (_live_label(), "")
         shown = self._shown_ms()
         return (fmt_duration(shown), "-" + fmt_duration(max(0, self._length - shown)))
 
+    def _left_text(self, frame: Frame) -> str:
+        """The time-shift bar's left end as the text under it reads it for `frame`: its time (and
+        in the Programme scale the programme's name), All's where the buffer or archive starts."""
+        tl = self._timeline
+        assert tl is not None
+        if frame.scale is not Scale.ALL:
+            left = self._clock_text(self._wall_of(frame.view.start))
+            if frame.scale is Scale.PROGRAMME and frame.programme is not None:
+                left = f"{left} · {frame.programme.title}"
+            return left
+        if tl.archive:
+            archive_from = fmt_clock(self._wall_of(tl.start))
+            return tr(
+                "Archive from {time}",  # i18n: under the bar while the provider's archive plays
+                time=archive_from,
+            )
+        buffered = tl.start if tl.buffer_start is None else tl.buffer_start
+        buffer_from = fmt_clock(self._wall_of(buffered))
+        # i18n: under the time-shift bar, left: the oldest buffered time ("18:44")
+        return tr("Buffer from {time}", time=buffer_from)
+
     def indicator_text(self) -> str:
         """The Stay live indicator as it reads at this size ("" when it is not shown): with
         less room without "adjusted", then without its name."""
         box = self._layout().get("indicator") if self._timeshift else None
-        if box is None:
-            head, tail = self._indicator_parts()
-        else:
-            head, tail, _ = self._indicator_fit(ui_units(self.width()), box.width() + 0.01)
+        head, tail = self._indicator_parts() if box is None else self._fitted
         if not tail:
             return ""
         return f"{head} ● {tail}" if head else f"● {tail}"
@@ -1344,12 +1353,21 @@ class Transport(Overlay):
     def _shows_bar(self) -> bool:
         if not self._timeshift:
             return not self._live
-        # A drag keeps the bar even if the session catches up meanwhile.
-        return self._timeline is not None and (not self._edge or self._drag is not None)
+        return self._timeline is not None  # from the session's first state on, live or not
 
     def _behind(self) -> bool:
         tl = self._timeline
         return tl is not None and tl.mode is not Mode.LIVE
+
+    def _at_live_edge(self) -> bool:
+        """The bar's row at a time-shifted channel's live edge: LIVE in Go live's place, the
+        steps forward and the speed dim, the Stay live indicator under the bar."""
+        return self._timeshift and self._timeline is not None and not self._behind()
+
+    def _reads_indicator(self) -> bool:
+        """The times row's right text is the Stay live indicator (at the live edge; a drag
+        there reads where it would go)."""
+        return self._at_live_edge() and self._drag is None
 
     def _seekable(self) -> bool:
         if self._timeshift:
@@ -1388,13 +1406,18 @@ class Transport(Overlay):
         one (the choice is kept for when the chip shows again)."""
         tl = self._timeline
         assert tl is not None
-        frozen = self._frozen()
-        chip = any(name.startswith(_SCALE) for name in self._layout())
-        frame = self._scale.frame(
-            tl.start, tl.end, tl.position, self._spans, frozen=frozen, default=not chip
-        )
+        frame = self._framed(any(name.startswith(_SCALE) for name in self._layout()))
         self._framed_at = tl.position
         return frame
+
+    def _framed(self, chip: bool) -> Frame:
+        """What the bar spans with the scale chip (`chip`: the chosen scale) or without it (the
+        default one); the layout asks it too, before it has one to look at."""
+        tl = self._timeline
+        assert tl is not None
+        return self._scale.frame(
+            tl.start, tl.end, tl.position, self._spans, frozen=self._frozen(), default=not chip
+        )
 
     def _shown_lag(self) -> float:
         """How far behind now the shown position is: the time away too once there are parts
@@ -1456,7 +1479,7 @@ class Transport(Overlay):
 
     def _indicator_variants(self) -> list[tuple[str, str]]:
         """The indicator's (name, text), the whole first, then shorter ones for less room:
-        without "adjusted", then without the name (the LIVE badge beside it says live)."""
+        without "adjusted", then without the name (the LIVE badge says live)."""
         if self._edge_lag is None:
             return []
         # The mode that keeps a channel near its live point.
@@ -1505,19 +1528,26 @@ class Transport(Overlay):
             return ("", "", 0.0)
         fm = QFontMetricsF(self._indicator_font(un))
         for head, tail in variants:
-            width = self._indicator_bare(un, fm, head) + fm.horizontalAdvance(tail)
+            width = self._indicator_bare(un, head) + fm.horizontalAdvance(tail)
             if width <= room:
                 return (head, tail, width)
         head, tail = variants[-1]
-        if room >= self._indicator_bare(un, fm, head) + fm.horizontalAdvance("…"):
+        if room >= self._indicator_least(un):
             return (head, tail, room)
         return (head, tail, 0.0)
 
-    @staticmethod
-    def _indicator_bare(un: Units, fm: QFontMetricsF, head: str) -> float:
-        """The indicator's width without its text: the pads, the name and the dot."""
-        named = fm.horizontalAdvance(head) + un.px(0.6) if head else 0.0
-        return 2 * un.px(1.1) + named + un.px(0.8) + un.px(0.6)
+    @classmethod
+    def _indicator_bare(cls, un: Units, head: str) -> float:
+        """The indicator's width without its text: the name (in its own weight) and the dot."""
+        named = QFontMetricsF(cls._indicator_head_font(un)).horizontalAdvance(head) if head else 0.0
+        return (named + un.px(0.6) if head else 0.0) + un.px(0.8) + un.px(0.6)
+
+    @classmethod
+    def _indicator_least(cls, un: Units) -> float:
+        """The indicator at its shortest: the dot and "…" (its text cut, without the name)."""
+        return cls._indicator_bare(un, "") + QFontMetricsF(
+            cls._indicator_font(un)
+        ).horizontalAdvance("…")
 
     # ---- geometry -----------------------------------------------------------------------------
 
@@ -1567,8 +1597,19 @@ class Transport(Overlay):
     def _times_font(un: Units) -> QFont:
         return un.font(1.25)
 
+    @classmethod
+    def _indicator_font(cls, un: Units) -> QFont:
+        """The Stay live indicator's text: the times row's (it is that row's right text)."""
+        return cls._times_font(un)
+
     @staticmethod
-    def _indicator_font(un: Units) -> QFont:
+    def _indicator_head_font(un: Units) -> QFont:
+        """Its name: as large, in the weight it had on its own pill."""
+        return un.font(1.25, QFont.Weight.DemiBold)
+
+    @staticmethod
+    def _rec_font(un: Units) -> QFont:
+        """The title row's REC chip."""
         return un.font(1.1, QFont.Weight.DemiBold)
 
     @staticmethod
@@ -1593,7 +1634,7 @@ class Transport(Overlay):
         room = right - left - clock_w - un.px(4)
         rec_w = 0.0
         if text:
-            fm = QFontMetricsF(self._indicator_font(un))
+            fm = QFontMetricsF(self._rec_font(un))
             rec_w = 2 * un.px(1.0) + un.px(0.8) + un.px(0.6) + fm.horizontalAdvance(text)
         if self._live:
             # The star, the record button and the REC chip keep their room: the name gives way.
@@ -1628,14 +1669,14 @@ class Transport(Overlay):
     def _layout_key(self) -> tuple:
         """What the controls' rects depend on: the size, the language, the mode, the row that
         shows and what it holds, the right-hand buttons, and at a time-shifted channel's live
-        edge the Stay live indicator's text. The audio dock's: the size and how many digits
-        its times have."""
+        edge the Stay live indicator's text (and, without the scale chip, the text left of it).
+        The audio dock's: the size and how many digits its times have."""
         size = (self.width(), self.height())
         if self._audio:
             return (size, tuple(re.sub(r"\d", "0", text) for text in self.texts()))
         bar = self._shows_bar()
         indicator: tuple = ()
-        if self._timeshift and not bar:
+        if self._at_live_edge():
             indicator = (
                 self._edge_lag,
                 self._stalled,
@@ -1644,6 +1685,7 @@ class Transport(Overlay):
                 self._auto,
                 self._catching_up,
                 self._rate,
+                self._indicator_left(),
             )
         return (
             size,
@@ -1723,14 +1765,56 @@ class Transport(Overlay):
         return max(row.name_rect.bottom(), row.clock_rect.bottom(), self.badge_rect().bottom())
 
     def _layout_now(self) -> dict[str, QRectF]:
-        """The controls' rects; in a row too crowded for them (a small window, a longer
-        language, every button of the multiview and the second channel), the icons sit closer
-        before a text gives way: the multiview's chips, the Stay live indicator or the speed
-        chip's − and +. A time-shifted channel spaces them for both its rows, the live edge's
-        and the bar's (2.8.12): the icons keep their places when the bar comes or goes. The
-        audio dock lays out its own (`_dock_layout`)."""
+        """The controls' rects (`_spaced`), and at a time-shifted channel's live edge the Stay
+        live indicator in the times row (`_put_indicator`). The audio dock lays out its own
+        (`_dock_layout`)."""
         if self._audio:
             return self._dock_layout()
+        rects = self._spaced()
+        if self._at_live_edge():
+            self._put_indicator(rects)
+        return rects
+
+    def _indicator_left(self) -> Optional[str]:
+        """The text the Stay live indicator's room is measured from while the row laid out
+        last had no scale chip (None with one: the chip bounds it): the bar's left end as the
+        default scale draws it, its digits as 0s (it keeps the room of its widest reading, so
+        the indicator holds still as the clock turns: as the audio dock's times)."""
+        cached = self._layout_cache
+        if cached is not None and any(name.startswith(_SCALE) for name in cached[1]):
+            return None
+        return re.sub(r"\d", "0", self._left_text(self._framed(False)))
+
+    def _put_indicator(self, rects: dict[str, QRectF]) -> None:
+        """The Stay live indicator as the times row's right text, at its right end: after the
+        scale chip (1u from it), else after the text at the row's left (1.5u from it, measured
+        as `_indicator_left` keys it). With less room it leaves out "adjusted", then its name,
+        then its text is cut short, or it is left out (`_indicator_fit`); where even its
+        shortest cut cannot follow the chip, the chip is left out instead (the indicator says
+        whether live is healthy)."""
+        un = ui_units(self.width())
+        times = rects["times"]
+        pill = self._scale_pill(rects)
+        room = times.right() - pill.right() - un.px(1.0) if pill is not None else 0.0
+        if pill is not None and room < self._indicator_least(un):
+            for name in [name for name in rects if name.startswith(_SCALE)]:
+                del rects[name]
+            pill = None
+        if pill is None:
+            left = re.sub(r"\d", "0", self._left_text(self._framed(False)))
+            room = times.width() - QFontMetricsF(self._times_font(un)).horizontalAdvance(left)
+            room -= un.px(1.5)
+        head, tail, width = self._indicator_fit(un, room)
+        self._fitted = (head, tail)
+        if width > 0:
+            rects["indicator"] = QRectF(times.right() - width, times.y(), width, times.height())
+
+    def _spaced(self) -> dict[str, QRectF]:
+        """The controls' rects; in a row too crowded for them (a small window, a longer
+        language, every button of the multiview and the second channel), the icons sit closer
+        before a text gives way: the multiview's chips or the speed chip's − and +. A
+        time-shifted channel spaces them for both its rows, the one before its first state and
+        the bar's (2.8.12): the icons keep their places when the bar comes."""
         rows: tuple[Optional[bool], ...] = (False, True) if self._timeshift else (None,)
         if all(self._fits(_ICON_GAP_U, True, row) for row in rows):
             return self._layout_at(_ICON_GAP_U)[0]
@@ -1754,49 +1838,13 @@ class Transport(Overlay):
         return not (crowded or self._grid_chips_short(rects) or self._squeezed(rects, row))
 
     def _squeezed(self, rects: dict[str, QRectF], row: Optional[bool] = None) -> bool:
-        """The Stay live indicator has no room for its settled text (`_steady_width`), or the
-        speed chip went without its − and + (or altogether, under the bar: 2.8, the ⚙ gives
-        way). 2.8.2: the settled text, not the one shown, so the icons keep their places while
-        "Reconnecting…", "adjusted" or a rate come and go: the text gives way instead. `row`:
-        the bar's (True) or the live edge's (False) whichever shows now, as `_layout_at`."""
+        """The speed chip went without its − and + (or altogether, under the bar: 2.8, the ⚙
+        gives way). `row`: the bar's (True) or the one before a time-shifted channel's first
+        state (False), whichever shows now, as `_layout_at`. The Stay live indicator takes no
+        room from the icons: it is the times row's (2.8.2: they kept their places while
+        "Reconnecting…", "adjusted" or a rate came and went; under the bar nothing else moves)."""
         bar = self._shows_bar() if row is None else row
-        if ("speed" in rects or bar) and "slower" not in rects:
-            return True
-        if not self._timeshift or bar:
-            return False
-        if self._edge_lag is None and (row is None or self._timeline is None):
-            return False  # no indicator (yet): nothing to make room for
-        un = ui_units(self.width())
-        live, back = rects.get("live"), rects.get("back15")
-        if live is None or back is None:
-            return True
-        room = live.x() - un.px(0.8) - (back.right() + un.px(1.5))  # between ◀15 and LIVE
-        return room < self._steady_width(un) - 0.5
-
-    def _steady_width(self, un: Units) -> float:
-        """The indicator's width for its busiest text, whatever it reads now: its name with a
-        two-digit lag (and "adjusted", under Auto) and the wider of its rates, or a stall's
-        text: the icons' spacing then depends on the width and the language alone (2.12: kept
-        for them)."""
-        key = (un.width, un.u, i18n.language(), self._auto is not None)
-        if self._steady_cache is not None and self._steady_cache[0] == key:
-            return self._steady_cache[1]
-        fm = QFontMetricsF(self._indicator_font(un))
-        seconds = i18n.decimal("88.8")
-        if self._auto is not None:
-            lag = tr("≈ {seconds} s behind", seconds=seconds) + " · " + tr("adjusted")
-        else:
-            lag = tr("≈ {seconds} s behind source", seconds=seconds)
-        rates = (
-            tr("adding buffer {rate}×", rate=i18n.decimal("0.95")),
-            tr("catching up {rate}×", rate=i18n.decimal("1.05")),
-        )
-        busiest = lag + " · " + max(rates, key=fm.horizontalAdvance)
-        tails = (busiest, translate(RECONNECTING), translate(WAITING), translate(CAPTIONS_WAIT))
-        head = tr("Stay live")
-        width = self._indicator_bare(un, fm, head) + max(fm.horizontalAdvance(t) for t in tails)
-        self._steady_cache = (key, width)
-        return width
+        return ("speed" in rects or bar) and "slower" not in rects
 
     def _grid_chips_short(self, rects: dict[str, QRectF]) -> bool:
         """While the grid shows: its layout chip went without its name, or left out, or
@@ -1821,8 +1869,8 @@ class Transport(Overlay):
         """The rects with `icon_gap` (u) between the icons (without the ⚙ unless `extras`), and
         whether the chips at their left (LIVE, Go live, ‹ Library) run into the buttons at the
         row's left. `row`: the bar's row (True, with Go live on a time-shifted channel) or the
-        live edge's (False) whichever shows now; None: the one that shows. `library`: live TV's
-        Library button (2.11.2) is laid out."""
+        one before a time-shifted channel's first state (False), whichever shows now; None:
+        the one that shows. `library`: live TV's Library button (2.11.2) is laid out."""
         un = ui_units(self.width())
         left, right = un.px(3), self.width() - un.px(3)
         bottom = self.height() - un.px(3)
@@ -1852,7 +1900,7 @@ class Transport(Overlay):
         skip = icon + un.px(1.6)
         if not bar:
             put("play", big, un.px(0.6))
-            if self._timeshift:  # at the live edge: ← goes back into the buffer
+            if self._timeshift:  # before the first state: ← goes back into the buffer
                 put("stop", skip, un.px(0.6))
                 put("back15", skip, un.px(1.5))
             else:
@@ -1862,26 +1910,15 @@ class Transport(Overlay):
             if self._failed:  # nothing plays: no LIVE badge (2.8.12)
                 x = self._put_right(rects, un, buttons, cy, left_end, icon_gap)
                 return rects, x < left_end
-            # As wide as its word in a longer language ("EN VIVO"), never narrower than LIVE's.
-            badge = QFontMetricsF(self._live_font(un)).horizontalAdvance(_live_label())
-            pill_w = max(float(un.px(5.2)), badge + un.px(1.6))
+            pill_w = self._badge_width(un)
             floor = left_end + pill_w + un.px(0.4)  # the LIVE badge keeps its room
             x = self._put_right(rects, un, buttons, cy, floor, icon_gap)
             rects["live"] = QRectF(x - pill_w - un.px(0.4), cy - un.px(1.1), pill_w, un.px(2.2))
             crowded = rects["live"].left() < left_end
-            if self._timeshift and self._edge_lag is not None:
-                right_edge = rects["live"].x() - un.px(0.8)
-                # Less room drops "adjusted", then the name, then cuts the text (painted
-                # elided), else leaves the indicator out.
-                width = self._indicator_fit(un, right_edge - left_end)[2]
-                if width > 0:
-                    rects["indicator"] = QRectF(
-                        right_edge - width, cy - un.px(1.1), width, un.px(2.2)
-                    )
         else:
-            # Play first, as at the live edge (2.8.12): it keeps its place when the bar comes
-            # or goes, ⏮ takes ■'s and ◀15 keeps its own; the steps forward lie where the
-            # live edge shows only its indicator, ■ after them.
+            # Play first, as before a time-shifted channel's first state (2.8.12): it keeps its
+            # place when the bar comes, ⏮ takes ■'s and ◀15 keeps its own; the steps forward
+            # follow, ■ after them.
             put("play", big, un.px(0.6))
             if shifted:
                 put("start", skip, un.px(0.6))
@@ -1893,15 +1930,18 @@ class Transport(Overlay):
             put("stop", skip, un.px(1.0))
             speed_x = x  # the chip goes in once the right side has taken its room
             side = self._side_chip(un, None if row is None else shifted)
-            room = speed_x + (side[1] if side is not None else 0.0) + un.px(0.8)
+            chip_w = side[1] if side is not None else 0.0
+            if shifted:  # LIVE at the edge, Go live behind it: the wider one's room either way
+                chip_w = max(self._go_live_width(un), self._badge_width(un))
+            room = speed_x + chip_w + un.px(0.8)
             buttons = self._right_buttons(extras=extras, library=library)
             x = self._put_right(rects, un, buttons, cy, room, icon_gap)
             if side is not None:
                 h = self._chip_h(un)
                 rects[side[0]] = QRectF(x - side[1], cy - h / 2, side[1], h)
-            chips = [rects[n].left() - un.px(0.8) for n in ("golive", "library") if n in rects]
-            crowded = min(chips, default=x) < speed_x
-            rects.update(self._speed_rects(un, speed_x, cy, min(chips, default=x)))
+            end = x - chip_w - un.px(0.8) if side is not None else x  # where the speed ends
+            crowded = end < speed_x
+            rects.update(self._speed_rects(un, speed_x, cy, end))
         return rects, crowded
 
     # ---- the audio dock -----------------------------------------------------------------------
@@ -1975,16 +2015,28 @@ class Transport(Overlay):
         return QRect(0, top, self.width(), max(0, self.height() - top))
 
     def _side_chip(self, un: Units, behind: Optional[bool] = None) -> Optional[tuple[str, float]]:
-        """The chip left of the right-hand buttons under the bar, and its width: Go live while
-        a time-shifted channel plays behind live (`behind`: as if it did, or not), ‹ Library
-        for a title from the Library."""
-        fm = QFontMetricsF(self._chip_font(un))
-        if self._timeshift and (self._behind() if behind is None else behind):
-            label = _go_live_label()
-            return "golive", 2 * un.px(1.0) + un.px(0.7) + un.px(0.5) + fm.horizontalAdvance(label)
+        """The chip left of the right-hand buttons under the bar, and its width: on a
+        time-shifted channel Go live while it plays behind live (`behind`: as if it did, or
+        not), else the LIVE badge in its place; ‹ Library for a title from the Library."""
+        if self._timeshift:
+            if self._behind() if behind is None else behind:
+                return "golive", self._go_live_width(un)
+            return "live", self._badge_width(un)
         if self._library and not self._live:
+            fm = QFontMetricsF(self._chip_font(un))
             return "library", 2 * un.px(1.0) + fm.horizontalAdvance(translate(LIBRARY_LABEL))
         return None
+
+    def _go_live_width(self, un: Units) -> float:
+        """The Go live chip's: its pads, the dot and the label."""
+        label = QFontMetricsF(self._chip_font(un)).horizontalAdvance(_go_live_label())
+        return 2 * un.px(1.0) + un.px(0.7) + un.px(0.5) + label
+
+    def _badge_width(self, un: Units) -> float:
+        """The LIVE badge's: as wide as its word in a longer language ("EN VIVO"), never
+        narrower than LIVE's."""
+        badge = QFontMetricsF(self._live_font(un)).horizontalAdvance(_live_label())
+        return max(float(un.px(5.2)), badge + un.px(1.6))
 
     @staticmethod
     def _scale_font(un: Units, on: bool = True) -> QFont:
@@ -2412,7 +2464,7 @@ class Transport(Overlay):
         x = chip.x() + un.px(1.0)
         fill_round(p, QRectF(x, chip.center().y() - d / 2, d, d), qcolor(PALETTE.live), d / 2)
         x += d + un.px(0.6)
-        p.setFont(self._indicator_font(un))
+        p.setFont(self._rec_font(un))
         p.setPen(qcolor(PALETTE.text))
         p.drawText(
             QRectF(x, chip.y(), chip.right() - x, chip.height()), Qt.AlignVCenter, self.rec_text()
@@ -2525,8 +2577,11 @@ class Transport(Overlay):
 
     def _paint_times(self, p: QPainter, un: Units, rects: dict[str, QRectF]) -> None:
         """The texts under the bar, at its ends; with the scale chip between them each ends
-        1u short of it, cut short where it would not."""
+        1u short of it, cut short where it would not. At the live edge the right one is the
+        Stay live indicator, painted on its own."""
         first, second = self.texts()
+        if self._reads_indicator():
+            second = ""  # the Stay live indicator (`_paint_indicator`)
         p.setFont(self._times_font(un))
         p.setPen(qcolor(PALETTE.text, 0.8))
         times = rects["times"]
@@ -2545,7 +2600,17 @@ class Transport(Overlay):
                 shown = fm.elidedText(text, Qt.ElideRight, box.width())
                 p.drawText(box, Qt.AlignVCenter | align, shown)
 
-    def _paint_skips(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
+    def _paint_skips(
+        self,
+        p: QPainter,
+        un: Units,
+        rects: dict[str, QRectF],
+        text: QColor,
+        dim: tuple[str, ...] = (),
+    ) -> None:
+        """The step buttons; those in `dim` as the dock's inert buttons are."""
+        inert = QColor(text)
+        inert.setAlphaF(text.alphaF() * _DOCK_INERT_ALPHA)
         for name, icon, side in (
             ("start", "prev", un.px(2.4)),
             ("back15", "back15", un.px(3.0)),
@@ -2561,7 +2626,7 @@ class Transport(Overlay):
                 p,
                 icon,
                 QRectF(r.center().x() - side / 2, r.center().y() - side / 2, side, side),
-                text,
+                inert if name in dim else text,
             )
 
     def _paint_speed(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
@@ -2629,10 +2694,19 @@ class Transport(Overlay):
         self._paint_knob(p, un, kc)
         self._paint_bubble(p, un, seek, kc)
         self._paint_times(p, un, rects)
-        self._paint_skips(p, un, rects, text)
+        box = rects.get("indicator")
+        if box is not None and self._reads_indicator():
+            self._paint_indicator(p, un, box)
+        edge = self._at_live_edge()  # nothing ahead of live, no chosen speed: dim
+        self._paint_skips(p, un, rects, text, dim=("fwd10", "fwd60") if edge else ())
         dark = qcolor(PALETTE.canvas)
         self._paint_play(p, rects["play"], dark)
+        p.save()
+        if edge:
+            p.setOpacity(_DOCK_INERT_ALPHA)
         self._paint_speed(p, un, rects, text)
+        p.restore()
+        self._paint_badge(p, un, rects)
         chip = rects.get("golive")
         if chip is not None:
             fill_round(p, chip, qcolor(PALETTE.accent), chip.height() / 2)
@@ -2779,7 +2853,11 @@ class Transport(Overlay):
 
     def _paint_live(self, p: QPainter, un: Units, rects: dict[str, QRectF], text: QColor) -> None:
         self._paint_play(p, rects["play"], qcolor(PALETTE.canvas))
-        self._paint_skips(p, un, rects, text)  # ◀15 at a time-shifted channel's live edge
+        self._paint_skips(p, un, rects, text)  # ◀15 before a time-shifted channel's first state
+        self._paint_badge(p, un, rects)
+
+    def _paint_badge(self, p: QPainter, un: Units, rects: dict[str, QRectF]) -> None:
+        """The red LIVE badge (it only says: not a button)."""
         pill = rects.get("live")
         if pill is None:
             return  # a channel that failed to open: nothing is live
@@ -2787,20 +2865,19 @@ class Transport(Overlay):
         p.setFont(self._live_font(un))
         p.setPen(qcolor("#ffffff"))
         p.drawText(pill, Qt.AlignCenter, _live_label())
-        box = rects.get("indicator")
-        if box is None:
-            return
-        fill_round(p, box, qcolor(PALETTE.panel), box.height() / 2)
-        head, tail, _ = self._indicator_fit(un, box.width() + 0.01)  # as laid out
-        p.setFont(self._indicator_font(un))
-        p.setPen(text)
-        fm = QFontMetricsF(p.font())  # as the layout measured it: whole pixels cut the tail
-        x = box.x() + un.px(1.1)
+
+    def _paint_indicator(self, p: QPainter, un: Units, box: QRectF) -> None:
+        """The Stay live indicator as the times row's right text, in its look: its name, a dot
+        (green only at 1x: amber while stay-live steers the rate either way, the source stalls
+        or the captions wait), then its text, cut short to the room laid out."""
+        head, tail = self._fitted  # as laid out
+        p.setPen(qcolor(PALETTE.text, 0.8))
+        x = box.x()
         if head:
+            p.setFont(self._indicator_head_font(un))
             p.drawText(QRectF(x, box.y(), box.right() - x, box.height()), Qt.AlignVCenter, head)
-            x += fm.horizontalAdvance(head) + un.px(0.6)
+            x += QFontMetricsF(p.font()).horizontalAdvance(head) + un.px(0.6)
         d = un.px(0.8)
-        # Green only at 1x: amber while stay-live steers the rate (either way) or reconnecting.
         dot = qcolor(
             PALETTE.warn
             if self._catching_up or self._stalled or self._captions_wait
@@ -2808,8 +2885,10 @@ class Transport(Overlay):
         )
         fill_round(p, QRectF(x, box.center().y() - d / 2, d, d), dot, d / 2)
         x += d + un.px(0.6)
-        tail = fm.elidedText(tail, Qt.ElideRight, max(0.0, box.right() - un.px(1.1) - x + 0.5))
-        p.drawText(QRectF(x, box.y(), box.right() - x, box.height()), Qt.AlignVCenter, tail)
+        p.setFont(self._indicator_font(un))
+        fm = QFontMetricsF(p.font())  # as the layout measured it: whole pixels cut the tail
+        tail = fm.elidedText(tail, Qt.ElideRight, max(0.0, box.right() - x + 0.5))
+        p.drawText(QRectF(x, box.y(), box.right() - x + 1, box.height()), Qt.AlignVCenter, tail)
 
     # ---- input --------------------------------------------------------------------------------
 
@@ -2978,7 +3057,7 @@ class Transport(Overlay):
 
     def changeEvent(self, event: QEvent) -> None:
         if event.type() == QEvent.Type.FontChange:  # (the application's font: measured anew)
-            self._layout_cache = self._title_cache = self._steady_cache = None
+            self._layout_cache = self._title_cache = None
         super().changeEvent(event)
 
     def _end_drag(self) -> None:
@@ -3032,6 +3111,8 @@ class Transport(Overlay):
             if not hit.contains(pos):
                 continue
             rect = rects[name]
+            if name in _INERT_AT_EDGE and self._at_live_edge():
+                return  # dim: nothing is ahead of live, and stay-live chooses no speed
             if name == "play":
                 self.playPauseRequested.emit()
             elif name == "stop":
@@ -3109,10 +3190,11 @@ class Transport(Overlay):
 
     def speed_steps(self) -> bool:
         """What plays has a chosen speed: the bar's row, whose speed chip has its − and +
-        where they fit (a film, a channel behind live); not the live edge, live TV without
-        time-shift or the audio dock. Whatever the width: in a row too small for − and +
-        (the mini player's) [ and ] still step it, and the chip reads it where it shows."""
-        return not self._audio and self._shows_bar()
+        where they fit (a film, a channel behind live); not the live edge (its chip is dim),
+        live TV without time-shift or the audio dock. Whatever the width: in a row too small
+        for − and + (the mini player's) [ and ] still step it, and the chip reads it where it
+        shows."""
+        return not self._audio and self._shows_bar() and not self._at_live_edge()
 
     def step_speed(self, step: int, control: str = "") -> bool:
         """The speed chip's − (`step` -1) or + (1), clicked or [ and ] pressed: the next of
@@ -3194,7 +3276,6 @@ class Transport(Overlay):
         self._spans = ()
         self._scale.reset()  # another channel starts at the default scale
         self._framed_at = None
-        self._edge = True
         self._edge_lag = None
         self._auto = None
         self._catching_up = False

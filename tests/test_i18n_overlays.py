@@ -11,6 +11,7 @@ paints with the family most of them are (DejaVu Sans), to see CI's widths on ano
 from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
+import re
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -65,14 +66,15 @@ def indicator_variants(t) -> list[str]:
 def designed_indicator(t) -> str | None:
     """What the indicator must read in its room, measured with the font in use: the first
     reading that fits whole (all, then without "adjusted", then without the name), else None
-    (it is cut). The room is the one the player bar's layout gives it."""
+    (it is cut). The room is the one the player bar's layout gives it: the times row under the
+    bar, after the text at its left (its widest reading) and its gap (no scale chip here)."""
     un = Units(t.width())
     rects = t._layout()
-    left_end = rects["back15"].right() + un.px(1.5)  # ◀15 and its gap, at the live edge
-    room = rects["live"].left() - un.px(0.8) - left_end
+    left = QFontMetricsF(t._times_font(un)).horizontalAdvance(re.sub(r"\d", "0", t.texts()[0]))
+    room = rects["times"].width() - left - un.px(1.5)
     fm = QFontMetricsF(t._indicator_font(un))
     for (head, tail), reading in zip(t._indicator_variants(), indicator_variants(t)):
-        if t._indicator_bare(un, fm, head) + fm.horizontalAdvance(tail) <= room:
+        if t._indicator_bare(un, head) + fm.horizontalAdvance(tail) <= room:
             return reading
     return None
 
@@ -137,7 +139,7 @@ class LanguageLayoutChecks:
         box = t._layout()["indicator"]
         head, tail, _width = t._indicator_fit(Units(1280), box.width() + 0.01)
         fm = QFontMetricsF(t._indicator_font(Units(1280)))
-        bare = t._indicator_bare(Units(1280), fm, head)
+        bare = t._indicator_bare(Units(1280), head)
         self.assertGreaterEqual(box.width() + 0.01, bare + fm.horizontalAdvance(tail))
 
 
