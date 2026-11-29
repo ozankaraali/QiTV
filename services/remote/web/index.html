@@ -126,6 +126,8 @@
     <div class="trio">
       <button type="button" class="round" data-key="back"><span class="b"><svg><use href="#i-back"/></svg></span><span data-t="back">Back</span></button>
       <button type="button" class="round" id="searchButton"><span class="b"><svg><use href="#i-search"/></svg></span><span data-t="search">Search</span></button>
+      <!-- 2.16: Stop on the remote itself (More had it): nothing plays on the TV, nothing streams -->
+      <button type="button" class="round" data-key="stop"><span class="b"><svg><use href="#i-stop"/></svg></span><span data-t="stop">Stop</span></button>
       <button type="button" class="round" id="moreButton"><span class="b"><svg><use href="#i-more"/></svg></span><span data-t="more">More</span></button>
     </div>
     <div class="cluster">
@@ -254,7 +256,6 @@
     <button type="button" id="castTo"><svg><use href="#i-cast"/></svg><span data-t="cast_to">Cast to a TV</span></button>
     <!-- 2.15: QiTV's Open Link card on the TV, its field typed into from here (a QiTV whose hello says "link") -->
     <button type="button" id="openLink" hidden><svg><use href="#i-link"/></svg><span data-t="open_link">Open a link</span></button>
-    <button type="button" class="stop" data-key="stop"><svg><use href="#i-stop"/></svg><span data-t="stop">Stop</span></button>
     <!-- 2.16: QiTV quits, as its own Quit, once the page asked (a QiTV whose hello says "quit") -->
     <button type="button" class="stop quit" id="quitApp" hidden><svg><use href="#i-power"/></svg><span data-t="quit_qitv">Quit QiTV</span></button>
   </div>

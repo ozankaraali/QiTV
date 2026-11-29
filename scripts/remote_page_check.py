@@ -1854,16 +1854,65 @@ def scenario_more_numpad(rig: Rig) -> None:
 
 
 def scenario_stop(rig: Rig) -> None:
-    """2.6: More's Stop: nothing plays on the TV, nothing streams (as X and ■ there)."""
+    """2.6: Stop: nothing plays on the TV, nothing streams (as X and ■ there); 2.16: on the
+    remote itself, between Search and More (More no longer has it)."""
     paired_sid(rig)
-    rig.page.click("#moreButton")
-    rig.page.wait_for_selector("#moreSheet:not([hidden])")
-    stop = rig.page.locator("#moreSheet [data-key=stop]")
-    assert stop.inner_text().strip() == "Stop", stop.inner_text()
-    rig.shot("more-stop")
+    stop = rig.page.locator(".trio [data-key=stop]")
+    assert stop.is_visible() and stop.inner_text().strip() == "Stop", stop.inner_text()
+    keys = rig.page.evaluate(
+        "[...document.querySelectorAll('.trio > button')].map((b) => b.dataset.key || b.id)"
+    )
+    assert keys == ["back", "searchButton", "stop", "moreButton"], keys
     mark = rig.events.mark()
     stop.click()
     rig.events.wait(Press, where=lambda e: e.button == "stop" and not e.down, after=mark)
+    rig.page.click("#moreButton")
+    rig.page.wait_for_selector("#moreSheet:not([hidden])")
+    assert rig.page.locator("#moreSheet [data-key=stop]").count() == 0, "a second Stop in More"
+
+
+TRIO_LAYOUT = """() => {
+  const all = (s) => [...document.querySelectorAll(s)];
+  const keys = all('.trio > .round').map((b) => b.getBoundingClientRect());
+  const rings = all('.trio .round .b').map((b) => b.getBoundingClientRect());
+  const words = all('.trio .round > span:last-child');
+  const tall = (w) => w.getBoundingClientRect().height > 1.8 * parseFloat(getComputedStyle(w).fontSize);
+  return {
+    keys: keys.length,
+    touching: keys.slice(1).filter((b, i) => b.left < keys[i].right + 2).length,
+    out: keys.filter((b) => b.left < 0 || b.right > innerWidth).length,
+    smallest: Math.min(...rings.map((r) => Math.min(r.width, r.height))),
+    wrapped: words.filter((w) => tall(w) || w.scrollWidth > w.clientWidth + 1).length,
+  };
+}"""
+
+
+def scenario_pad_stop(rig: Rig) -> None:
+    """2.16: the remote's four keys under the pad (Back, Search, Stop, More) on 320, 375 and 430
+    px phones, with Resume and REC shown, in English and in the longest words (Greek): none off
+    the screen, none touching another, each a finger's size, each word on one line."""
+    from services import i18n
+
+    for language in ("", "el"):
+        i18n.set_language(language or None)
+        try:
+            sid = paired_sid(rig)
+        finally:
+            i18n.set_language(None)
+        since = int(time.time()) - 60
+        rec = [{"id": "b1", "name": "Quayside", "since": since}]
+        rig.hub.send(sid, {**STATE, "back": "20:10", "rec": rec})
+        rig.page.locator("#recLine").wait_for()
+        for width, height in ((320, 568), (375, 667), (430, 932)):
+            rig.page.set_viewport_size({"width": width, "height": height})
+            rig.page.wait_for_timeout(200)
+            rig.shot(f"pad-{language or 'en'}-{width}x{height}")
+            fit = rig.page.evaluate(SMALL_LAYOUT)
+            assert fit == {"out": [], "okFits": True}, (language, width, fit)
+            trio = rig.page.evaluate(TRIO_LAYOUT)
+            assert trio["keys"] == 4 and trio["touching"] == 0 and trio["out"] == 0, trio
+            assert trio["smallest"] >= 40 and trio["wrapped"] == 0, (language, width, trio)
+        rig.page.set_viewport_size({"width": 390, "height": 844})
 
 
 def scenario_pip_close(rig: Rig) -> None:
@@ -2663,9 +2712,9 @@ def scenario_open_link(rig: Rig) -> None:
     rig.page.click("#moreButton")
     rig.page.wait_for_selector("#moreSheet:not([hidden])")
     assert rig.page.locator("#openLink").is_visible(), "no Open a link"
-    stop = rig.page.locator("#moreSheet [data-key=stop]").bounding_box()
+    last = rig.page.locator("#quitApp").bounding_box()  # 2.16: Quit QiTV's, Stop's before
     acts = rig.page.locator("#moreSheet .acts").bounding_box()
-    assert stop and acts and stop["width"] > acts["width"] * 0.9, "Stop is no row of its own"
+    assert last and acts and last["width"] > acts["width"] * 0.9, "no last row of its own"
     rig.shot("more")
     mark = rig.events.mark()
     rig.page.click("#openLink")
@@ -2833,6 +2882,7 @@ SCENARIOS.update(
         "back-to": scenario_back_to,
         "ask": scenario_ask,
         "stop": scenario_stop,
+        "pad-stop": scenario_pad_stop,  # 2.16
         "rec-line": scenario_rec_line,
         "guide-tune": scenario_guide_tune,
         "channel-list": scenario_channel_list,

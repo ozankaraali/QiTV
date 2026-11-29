@@ -188,8 +188,11 @@ body[data-shown="remote"][data-watching] .top .lister { display: none; } /* watc
 .touchpad.pressed { background: linear-gradient(180deg, #222c38, #141b23); }
 .pad.touch .wedge, .pad.touch .ok { visibility: hidden; }
 
-.trio { display: flex; justify-content: space-between; padding: 0 22px; }
-.round { display: flex; flex-direction: column; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+/* Back, Search, Stop (2.16) and More: Back and More over the rockers, each word under its key
+   (a narrow phone's long words get the edges' room). */
+.trio { display: flex; justify-content: space-between; gap: 6px; padding: 0 22px; }
+@media (max-width: 359px) { .trio { padding: 0 10px; } }
+.round { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 56px; font-size: 12px; text-align: center; color: var(--muted); }
 .round .b { width: 56px; height: 56px; border-radius: 50%; display: grid; place-items: center; color: var(--text); background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); }
 .round.pressed .b { background: var(--accent-fill); color: var(--accent); }
 
@@ -384,9 +387,9 @@ body.sheet-open .remote, body.sheet-open .rows, body.sheet-open .chips { overflo
 .acts button.pressed { background: var(--accent-fill); }
 .acts button.on { color: var(--text); box-shadow: inset 0 0 0 1.5px var(--accent); }
 .acts button.on svg { color: var(--accent); }
-/* 2.15: Stop on a row of its own under More's keys, so their grid stays whole. */
+/* A row of its own under More's keys, so their grid stays whole (2.15: Stop's; 2.16: Quit
+   QiTV's, in the menus' destructive red, Stop being on the remote itself). */
 .acts .stop { grid-column: 1 / -1; height: 52px; flex-direction: row; gap: 10px; font-size: 15px; }
-/* 2.16: Quit QiTV, the last row: in the menus' destructive red */
 .acts .quit, .acts .quit svg { color: #ff7a6e; }
 /* 2.15: the top line's keyboard: a text box on the TV takes typing (the sheet closed). It sits
    before the line's other buttons at its right end. */
