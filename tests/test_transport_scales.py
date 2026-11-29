@@ -1,6 +1,7 @@
 """The seek bar's scales on the player controls: the programme, the last 3 hours or all of it,
 picked on the chip under the bar or with Z."""
 
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
@@ -9,15 +10,16 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QFontMetricsF, QPainter
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFontMetricsF, QImage, QMouseEvent, QPainter, QRegion
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 from test_transport_timeshift import NOW, timeline
+from timer_fixtures import elapse
 
 from ui.overlays.painting import ui_units
 from ui.overlays.seek_scale import Scale, Span
-from ui.overlays.transport import GAP_PX, Transport
+from ui.overlays.transport import GAP_PX, PICTURE_REST_MS, HoverCard, Transport
 from ui.theme import PALETTE
 
 DAY = 86_400.0  # a channel's 24 h server window, its live edge at DAY (19:42)
@@ -42,6 +44,60 @@ def day(**changes):
 def at_live(**changes):
     """The same day at its live edge (stay-live's LIVE mode, a second behind)."""
     return day(position=DAY - 1.0, lag=1.0, mode="live", **changes)
+
+
+# The hover card: QiTV's own buffer the last 2 h, the channel's server window before it, and an
+# hour behind live the start of a programme that runs on past live (18:42 to 20:12).
+WILD = Span(DAY - 3_600.0, DAY + 1_800.0, "Wild Coasts")
+OWN = DAY - 7_200.0  # where QiTV's own buffer starts (17:42)
+CARD_FRAME = (14.6, 8.2, 0.5)  # the picture's width and height, the card's padding (u)
+
+
+def hover(t, point):
+    """The pointer moves to `point` over `t`, no button down (as Qt tells a move)."""
+    point = QPointF(point)
+    move = QMouseEvent(
+        QEvent.Type.MouseMove,
+        point,
+        QPointF(t.mapToGlobal(point.toPoint())),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(t, move)
+
+
+def leave(t):
+    QApplication.sendEvent(t, QEvent(QEvent.Type.Leave))  # onto the picture
+
+
+def clock_of(t: float) -> str:
+    """Timeline second `t` of the day's states as the bubble reads it (live is 19:42)."""
+    return (NOW - timedelta(seconds=DAY - t)).strftime("%H:%M:%S")
+
+
+def covers(region: QRegion, rect: QRectF) -> bool:
+    return QRegion(rect.toAlignedRect()).subtracted(region).isEmpty()
+
+
+def solid(w: int, h: int) -> QImage:
+    image = QImage(w, h, QImage.Format.Format_RGB32)
+    image.fill(QColor("#3a6ea5"))
+    return image
+
+
+class _Painted(QObject):
+    """What `widget` painted from now on (its paint events' regions, united)."""
+
+    def __init__(self, widget):
+        super().__init__(widget)
+        self.region = QRegion()
+        widget.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Paint:
+            self.region = self.region.united(event.region())
+        return False
 
 
 class ScaleTests(unittest.TestCase):
@@ -770,7 +826,9 @@ class ScaleTests(unittest.TestCase):
         QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, QPoint(round(before), y))
         self.assertEqual(to.count(), 2)
         self.assertEqual(to.at(1)[0], harbour.start)  # the block either side of it
-        # Its name is drawn in its wider piece (before the break), never across it.
+        # Its name is drawn in its wider piece (before the break), never across it (the
+        # pointer gone: the card over the block would name it too).
+        leave(t)
         drawn: list = []
         original = QPainter.drawText
 
@@ -808,6 +866,341 @@ class ScaleTests(unittest.TestCase):
                 self.assertIs(each.scale(), Scale.ALL)
                 self.assertEqual(each.blocks(), [])
                 self.assertFalse(each.grab().isNull())
+
+    # ---- the hover card ----------------------------------------------------------------------
+
+    def wild(self, **kw):
+        """Harbour TV an hour behind live, at the start of Wild Coasts (the Programme scale)."""
+        t = self.make(**kw)
+        t.show_timeshift("Harbour TV", "Wild Coasts")
+        t.update_timeline(day(buffer_start=OWN), [], [WILD])
+        self.assertIs(t.scale(), Scale.PROGRAMME)
+        return t
+
+    def on_bar(self, t, second):
+        """The point on the bar's line at timeline second `second`."""
+        seek = t.seek_rect()
+        return QPointF(seek.x() + seek.width() * t.fraction_of(second), seek.center().y())
+
+    def drawn(self, t):
+        """The texts `t` paints."""
+        texts: list = []
+        original = QPainter.drawText
+
+        def record(painter, *args, _texts=texts, _original=original):
+            if args and isinstance(args[-1], str):
+                _texts.append(args[-1])
+            return _original(painter, *args)
+
+        QPainter.drawText = record
+        try:
+            t.grab()
+        finally:
+            QPainter.drawText = original
+        return texts
+
+    def test_hover_card_says_where_and_what(self):
+        t = self.wild()
+        self.assertIsNone(t.hover_card())
+        self.assertTrue(t.hover_rect().isEmpty())
+        point = self.on_bar(t, DAY - 1_800.0)  # half an hour behind live
+        hover(t, point)
+        card = t.hover_card()
+        self.assertIsNotNone(card)
+        seek = t.seek_rect()
+        pixel = (WILD.end - WILD.start) / seek.width()
+        self.assertAlmostEqual(card.t, DAY - 1_800.0, delta=2 * pixel)
+        self.assertEqual(card.time, clock_of(card.t))  # as the bubble reads it: 19:12:00
+        self.assertEqual(card.where, "in your buffer")
+        self.assertEqual(card.title, "Wild Coasts")
+        # Over the pointer, above the bar, within its ends.
+        box = t.hover_rect()
+        self.assertLess(box.bottom(), seek.top())
+        self.assertAlmostEqual(box.center().x(), point.x(), delta=1.0)
+        self.assertGreaterEqual(box.left(), seek.left())
+        self.assertLessEqual(box.right(), seek.right())
+        self.assertFalse(t.grab().isNull())
+        # Past live (the programme's faint future) it says live, as a click goes no further.
+        hover(t, self.on_bar(t, DAY + 900.0))
+        self.assertEqual(t.hover_card().t, DAY)
+        # All: 5 h behind live, where the guide knows nothing, comes from the channel's server.
+        self.click(t, "scale:all")
+        self.assertEqual([s for _r, s in t.blocks()], [WILD])
+        seek = t.seek_rect()
+        hover(t, self.on_bar(t, DAY - 18_000.0))
+        card = t.hover_card()
+        self.assertAlmostEqual(card.t, DAY - 18_000.0, delta=2 * DAY / seek.width())
+        self.assertEqual(card.where, "from the channel's server")
+        self.assertEqual(card.title, "")
+        # Over the programme's block the card names it, and a click's way (it ends past live).
+        block = self.block(t, WILD)
+        hover(t, block.center())
+        self.assertEqual(
+            t.hover_card(),
+            HoverCard(WILD.start, "18:42 – 20:12", "Click: play it from 18:42", "Wild Coasts"),
+        )
+        self.assertLess(t.hover_rect().bottom(), seek.top())
+        self.assertFalse(t.grab().isNull())
+        # Above the strip (the bar's press area, a click goes to the point): the moment there.
+        hover(t, QPointF(block.center().x(), seek.top() - seek.height() / 2))
+        card = t.hover_card()
+        self.assertEqual((card.where, card.title), ("in your buffer", "Wild Coasts"))
+        self.assertEqual(card.time, clock_of(card.t))
+
+    def test_archive_bar_says_archive(self):
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        t.update_timeline(timeline(archive=True), [])  # catch-up: the provider's archive plays
+        seek = t.seek_rect()
+        y = seek.center().y()
+        hover(t, QPointF(seek.x() + seek.width() * 0.75, y))
+        self.assertEqual(t.hover_card().where, "from the provider's archive")
+        # A live bar that reaches into the provider's archive: before the buffer, its archive.
+        t.update_timeline(timeline(buffer_start=1_740.0), [])
+        hover(t, QPointF(seek.x() + seek.width() * 0.25, y))
+        self.assertEqual(t.hover_card().where, "from the provider's archive")
+        hover(t, QPointF(seek.x() + seek.width() * 0.75 + 1, y))
+        self.assertEqual(t.hover_card().where, "in your buffer")
+        # One whose provider's archive plays through the session (2.7): before it, its archive.
+        t.update_timeline(timeline(buffer_start=1_740.0, window_start=0.0, archive_part=True), [])
+        hover(t, QPointF(seek.x() + seek.width() * 0.25 + 1, y))
+        self.assertEqual(t.hover_card().where, "from the provider's archive")
+        # A site's recording (2.15): the channel's server.
+        t.update_timeline(timeline(buffer_start=1_740.0, window_start=0.0, window_end=900.0), [])
+        hover(t, QPointF(seek.x() + seek.width() * 0.25, y))
+        self.assertEqual(t.hover_card().where, "from the channel's server")
+
+    def test_card_goes_on_leave(self):
+        t = self.wild()
+        point = self.on_bar(t, DAY - 1_800.0)
+        hover(t, point)
+        self.assertIsNotNone(t.hover_card())
+        self.assertFalse(t.hover_rect().isEmpty())
+        leave(t)
+        self.assertIsNone(t.hover_card())
+        self.assertTrue(t.hover_rect().isEmpty())
+        # A press off the bar (a button) takes it away too, until the pointer moves again.
+        hover(t, point + QPointF(6, 0))
+        self.assertIsNotNone(t.hover_card())
+        play = t.button_rect("play").center()
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            play,
+            QPointF(t.mapToGlobal(play.toPoint())),
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(t, press)
+        self.assertIsNone(t.hover_card())
+        # And with the bar: another mode, or the controls hiding.
+        hover(t, point)
+        self.assertIsNotNone(t.hover_card())
+        t.show_vod("Salt Roads", "2024")
+        t.update_position(60_000, 7_200_000)
+        hover(t, point + QPointF(6, 0))
+        self.assertIsNone(t.hover_card())  # (a film's bar has none)
+        t = self.wild()
+        hover(t, point)
+        self.assertIsNotNone(t.hover_card())
+        t.dismiss()
+        t.show()
+        self.assertIsNone(t.hover_card())
+
+    def test_card_asks_the_picture_source_for_its_second(self):
+        t = self.wild()
+        calls = []
+
+        def source(second, fetch):
+            calls.append((second, fetch))
+            return solid(16, 9)
+
+        t.set_picture_source(source)
+        self.assertEqual(calls, [])  # nothing hovered: nothing asked
+        for dx in (0, 7, 14):
+            hover(t, self.on_bar(t, DAY - 1_800.0) + QPointF(dx, 0))
+        t.grab()  # painted: what is at hand only
+        self.assertTrue(calls)
+        self.assertEqual([c for c in calls if c[1]], [])
+        card = t.hover_card()
+        un = ui_units(1280)
+        width, _height, pad = CARD_FRAME
+        self.assertEqual(t.hover_rect().width(), un.px(width) + 2 * un.px(pad))  # the picture's
+        elapse(PICTURE_REST_MS + 50)  # rested: the source may make that second's
+        self.assertEqual([c for c in calls if c[1]], [(card.t, True)])
+        elapse(PICTURE_REST_MS + 50)  # resting on asks no more
+        self.assertEqual(len([c for c in calls if c[1]]), 1)
+        hover(t, self.on_bar(t, DAY - 1_200.0))  # a move waits again, for its own second
+        elapse(PICTURE_REST_MS + 50)
+        fetched = [second for second, fetch in calls if fetch]
+        self.assertEqual(fetched, [card.t, t.hover_card().t])
+        self.assertNotEqual(fetched[0], fetched[1])
+        # Over a block of All's strip the card names the programme: no picture is asked.
+        self.click(t, "scale:all")
+        count = len(calls)
+        hover(t, self.block(t, WILD).center())
+        t.grab()
+        elapse(PICTURE_REST_MS + 50)
+        self.assertEqual(calls[count:], [])
+        # No source: no picture, the card as wide as its text.
+        t.set_picture_source(None)
+        hover(t, self.on_bar(t, DAY - 18_000.0))
+        self.assertLess(t.hover_rect().height(), un.px(CARD_FRAME[1]))
+
+    def test_a_picture_at_hand_repaints_the_card(self):
+        t = self.wild()
+        mirror = self.make(480, 270)
+        t.add_mirror(mirror)  # (the desktop picture in picture's controls: the same source)
+        made: list = []
+        picture = solid(384, 216)
+
+        def source(second, fetch):
+            return picture if made else None
+
+        t.set_picture_source(source)
+        hover(t, self.on_bar(t, DAY - 1_800.0))
+        t.grab()
+        plain = t.hover_rect()
+        painted = _Painted(t)
+        made.append(True)  # the picture was made
+        with mock.patch.object(mirror, "picture_ready", wraps=mirror.picture_ready) as told:
+            t.picture_ready()
+        self.assertEqual(told.call_count, 1)
+        elapse(50)  # (the repaint asked for)
+        card = t.hover_rect()
+        un = ui_units(1280)
+        self.assertGreaterEqual(card.height(), plain.height() + un.px(CARD_FRAME[1]))
+        self.assertTrue(covers(painted.region, card))
+        self.assertFalse(painted.region.contains(QPoint(640, 100)))  # never the whole overlay
+        # The mirror shows the same picture over its own bar (as wide as its texts at the
+        # small window's font floor, at least the picture's).
+        hover(mirror, self.on_bar(mirror, DAY - 1_800.0))
+        self.assertIs(mirror._card().image, picture)
+        small = ui_units(480)
+        self.assertGreaterEqual(mirror.hover_rect().width(), small.px(CARD_FRAME[0]))
+
+    def test_no_card_over_the_chip_the_times_or_the_buttons(self):
+        t = self.wild()
+        layout = t._layout()
+        times = layout["times"]
+        hover(t, QPointF(times.left() + 20, times.center().y()))
+        self.assertIsNone(t.hover_card())
+        chip = t.button_rect("scale:hours")
+        top = QPointF(chip.center().x(), chip.top() + 1)  # where it reaches over the bar's foot
+        self.assertTrue(t._seek_hit(layout).contains(top))
+        for point in (chip.center(), top, t.button_rect("play").center()):
+            with self.subTest(point=point):
+                hover(t, point)
+                self.assertIsNone(t.hover_card())
+        seek = t.seek_rect()
+        hover(t, QPointF(seek.center().x() + 40, seek.top() - seek.height() / 2))
+        self.assertIsNotNone(t.hover_card())  # the press area above the line
+
+    def test_the_bubble_gives_way_to_the_card(self):
+        t = self.guided()
+        bubble = t.bubble_text()
+        self.assertIn(bubble, self.drawn(t))
+        seek = t.seek_rect()
+        hover(t, QPointF(seek.x() + seek.width() * 0.5, seek.center().y()))  # away from the knob
+        card = t.hover_card()
+        self.assertNotEqual(card.time, bubble)
+        texts = self.drawn(t)
+        self.assertNotIn(bubble, texts)
+        for text in (card.time, card.where, card.title):  # QiTV's own words whole
+            self.assertIn(text, texts)
+        leave(t)
+        self.assertIn(bubble, self.drawn(t))
+
+    def test_during_a_drag_the_card_follows_the_drag_point(self):
+        t = self.guided()
+        seek = t.seek_rect()
+        y = round(seek.center().y())
+        start = QPoint(round(seek.x() + seek.width() * 0.3), y)
+        to = QPoint(round(seek.x() + seek.width() * 0.45), y)
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, start)
+        self.assertIsNotNone(t.hover_card())  # at the press
+        QTest.mouseMove(t, to)
+        card = t.hover_card()
+        self.assertEqual(card.t, t._shown_t())
+        self.assertEqual(card.time, t.bubble_text())  # what the bubble would say there
+        self.assertAlmostEqual(t.hover_rect().center().x(), to.x(), delta=1.5)
+        self.assertEqual(self.drawn(t).count(card.time), 1)  # the card's: no bubble with it
+        spy = QSignalSpy(t.seekToRequested)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, to)
+        self.assertEqual(spy.count(), 1)
+        self.assertAlmostEqual(spy.at(0)[0], card.t, delta=1.0)
+        self.assertIsNotNone(t.hover_card())  # let go on the bar: the pointer's card again
+        # A press on a block (a click) names the block; dragged off it, the point.
+        strip = self.strip_day()
+        news = self.block(strip, NEWS).center().toPoint()
+        QTest.mousePress(strip, Qt.LeftButton, Qt.NoModifier, news)
+        self.assertEqual(strip.hover_card().title, "Evening News")
+        self.assertTrue(strip.hover_card().where.startswith("Click: play it from"))
+        quiz = self.block(strip, QUIZ).center().toPoint()
+        QTest.mouseMove(strip, quiz)
+        card = strip.hover_card()
+        self.assertEqual(card.t, strip._shown_t())
+        self.assertEqual(card.title, "Quay Quiz")  # the moment there, in its programme
+        self.assertEqual(len(card.time), 8)  # "16:12:00": a moment, not a block's times
+        QTest.mouseRelease(strip, Qt.LeftButton, Qt.NoModifier, quiz)
+
+    def test_a_hover_repaints_the_band_and_the_card_alone(self):
+        t = self.wild()
+        point = self.on_bar(t, DAY - 1_800.0)
+        hover(t, point)
+        t.grab()
+        old = t.hover_rect()
+        with (
+            mock.patch.object(t, "_layout_now", wraps=t._layout_now) as laid_out,
+            mock.patch.object(t, "update", wraps=t.update) as updates,
+        ):
+            hover(t, point + QPointF(30, 0))
+        self.assertEqual(laid_out.call_count, 0)  # nothing laid out again
+        self.assertTrue(updates.call_args_list)
+        region = QRegion()
+        for call in updates.call_args_list:
+            [rect] = call.args  # never the whole overlay
+            region = region.united(QRegion(rect))
+        for box in (old, t.hover_rect()):
+            self.assertTrue(covers(region, box), (box, region.boundingRect()))
+        self.assertFalse(region.contains(QPoint(640, 100)))
+        # A move that changes nothing on it repaints nothing.
+        with mock.patch.object(t, "update", wraps=t.update) as again:
+            hover(t, point + QPointF(30, 0.4))
+        again.assert_not_called()
+
+    def test_the_mask_takes_the_card_in_while_it_shows(self):
+        class Host(QWidget):
+            changes = 0
+
+            def overlay_changed(self):
+                self.changes += 1
+
+        host = Host()
+        host.resize(1280, 720)
+        self.addCleanup(host.close)
+        t = Transport(host, idle_ms=3000, now=lambda: NOW)
+        host.show()
+        t.show_timeshift("Harbour TV", "Wild Coasts")
+        t.update_timeline(day(buffer_start=OWN), [], [WILD])
+        t.set_picture_source(lambda second, fetch: solid(384, 216))
+        t.grab()
+        self.assertTrue(t.isVisible())
+        before = host.changes
+        point = self.on_bar(t, DAY - 1_800.0)
+        hover(t, point)
+        self.assertEqual(host.changes, before + 1)  # told as it came
+        card = t.hover_rect()
+        shade_top = 720 - round(720 * 0.42)
+        self.assertLess(card.top(), shade_top)  # (at this size it reaches over the shade)
+        self.assertTrue(covers(t.mask_region(), card))
+        for dx in (6, 12, -30):
+            hover(t, point + QPointF(dx, 0))
+            self.assertTrue(covers(t.mask_region(), t.hover_rect()))
+        self.assertEqual(host.changes, before + 1)  # never at a move
+        leave(t)
+        self.assertEqual(host.changes, before + 2)  # and as it went
+        self.assertFalse(t.mask_region().contains(QPoint(640, round(card.top()) + 2)))
 
 
 if __name__ == "__main__":
