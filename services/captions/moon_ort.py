@@ -190,20 +190,25 @@ class Decoded:
 
 class MoonshineOrt:
     """The model in one folder, `threads` intra-op threads per session. One decode at a time
-    (a lock keeps a second thread waiting); no Qt."""
+    (a lock keeps a second thread waiting); no Qt. 2.16: `files` may name its "encoder" and
+    "decoder" elsewhere (the Hub's newer ones: models.HUB_FILES)."""
 
     def __init__(
         self,
         folder: Union[str, os.PathLike[str]],
         threads: int = 2,
         library: Union[str, os.PathLike[str], None] = None,
+        files: Optional[dict[str, Union[str, os.PathLike[str]]]] = None,
     ) -> None:
         folder = Path(folder)
+        files = files or {}
         self._lock = threading.Lock()
         self._api = onnx_c.Api(onnx_c.find_library(library))
         self.pieces = Pieces.read(folder / "tokens.txt")
-        self._encoder = onnx_c.Session(self._api, _model(folder, "encoder_model"), threads)
-        self._decoder = onnx_c.Session(self._api, _model(folder, "decoder_model_merged"), threads)
+        encoder = files.get("encoder") or _model(folder, "encoder_model")
+        decoder = files.get("decoder") or _model(folder, "decoder_model_merged")
+        self._encoder = onnx_c.Session(self._api, Path(encoder), threads)
+        self._decoder = onnx_c.Session(self._api, Path(decoder), threads)
         if self._encoder.inputs != [_ENCODER_IN] or _ENCODER_OUT not in self._encoder.outputs:
             raise ValueError(f"not a Moonshine v2 encoder: {self._encoder.inputs}")
         self._encoder_out = self._encoder.select([_ENCODER_OUT])

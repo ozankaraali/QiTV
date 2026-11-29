@@ -696,11 +696,12 @@ class ModelLoadTest(unittest.TestCase):
         """moon_beam.BeamReader: the beam alone writes "iyi akşamlar"; its model is
         test_captions_reading's, where the beam with an LM that prefers it writes "11"."""
 
-        def __init__(self, folder, lm, threads=2):
+        def __init__(self, folder, lm, threads=2, files=None):
             from test_captions_reading import FakeModel
 
             self.model = FakeModel()
             self.widths: list = []
+            self.files = files  # 2.16: its encoder and decoder named by the load
 
         def warm(self):
             pass
@@ -741,6 +742,13 @@ class ModelLoadTest(unittest.TestCase):
         self.assertEqual(model.decode(sound, worker.TURKISH), "iyi akşamlar")
         self.assertEqual(model.beam.beam.widths, [None])  # the beam's own reading
         self.assertEqual(made, [])
+
+    def test_the_encoder_and_decoder_the_load_names_are_read(self) -> None:
+        # 2.16: the Hub's newer files of the model, in hub/ beside its pinned ones
+        model = self.load(self._Beam, [], turkish_encoder="hub/a/e.onnx", turkish_decoder="d.onnx")
+        self.assertEqual(model.beam.beam.files, {"encoder": "hub/a/e.onnx", "decoder": "d.onnx"})
+        model = self.load(self._Beam, [])  # a load from before 2.16: the folder's own
+        self.assertEqual(model.beam.beam.files, {})
 
     def test_an_lm_that_does_not_load_never_hands_turkish_to_qwen(self) -> None:
         from test_captions_reading import lm_file
@@ -802,11 +810,11 @@ class ModelLoadTest(unittest.TestCase):
         from services.captions import worker
 
         class Fails:
-            def __init__(self, folder, lm, threads=2):
+            def __init__(self, folder, lm, threads=2, files=None):
                 raise OSError("model.onnx is damaged")
 
         class WarmFails:
-            def __init__(self, folder, lm, threads=2):
+            def __init__(self, folder, lm, threads=2, files=None):
                 pass
 
             def warm(self):
@@ -856,7 +864,7 @@ class ModelLoadTest(unittest.TestCase):
             return Recognizer()
 
         class Beam:
-            def __init__(self, folder, lm, threads=2):
+            def __init__(self, folder, lm, threads=2, files=None):
                 loaded.append(("beam", folder.name, lm))
 
             def warm(self):

@@ -39,6 +39,7 @@ from services.captions.models import (
     has_contents,
     mark_verified,
     missing,
+    settle_hub,
 )
 from services.i18n import tr
 from services.lazy_import import lazy_module
@@ -282,6 +283,10 @@ class _DownloadWorker(QObject):
         for download in archives:
             self._unpack(download)
         logger.info("AI captions: the %s model is in place", self._tier)
+        try:  # 2.16: a model whose Hub files all came reads them; hub/'s older ones go
+            settle_hub(self._root)
+        except (OSError, ValueError) as e:
+            logger.warning("AI captions: the models' newest files were not settled: %s", e)
 
     def _show(self, in_file: int, force: bool = False) -> None:
         done = self._base + in_file

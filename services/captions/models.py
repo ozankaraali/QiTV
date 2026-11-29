@@ -14,11 +14,13 @@ below by size and sha256. They live in `captions_root()`:
         qitv-asr-tr-moonshine-mid/  encoder_model_quantized.onnx,
                                decoder_model_merged_quantized.onnx, tokens.txt (Moonshine v2 files)
             lm/lm.int8.onnx    (2.12.1) its LSTM language model (TURKISH_LM)
+            hub/<sha256's first 16>/<name>  (2.16) a newer file of it, from the Hub's latest commit
         qitv-mt-milmmt-46-1b/  model.onnx, model.onnx.data, tokenizer.json, config.json
                                (2.10: translation)
             site/              the tokenizers wheel, unpacked (put on sys.path by the translator)
         silero_vad.onnx
         verified.json          what was downloaded whole and checked (sha256), by path
+        hub.json               (2.16) our own models' latest commits on the Hub, their files
 
 A download is checked once, when it arrives; `installed()` then trusts verified.json and the
 files' sizes. The functions here read the disk a little (a few stats and one small file).
@@ -32,7 +34,7 @@ import importlib.util
 import json
 import logging
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import platform
 import shutil
 import sys
@@ -119,6 +121,9 @@ class ModelPaths:
     cohere: Path  # 2.9.3: Cohere Transcribe's folder (COHERE_FILE, unpacked)
     translation: Path  # 2.10: the translator's folder (TRANSLATION_FILES, and site/)
     turkish_lm: Path  # 2.12.1: the Turkish Moonshine's language model (TURKISH_LM), in its folder
+    # 2.16: the Turkish Moonshine's encoder and decoder as read (the Hub's newer ones: HUB_FILES)
+    turkish_encoder: Path
+    turkish_decoder: Path
 
 
 # ---- what is downloaded -------------------------------------------------------------------
@@ -581,6 +586,8 @@ def available() -> bool:
 def model_paths(tier: str, root: Optional[Path] = None) -> ModelPaths:
     base = _root(root)
     folder = base / TIERS[tier].folder
+    turkish = _read(TURKISH_KEY, base)  # 2.16: its encoder and decoder as read
+    folder_tr = base / TURKISH_FOLDER
     return ModelPaths(
         conv_frontend=folder / "conv_frontend.onnx",
         encoder=folder / "encoder.int8.onnx",
@@ -591,8 +598,17 @@ def model_paths(tier: str, root: Optional[Path] = None) -> ModelPaths:
         european=base / EUROPEAN_FOLDER,
         cohere=base / COHERE_FOLDER,
         translation=base / TRANSLATION_FOLDER,
-        turkish_lm=base / TURKISH_FOLDER / TURKISH_LM.path,
+        turkish_lm=_read(TURKISH_LM_KEY, base).get(TURKISH_LM.path, folder_tr / TURKISH_LM.path),
+        turkish_encoder=turkish.get(TURKISH_ENCODER, folder_tr / TURKISH_ENCODER),
+        turkish_decoder=turkish.get(TURKISH_DECODER, folder_tr / TURKISH_DECODER),
     )
+
+
+def _read(key: str, base: Path) -> dict[str, Path]:
+    """2.16: where each file of a HUB_FILES key is read from, by its pin's path: the set in
+    place (`in_place`), else where its pins go (nothing here yet)."""
+    used = in_place(key, base) or _hub_set(key, base, {})
+    return {pin.path: d.target for pin, d in zip(_pins(key), used)}
 
 
 # ---- what is in place -------------------------------------------------------------------
@@ -621,10 +637,25 @@ def mark_verified(root: Path, key: str, sha256: str) -> None:
     with _verified_lock:
         files = read_verified(root)
         files[key] = sha256
-        root.mkdir(parents=True, exist_ok=True)
-        body = json.dumps({"version": VERIFIED_VERSION, "files": files}, indent=1, sort_keys=True)
-        with atomic_write(str(root / VERIFIED_FILE)) as f:
-            f.write(body.encode("utf-8"))
+        _write_verified(root, files)
+
+
+def forget_verified(root: Path, keys: list[str]) -> None:
+    """2.16: the records of files removed (hub/'s older ones)."""
+    with _verified_lock:
+        files = read_verified(root)
+        if not any(key in files for key in keys):
+            return
+        for key in keys:
+            files.pop(key, None)
+        _write_verified(root, files)
+
+
+def _write_verified(root: Path, files: dict[str, str]) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    body = json.dumps({"version": VERIFIED_VERSION, "files": files}, indent=1, sort_keys=True)
+    with atomic_write(str(root / VERIFIED_FILE)) as f:
+        f.write(body.encode("utf-8"))
 
 
 def has_contents(folder: Path, contents: tuple[tuple[str, Optional[int]], ...]) -> bool:
@@ -654,22 +685,317 @@ EXTRAS = {TURKISH_KEY: TURKISH_LM_KEY}
 # 2.13.2: the translation model's model.onnx alone (an install from before 2.13.2 has 2.10's:
 # SUPERSEDED)
 TRANSLATION_UPDATE_KEY = "translation_update"
-# 2.13.2: a model's key → the key that fetches the new pins of its SUPERSEDED files
-UPDATES = {TRANSLATION_KEY: TRANSLATION_UPDATE_KEY}
+# 2.16: the newer files of our own models that the Hub's latest commit has (HUB_FILES) and an
+# install with older ones (the pins, or an earlier commit's) fetches unasked
+TURKISH_UPDATE_KEY = "turkish_update"
+# 2.13.2: a model's key → the key that fetches the new pins of its SUPERSEDED files; 2.16: or
+# the Hub's newer files of it
+UPDATES = {TRANSLATION_KEY: TRANSLATION_UPDATE_KEY, TURKISH_KEY: TURKISH_UPDATE_KEY}
+
+
+# ---- 2.16: our own models' newest files, from the Hub's latest commit -------------------------
+#
+# The pins above are what a QiTV release was tested with. Our own repositories can be newer:
+# services.captions.hub looks up a repository's latest commit (at most once a day, while AI
+# captions are used) and records, in hub.json, the size and sha256 the Hub gives each file QiTV
+# reads from it (HUB_FILES; only files kept in LFS, whose sha256 the Hub states). A key's files
+# are then those, where they differ from its pins: a fresh download fetches them instead, an
+# install with the pins (or an earlier commit's) keeps reading what it has until all of the
+# key's newer files are here and checked (TURKISH_UPDATE_KEY fetches them unasked), and from its
+# next load reads them. They land in the model's folder, in hub/<sha256's first 16>/<name>: the
+# pinned files stay where they are, so an older QiTV on the same computer (a release beside a
+# source run) reads its own as before, never downloading them again. hub/ keeps only the files
+# in use and the newest (settle_hub). A file at a path QiTV reads stays a drop-in for every QiTV
+# that reads it (the LM's λ and β are in its output); a change needing new code goes elsewhere.
+
+HUB_FILE = "hub.json"
+HUB_VERSION = 1
+HUB_FOLDER = "hub"
+HUB_SITE = "https://huggingface.co/"
+TURKISH_REPO_ID = "ozankaraali/qitv-asr-tr-moonshine-mid"
+
+
+@dataclass(frozen=True)
+class HubFile:
+    """A file QiTV reads from one of our repositories: its path there, and its pin's path in
+    the model's folder."""
+
+    repo: str
+    path: str
+    local: str
+
+
+TURKISH_ENCODER = "encoder_model_quantized.onnx"
+TURKISH_DECODER = "decoder_model_merged_quantized.onnx"
+# By download key; a key's files change together (the Moonshine's encoder and decoder are read
+# as one model; its LM reads beside any of them).
+HUB_FILES: dict[str, tuple[HubFile, ...]] = {
+    TURKISH_KEY: (
+        HubFile(TURKISH_REPO_ID, "onnx/" + TURKISH_ENCODER, TURKISH_ENCODER),
+        HubFile(TURKISH_REPO_ID, "onnx/" + TURKISH_DECODER, TURKISH_DECODER),
+    ),
+    TURKISH_LM_KEY: (HubFile(TURKISH_REPO_ID, "lm/lm.int8.onnx", "lm/lm.int8.onnx"),),
+}
+HUB_UPDATES = {TURKISH_UPDATE_KEY: (TURKISH_KEY, TURKISH_LM_KEY)}  # what each update key fetches
+_HUB_FOLDERS = {TURKISH_KEY: TURKISH_FOLDER, TURKISH_LM_KEY: TURKISH_FOLDER}
+
+
+def _pins(key: str) -> tuple[RemoteFile, ...]:
+    """Every file of a HUB_FILES key, as pinned."""
+    return TURKISH_FILES if key == TURKISH_KEY else (TURKISH_LM,)
+
+
+def hub_repos() -> tuple[str, ...]:
+    """The repositories services.captions.hub looks up."""
+    return tuple(dict.fromkeys(f.repo for files in HUB_FILES.values() for f in files))
+
+
+def hub_paths(repo: str) -> tuple[str, ...]:
+    """The files QiTV reads from `repo`, by their path there."""
+    return tuple(f.path for files in HUB_FILES.values() for f in files if f.repo == repo)
+
+
+_SHA256 = frozenset("0123456789abcdef")
+_hub_lock = threading.Lock()  # hub.json's writers: the check and a download's end
+
+
+def is_sha256(text: object) -> bool:
+    return isinstance(text, str) and len(text) == 64 and set(text) <= _SHA256
+
+
+def is_commit(text: object) -> bool:
+    return isinstance(text, str) and len(text) == 40 and set(text) <= _SHA256
+
+
+def _entry(raw: object) -> Optional[dict]:
+    """A repository's record ({"commit", "files": {path: (size, sha256)}}), checked; None if it
+    isn't one."""
+    if not isinstance(raw, dict) or not is_commit(raw.get("commit")):
+        return None
+    files = {}
+    listed = raw.get("files")
+    for name, value in listed.items() if isinstance(listed, dict) else ():
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and type(value[0]) is int
+            and value[0] > 0
+            and is_sha256(value[1])
+        ):
+            files[str(name)] = (value[0], value[1])
+    return {"commit": raw["commit"], "files": files}
+
+
+def read_hub(root: Optional[Path] = None) -> dict:
+    """hub.json, checked: {"checked": when the Hub was asked (s), "repos": {repo: the latest
+    commit's record}, "kept": {key: the record of the commit whose files of the key are here,
+    the last that came whole}}; what isn't well formed is left out (all empty without the file)."""
+    empty: dict = {"checked": 0, "repos": {}, "kept": {}}
+    path = _root(root) / HUB_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return empty
+    except (OSError, ValueError) as e:
+        logger.warning("AI captions: the record of the models' newest files is unreadable: %s", e)
+        return empty
+    if not isinstance(data, dict) or data.get("version") != HUB_VERSION:
+        return empty
+    hub: dict = {"checked": data.get("checked"), "repos": {}, "kept": {}}
+    if not isinstance(hub["checked"], (int, float)):
+        hub["checked"] = 0
+    for part, known in (("repos", hub_repos()), ("kept", tuple(HUB_FILES))):
+        raw = data.get(part)
+        for name, value in raw.items() if isinstance(raw, dict) else ():
+            entry = _entry(value)
+            if entry is not None and name in known:
+                hub[part][name] = entry
+    return hub
+
+
+def _write_hub(root: Path, hub: dict) -> None:
+    def plain(entry: dict) -> dict:
+        files = {name: [size, sha] for name, (size, sha) in entry["files"].items()}
+        return {"commit": entry["commit"], "files": files}
+
+    body = {
+        "version": HUB_VERSION,
+        "checked": int(hub["checked"]),
+        "repos": {name: plain(entry) for name, entry in hub["repos"].items()},
+        "kept": {name: plain(entry) for name, entry in hub["kept"].items()},
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    with atomic_write(str(root / HUB_FILE)) as f:
+        f.write(json.dumps(body, indent=1, sort_keys=True).encode("utf-8"))
+
+
+def record_hub(root: Path, checked: float, repos: dict[str, dict]) -> bool:
+    """The Hub's answer (services.captions.hub): each repository's latest record, the time
+    asked. True when a commit's files differ from what was recorded."""
+    with _hub_lock:
+        hub = read_hub(root)
+        changed = any(
+            hub["repos"].get(name, {}).get("files") != entry["files"]
+            for name, entry in repos.items()
+        )
+        hub["repos"].update(repos)
+        hub["checked"] = checked
+        _write_hub(root, hub)
+    return changed
+
+
+def _key_repo(key: str) -> str:
+    return HUB_FILES[key][0].repo
+
+
+def _records(key: str, hub: dict) -> list[dict]:
+    """The records `key`'s files may be read by, newest first: the latest commit's, the kept
+    commit's, the pins (an empty record)."""
+    repo = _key_repo(key)
+    records = [{repo: hub["repos"][repo]}] if repo in hub["repos"] else []
+    if key in hub["kept"]:
+        records.append({repo: hub["kept"][key]})
+    return records + [{}]
+
+
+def _hub_file(record: dict, file: HubFile, pinned: RemoteFile) -> RemoteFile:
+    """`file` as `record` (repo → its record) has it: its pin where the record has nothing
+    else."""
+    entry = record.get(file.repo)
+    found = entry["files"].get(file.path) if entry else None
+    if entry is None or found is None or found == (pinned.size, pinned.sha256):
+        return pinned
+    size, sha = found
+    name = PurePosixPath(pinned.path).name
+    return RemoteFile(
+        f"{HUB_SITE}{file.repo}/resolve/{entry['commit']}/{file.path}",
+        f"{HUB_FOLDER}/{sha[:16]}/{name}",
+        size,
+        sha,
+    )
+
+
+def _hub_set(key: str, base: Path, record: dict) -> list[Download]:
+    """All of `key`'s files as `record` has them (the pins for {}), as downloads into its
+    folder."""
+    folder = base / _HUB_FOLDERS[key]
+    by_local = {f.local: f for f in HUB_FILES[key]}
+    downloads = []
+    for pin in _pins(key):
+        hubbed = by_local.get(pin.path)
+        file = _hub_file(record, hubbed, pin) if hubbed is not None else pin
+        downloads.append(Download(folder, file, ((file.path, file.size),)))
+    return downloads
+
+
+def _latest(key: str, base: Path, hub: dict) -> list[Download]:
+    return _hub_set(key, base, _records(key, hub)[0])
+
+
+def _whole(downloads: list[Download], base: Path, verified: dict[str, str]) -> bool:
+    return all(
+        verified.get(d.key(base)) == d.file.sha256 and has_contents(d.folder, d.contents)
+        for d in downloads
+    )
+
+
+def _in_place(key: str, base: Path, hub: dict, verified: dict[str, str]) -> Optional[list]:
+    for record in _records(key, hub):
+        downloads = _hub_set(key, base, record)
+        if _whole(downloads, base, verified):
+            return downloads
+    return None
+
+
+def in_place(key: str, root: Optional[Path] = None) -> Optional[list[Download]]:
+    """The files of a HUB_FILES key that are read: the latest commit's when all are here and
+    checked, else the kept commit's, else the pins' (an update waits); None when none are."""
+    base = _root(root)
+    return _in_place(key, base, read_hub(base), read_verified(base))
+
+
+def _hub_update(key: str, base: Path) -> list[Download]:
+    """What an update key fetches: for each model it covers that's here with older files, the
+    latest commit's it lacks (nothing for one that isn't here: its own download brings them)."""
+    hub, verified = read_hub(base), read_verified(base)
+    downloads: list[Download] = []
+    for model in HUB_UPDATES[key]:
+        latest = _latest(model, base, hub)
+        if _whole(latest, base, verified) or _in_place(model, base, hub, verified) is None:
+            continue
+        downloads += [d for d in latest if verified.get(d.key(base)) != d.file.sha256]
+    return downloads
+
+
+def settle_hub(root: Optional[Path] = None) -> None:
+    """After a download: each model whose latest commit's files all came is kept by that commit
+    (read by it even once a newer one is recorded, until that one's files come too); then hub/'s
+    files no model reads and no latest commit has (in place or on their way: a ".part" resumes)
+    are removed with their records (one in use, as a running model's on Windows, stays till a
+    later time)."""
+    base = _root(root)
+    with _hub_lock:
+        hub, verified = read_hub(base), read_verified(base)
+        kept = dict(hub["kept"])
+        for key in HUB_FILES:
+            record = _records(key, hub)[0]
+            if not record or not _whole(_hub_set(key, base, record), base, verified):
+                continue
+            repo = _key_repo(key)
+            entry = record[repo]
+            pins = {pin.path: pin for pin in _pins(key)}
+            pinned = {
+                f.path: (pins[f.local].size, pins[f.local].sha256)
+                for f in HUB_FILES[key]
+                if f.local in pins
+            }
+            mine = {path: value for path, value in entry["files"].items() if path in pinned}
+            if all(mine.get(path, pin) == pin for path, pin in pinned.items()):
+                kept.pop(key, None)  # the pins are the latest: nothing of hub/ is read
+            else:
+                kept[key] = {"commit": entry["commit"], "files": mine}
+        if kept != hub["kept"]:
+            hub["kept"] = kept
+            _write_hub(base, hub)
+        keep: set[Path] = set()
+        folders: set[Path] = set()
+        for key in HUB_FILES:
+            folders.add(base / _HUB_FOLDERS[key] / HUB_FOLDER)
+            for downloads in (_latest(key, base, hub), _in_place(key, base, hub, verified) or []):
+                keep.update(d.target.parent for d in downloads)
+    gone: list[str] = []
+    for folder in folders:
+        try:
+            versions = [p for p in folder.iterdir() if p.is_dir() and p not in keep]
+        except OSError:
+            continue
+        for version in versions:
+            files = [p.relative_to(base).as_posix() for p in version.rglob("*") if p.is_file()]
+            try:
+                shutil.rmtree(version)
+            except OSError as e:
+                logger.info("AI captions: an older model file stays for now: %s", e)
+                continue
+            gone += files
+    if gone:
+        forget_verified(base, gone)
 
 
 def needed(key: str, root: Optional[Path] = None) -> list[Download]:
     """What `key` needs to run, in download order. A tier ("small", "large"): the runtime
     (unless this Python has one), the VAD and Qwen's files, what captions need to start. A
     specialist (`SPECIALISTS`): its own files, then its `EXTRAS`'. Unsupported without a runtime
-    for this computer."""
+    for this computer. 2.16: our own models' files as the Hub's latest commit has them (HUB_FILES);
+    an update key (HUB_UPDATES), the newer files an install with older ones lacks."""
     base = _root(root)
     if key == TRANSLATION_KEY:
         return _translation(base)
     if key == TRANSLATION_UPDATE_KEY:
         return [d for d in _translation_files(base) if d.key(base) in SUPERSEDED]
+    if key in HUB_UPDATES:
+        return _hub_update(key, base)
     if key == TURKISH_LM_KEY:
-        return [Download(base / TURKISH_FOLDER, TURKISH_LM, ((TURKISH_LM.path, TURKISH_LM.size),))]
+        return _latest(TURKISH_LM_KEY, base, read_hub(base))
     if key in SPECIALISTS:
         extra = EXTRAS.get(key)
         return _specialist(key, base) + (needed(extra, base) if extra else [])
@@ -700,6 +1026,8 @@ def full_size(tier: str, root: Optional[Path] = None) -> int:
 def _specialist(key: str, base: Path) -> list[Download]:
     if key == COHERE_KEY:
         return [Download(base / COHERE_FOLDER, COHERE_FILE, COHERE_CONTENTS)]
+    if key == TURKISH_KEY:
+        return _latest(TURKISH_KEY, base, read_hub(base))
     folder, files = (
         (TURKISH_FOLDER, TURKISH_FILES) if key == TURKISH_KEY else (EUROPEAN_FOLDER, EUROPEAN_FILES)
     )
@@ -740,9 +1068,12 @@ def installed(tier: str, root: Optional[Path] = None) -> bool:
     each file present at its size. False where no runtime suits this computer. A specialist
     is in place without its `EXTRAS` (2.12.1: the Turkish model without its LM). 2.13.2: a model
     is in place with a file a newer pin replaced, as it was (SUPERSEDED: 2.10's translation
-    graph translates until the new one is here); its UPDATES key is not."""
+    graph translates until the new one is here); its UPDATES key is not. 2.16: a HUB_FILES key is
+    in place with the latest commit's files or with its pins (`in_place`)."""
     try:
         base = _root(root)
+        if tier in HUB_FILES:
+            return in_place(tier, base) is not None
         left = missing(tier, base)
         extra = EXTRAS.get(tier)
         if left and extra is not None:

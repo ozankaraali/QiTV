@@ -833,7 +833,13 @@ class TranslationDownloadTests(unittest.TestCase):
     def test_2_10_s_graph_is_superseded_and_fetched_by_its_own_key(self):
         self.assertEqual(models.SUPERSEDED, {GRAPH_KEY: (OLD_GRAPH_SHA256, OLD_GRAPH_SIZE)})
         self.assertEqual(models.TRANSLATION_UPDATE_KEY, "translation_update")
-        self.assertEqual(models.UPDATES, {models.TRANSLATION_KEY: models.TRANSLATION_UPDATE_KEY})
+        self.assertEqual(
+            models.UPDATES,
+            {
+                models.TRANSLATION_KEY: models.TRANSLATION_UPDATE_KEY,
+                models.TURKISH_KEY: models.TURKISH_UPDATE_KEY,  # 2.16: the Hub's newer files
+            },
+        )
         self.assertNotIn(models.TRANSLATION_UPDATE_KEY, models.SPECIALISTS)  # never asked for
 
     def test_an_install_with_the_old_graph_is_installed_and_gets_only_model_onnx(self):
@@ -1010,6 +1016,285 @@ class TranslationGraphUpdateTests(DownloadTestCase):
         self.assertFalse(self.graph.with_name("model.onnx.part").exists())
         self.assertTrue(models.installed(models.TRANSLATION_KEY, self.root))
         self.assertFalse(models.installed(models.TRANSLATION_UPDATE_KEY, self.root))
+
+
+REPO = models.TURKISH_REPO_ID
+ENCODER, DECODER = models.TURKISH_ENCODER, models.TURKISH_DECODER
+
+
+class HubTests(DownloadTestCase):
+    """2.16: our own models' newest files, from the Hub's latest commit (services.captions.hub):
+    a fresh download fetches them, an install with older ones keeps reading those till all of
+    the newer ones are here, the pins never move (an older QiTV beside reads its own)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.bodies = {
+            ENCODER: blob(700, seed=31),
+            DECODER: blob(600, seed=32),
+            "tokens.txt": blob(300, seed=33),
+            "lm/lm.int8.onnx": blob(500, seed=34),
+        }
+        pins = {name: self.remote(name, body) for name, body in self.bodies.items()}
+        turkish = (pins[ENCODER], pins[DECODER], pins["tokens.txt"])
+        for patch in (
+            mock.patch.object(models, "TURKISH_FILES", turkish),
+            mock.patch.object(models, "TURKISH_LM", pins["lm/lm.int8.onnx"]),
+            mock.patch.object(models, "HUB_SITE", self.server.url + "/"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.folder = self.root / models.TURKISH_FOLDER
+
+    def commit(self, seed: int, **bodies: bytes) -> str:
+        """A commit on the "Hub" with these files changed (by their names here, the encoder,
+        decoder or lm); the record says so, as hub.check would write it."""
+        commit = hashlib.sha1(str(seed).encode()).hexdigest()
+        paths = {ENCODER: "onnx/" + ENCODER, DECODER: "onnx/" + DECODER, "lm": "lm/lm.int8.onnx"}
+        files = {}
+        for name, body in {**{n: b for n, b in self.bodies.items()}, **bodies}.items():
+            key = "lm" if name == "lm/lm.int8.onnx" else name
+            if key not in paths:
+                continue
+            files[paths[key]] = (len(body), sha(body))
+            self.server.add(f"/{REPO}/resolve/{commit}/{paths[key]}", body)
+        models.record_hub(self.root, time.time(), {REPO: {"commit": commit, "files": files}})
+        return commit
+
+    def fetch(self, key: str) -> _Recorder:
+        job = CaptionsDownload(root=self.root)
+        seen = _Recorder(job)
+        job.start(key)
+        self.wait_until(seen.ended)
+        return seen
+
+    def paths(self) -> tuple[Path, Path, Path]:
+        read = models.model_paths("small", self.root)
+        return read.turkish_encoder, read.turkish_decoder, read.turkish_lm
+
+    def test_without_a_record_the_pins_are_read_as_before(self):
+        self.assertEqual(self.fetch("turkish").failed, [])
+        self.assertEqual(
+            self.paths(),
+            (self.folder / ENCODER, self.folder / DECODER, self.folder / "lm/lm.int8.onnx"),
+        )
+        self.assertFalse((self.folder / "hub").exists())
+        self.assertEqual(models.needed(models.TURKISH_UPDATE_KEY, self.root), [])
+        self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+
+    def test_a_fresh_download_fetches_the_latest_commit_s_files_in_place_of_the_pins(self):
+        new_decoder, new_lm = blob(610, seed=41), blob(520, seed=42)
+        commit = self.commit(1, **{DECODER: new_decoder, "lm": new_lm})
+        self.assertEqual(
+            models.download_size("turkish", self.root), sum(map(len, self.bodies.values())) + 30
+        )
+        self.assertEqual(self.fetch("turkish").failed, [])
+        asked = {path for path, _ in self.server.requests}
+        self.assertIn(f"/{REPO}/resolve/{commit}/onnx/{DECODER}", asked)
+        self.assertIn(f"/{REPO}/resolve/{commit}/lm/lm.int8.onnx", asked)
+        self.assertNotIn("/" + DECODER, asked)  # the pin it replaces: not fetched
+        encoder, decoder, lm = self.paths()
+        self.assertEqual(encoder, self.folder / ENCODER)  # unchanged on the Hub: the pin's
+        self.assertEqual(decoder, self.folder / "hub" / sha(new_decoder)[:16] / DECODER)
+        self.assertEqual((decoder.read_bytes(), lm.read_bytes()), (new_decoder, new_lm))
+        self.assertTrue(models.installed("turkish", self.root))
+        self.assertTrue(models.installed(models.TURKISH_LM_KEY, self.root))
+        self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+        self.assertEqual(set(models.read_hub(self.root)["kept"]), {"turkish", "turkish_lm"})
+
+    def test_an_install_with_the_pins_reads_them_till_all_the_newer_files_came(self):
+        self.assertEqual(self.fetch("turkish").failed, [])
+        before = self.paths()
+        new_encoder, new_decoder = blob(720, seed=43), blob(630, seed=44)
+        self.commit(2, **{ENCODER: new_encoder, DECODER: new_decoder})
+        self.assertTrue(models.installed("turkish", self.root))  # the pins meanwhile
+        self.assertEqual(self.paths(), before)
+        update = models.needed(models.TURKISH_UPDATE_KEY, self.root)
+        self.assertEqual([d.file.size for d in update], [720, 630])  # the LM didn't change
+        self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+        # one of the two came: the encoder alone isn't read with the old decoder
+        first = CaptionsDownload(root=self.root, plan=lambda _key: update[:1])
+        seen = _Recorder(first)
+        first.start(models.TURKISH_UPDATE_KEY)
+        self.wait_until(seen.ended)
+        self.assertEqual(self.paths(), before)
+        self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
+        encoder, decoder, lm = self.paths()
+        self.assertEqual((encoder.read_bytes(), decoder.read_bytes()), (new_encoder, new_decoder))
+        self.assertEqual(lm, before[2])
+        for name in (ENCODER, DECODER):  # the pins stay, as they were, for an older QiTV
+            self.assertEqual((self.folder / name).read_bytes(), self.bodies[name])
+        self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+
+    def test_a_newer_commit_keeps_the_last_one_read_till_its_files_came_then_it_goes(self):
+        self.assertEqual(self.fetch("turkish").failed, [])
+        b_decoder, c_decoder = blob(640, seed=45), blob(650, seed=46)
+        self.commit(3, **{DECODER: b_decoder})
+        self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
+        b_path = self.paths()[1]
+        self.assertEqual(b_path.read_bytes(), b_decoder)
+        self.commit(4, **{DECODER: c_decoder})
+        self.assertEqual(self.paths()[1], b_path)  # B's, kept, until C's came
+        self.assertTrue(models.installed("turkish", self.root))
+        self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
+        c_path = self.paths()[1]
+        self.assertEqual(c_path.read_bytes(), c_decoder)
+        self.assertFalse(b_path.parent.exists())  # B's went, and its record
+        verified = models.read_verified(self.root)
+        self.assertNotIn(b_path.relative_to(self.root).as_posix(), verified)
+        self.assertIn(c_path.relative_to(self.root).as_posix(), verified)
+        self.assertEqual((self.folder / DECODER).read_bytes(), self.bodies[DECODER])  # the pin
+
+    def test_a_commit_back_at_the_pins_reads_them_and_hub_s_files_go(self):
+        self.assertEqual(self.fetch("turkish").failed, [])
+        self.commit(5, lm=blob(530, seed=47))
+        self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
+        hubbed = self.paths()[2]
+        self.commit(6)  # the Hub's files are the pins again
+        self.assertEqual(self.paths()[2], self.folder / "lm/lm.int8.onnx")
+        self.assertEqual(models.needed(models.TURKISH_UPDATE_KEY, self.root), [])
+        models.settle_hub(self.root)
+        self.assertFalse(hubbed.exists())
+        self.assertEqual(models.read_hub(self.root)["kept"], {})
+
+    def test_a_file_not_as_the_record_says_fails_and_the_pins_still_read(self):
+        self.assertEqual(self.fetch("turkish").failed, [])
+        before = self.paths()
+        commit = self.commit(7, lm=blob(540, seed=48))
+        self.server.routes[f"/{REPO}/resolve/{commit}/lm/lm.int8.onnx"].body = blob(540, seed=49)
+        with self.assertLogs("services.captions", "WARNING"):
+            seen = self.fetch(models.TURKISH_UPDATE_KEY)
+        self.assertIn("sha256", seen.failed[0])
+        self.assertEqual(self.paths(), before)
+        self.assertTrue(models.installed(models.TURKISH_LM_KEY, self.root))
+
+    def test_a_partly_downloaded_newer_file_is_kept_to_resume(self):
+        self.assertEqual(self.fetch("turkish").failed, [])
+        self.commit(8, lm=blob(550, seed=50))
+        [update] = models.needed(models.TURKISH_UPDATE_KEY, self.root)
+        update.target.parent.mkdir(parents=True)
+        part = update.target.with_name(update.target.name + ".part")
+        part.write_bytes(b"half")
+        models.settle_hub(self.root)
+        self.assertTrue(part.exists())
+
+    def test_the_record_keeps_only_well_formed_entries_of_known_repositories(self):
+        self.assertEqual(models.read_hub(self.root), {"checked": 0, "repos": {}, "kept": {}})
+        good = {"commit": "a" * 40, "files": {"lm/lm.int8.onnx": [5, "b" * 64]}}
+        body = {
+            "version": 1,
+            "checked": 7,
+            "repos": {
+                REPO: good,
+                "someone/else": good,
+                "x/y": {"commit": "short", "files": {}},
+            },
+            "kept": {"turkish": {"commit": "c" * 40, "files": {"a": [0, "d" * 64], "b": [1, "e"]}}},
+        }
+        self.root.mkdir(parents=True)
+        (self.root / models.HUB_FILE).write_text(json.dumps(body))
+        hub = models.read_hub(self.root)
+        self.assertEqual(hub["checked"], 7)
+        self.assertEqual(
+            hub["repos"], {REPO: {"commit": "a" * 40, "files": {"lm/lm.int8.onnx": (5, "b" * 64)}}}
+        )
+        self.assertEqual(hub["kept"], {"turkish": {"commit": "c" * 40, "files": {}}})
+        (self.root / models.HUB_FILE).write_text(json.dumps({**body, "version": 2}))
+        self.assertEqual(models.read_hub(self.root)["repos"], {})  # a later format: not read
+        (self.root / models.HUB_FILE).write_text("{not json")
+        with self.assertLogs("services.captions", "WARNING"):
+            self.assertEqual(models.read_hub(self.root)["repos"], {})
+
+
+class HubCheckTests(unittest.TestCase):
+    """2.16: services.captions.hub asks the Hub for our repositories' latest commits."""
+
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory(prefix="qitv-hub-")
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    @staticmethod
+    def answer(commit: str = "1" * 40, **files: Any) -> dict:
+        siblings = [
+            {"rfilename": "onnx/tokens.txt", "size": 9, "blobId": "f" * 40},  # not in LFS
+            {"rfilename": "README.md", "size": 3, "lfs": {"sha256": "0" * 64, "size": 3}},
+        ]
+        for path, (size, digest) in files.items():
+            siblings.append(
+                {"rfilename": path, "size": size, "lfs": {"sha256": digest, "size": size}}
+            )
+        return {"sha": commit, "siblings": siblings, "cardData": {"x": 1}}
+
+    def test_only_qitv_s_files_kept_in_lfs_are_recorded(self):
+        from services.captions import hub
+
+        lm = ("lm/lm.int8.onnx", (40, "2" * 64))
+        answer = self.answer(**{lm[0]: lm[1], "lm/other.onnx": (5, "3" * 64)})
+        self.assertEqual(hub.parse(REPO, answer), {"commit": "1" * 40, "files": dict([lm])})
+        for bad in (None, [], {"sha": "nope"}, {"siblings": []}):
+            self.assertIsNone(hub.parse(REPO, bad))
+        broken = self.answer(**{lm[0]: (40, "not a sha")})
+        self.assertEqual(hub.parse(REPO, broken)["files"], {})
+
+    def test_a_check_records_the_answer_and_says_when_files_changed(self):
+        from services.captions import hub
+
+        asked = []
+        answer = self.answer(**{"lm/lm.int8.onnx": (40, "2" * 64)})
+
+        def get(url):
+            asked.append(url)
+            return answer
+
+        self.assertTrue(hub.due(self.root, now=1000.0))
+        self.assertTrue(hub.check(self.root, get=get, now=1000.0))
+        self.assertEqual(asked, [f"https://huggingface.co/api/models/{REPO}/revision/main"])
+        self.assertFalse(hub.due(self.root, now=1000.0 + 3600))
+        self.assertTrue(hub.due(self.root, now=1000.0 + hub.EVERY_S))
+        self.assertTrue(hub.due(self.root, now=10.0))  # a clock set back: asked again
+        # a new commit with the same files (the card changed): nothing to fetch
+        answer["sha"] = "4" * 40
+        self.assertFalse(hub.check(self.root, get=get, now=2000.0))
+        self.assertEqual(models.read_hub(self.root)["repos"][REPO]["commit"], "4" * 40)
+
+    def test_no_answer_records_nothing_and_keeps_what_was_known(self):
+        from services.captions import hub
+
+        def offline(url):
+            raise OSError("no network")
+
+        with self.assertLogs("services.captions.hub", "INFO"):
+            self.assertFalse(hub.check(self.root, get=offline, now=1000.0))
+        self.assertFalse((self.root / models.HUB_FILE).exists())
+        self.assertTrue(hub.due(self.root, now=1000.0))
+        hub.check(self.root, get=lambda url: self.answer(), now=1000.0)
+        with self.assertLogs("services.captions.hub", "WARNING"):
+            self.assertFalse(hub.check(self.root, get=lambda url: {"sha": 5}, now=99999.0))
+        self.assertEqual(models.read_hub(self.root)["checked"], 1000)
+
+    def test_the_hub_is_asked_with_the_app_s_generic_user_agent_only(self):
+        from services.captions import hub
+
+        seen = {}
+
+        class Response:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {}
+
+        def get(url, **kwargs):
+            seen.update(kwargs)
+            return Response()
+
+        from types import SimpleNamespace
+
+        with mock.patch.object(hub, "requests", SimpleNamespace(get=get)):
+            hub._get("https://huggingface.co/api/models/x/revision/main")
+        self.assertEqual(seen["headers"], {"User-Agent": DEFAULT_USER_AGENT})
+        self.assertEqual(seen["params"], {"blobs": "true"})
 
 
 class TokenizersWheelTests(unittest.TestCase):

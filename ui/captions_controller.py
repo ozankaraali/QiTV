@@ -232,6 +232,7 @@ class CaptionsController(QObject):
 
     changed = Signal()  # the row's state or text changed: the panel shows it again
     _scored = Signal()  # this computer's speed is measured (from the benchmark's thread)
+    _hub_checked = Signal(bool)  # 2.16: the Hub answered (from its thread): our models changed
     # Plan 4: a chunk of the film's band levels (its location, start_ms, frame_ms, the chunk),
     # while asked (want_levels); and a film's run began or they went off (levels_from moved)
     levels = Signal(str, int, int, object)
@@ -299,6 +300,8 @@ class CaptionsController(QObject):
         # the video file they come back on for once this computer's speed is known (_on_scored)
         self._auto_pending: Any = None
         self._scored.connect(self._on_scored)
+        self._hub_checked.connect(self._on_hub_checked)
+        self._hub_asked = False  # 2.16: the Hub was asked while QiTV runs (services.captions.hub)
         self._download: Any = None
         self._percent = 0
         self._unpacking = False
@@ -1273,22 +1276,62 @@ class CaptionsController(QObject):
             self._offer_faster()
         self.changed.emit()
 
+    # ---- 2.16: our own models' newest files (services.captions.hub) --------------------------
+    def _ask_hub(self) -> None:
+        """Captions are on: our models' repositories are looked up on the Hub (once while QiTV
+        runs, at most once a day), on a thread of its own."""
+        if self._hub_asked:
+            return
+        self._hub_asked = True
+        import threading
+
+        from services.captions import hub
+
+        def ask() -> None:
+            changed = False
+            try:
+                if hub.due():
+                    changed = hub.check()
+            except Exception as error:  # (the models read what they have)
+                logger.warning(
+                    "AI captions: the models' newest files were not looked up: %s", error
+                )
+            try:
+                self._hub_checked.emit(changed)  # (a signal: the GUI thread hears it)
+            except RuntimeError:
+                pass  # QiTV closed meanwhile
+
+        threading.Thread(target=ask, name="qitv-captions-hub", daemon=True).start()
+
+    def _on_hub_checked(self, changed: bool) -> None:
+        """A model's files on the Hub changed: what is here is looked at again, and a model in
+        use that has older ones gets the new ones unasked (`_fetch_extra`); one not here yet
+        downloads them in place of its pins."""
+        if not changed:
+            return
+        self._disk.clear()
+        if self._enabled:
+            self._offer_specialist()
+        self.changed.emit()
+
     # ---- 2.12.1: what a language's model brings beside it (the Turkish model's LM) ----------
     def _fetch_extra(self, key: str) -> None:
         """The model of `key` is here; what came with its download since (models.EXTRAS: the
         Turkish LM, for an install from before it; 2.13.2, models.UPDATES: the translation
-        model's new graph, for one with the old) comes unasked, once while QiTV runs, when
-        nothing else asks or downloads (else at the next start). The model writes meanwhile."""
+        model's new graph, for one with the old; 2.16: the Hub's newer files of the Turkish
+        model) comes unasked, once while QiTV runs, when nothing else asks or downloads (else at
+        the next start). The model writes meanwhile."""
         from services.captions import models
 
-        extra = models.EXTRAS.get(key) or models.UPDATES.get(key)
-        if extra is None or extra in self._offered or self._here(extra):
+        for extra in (models.EXTRAS.get(key), models.UPDATES.get(key)):
+            if extra is None or extra in self._offered or self._here(extra):
+                continue
+            if self._asking or self._download is not None:
+                return
+            self._offered.add(extra)
+            self._fetching = extra
+            self._start_download()
             return
-        if self._asking or self._download is not None:
-            return
-        self._offered.add(extra)
-        self._fetching = extra
-        self._start_download()
 
     def _extra_arrived(self) -> None:
         """The Turkish LM came: the captions process reads Turkish with it from the next piece,
@@ -1300,12 +1343,16 @@ class CaptionsController(QObject):
         if self._fetching == models.TURKISH_LM_KEY:
             if self._enabled and self._process.running():
                 self._process.send("turkish_lm", str(models.model_paths(self._tier).turkish_lm))
+        elif self._fetching == models.TURKISH_UPDATE_KEY:
+            logger.info(
+                "AI captions: the Turkish model's newest files are here (from its next load)"
+            )
         else:
             logger.info(
                 "AI captions: the translation model's new graph is here (from its next load)"
             )
         self._offer_translation()
-        self._offer_specialist()
+        self._offer_specialist()  # (the Turkish LM came: its model's newer files may come next)
         self.changed.emit()
 
     def _extra_failed(self, reason: str) -> bool:
@@ -1320,8 +1367,12 @@ class CaptionsController(QObject):
         if fetching in models.UPDATES.values():
             if reason != CANCELLED:
                 logger.warning(
-                    "AI captions: the translation model's new graph did not download (%s); it "
-                    "translates with the one it has",
+                    "AI captions: %s did not download (%s); it reads with what it has",
+                    (
+                        "the Turkish model's newest files"
+                        if fetching == models.TURKISH_UPDATE_KEY
+                        else "the translation model's new graph"
+                    ),
                     reason,
                 )
             self.changed.emit()
@@ -1381,6 +1432,7 @@ class CaptionsController(QObject):
     def _enable(self, tier: str) -> None:
         self._tier = tier
         self._enabled = True
+        self._ask_hub()
         self._starting = time.monotonic()  # "Starting captions…" till their first words
         self._forget_cues()
         self._resolve_language()
@@ -1420,6 +1472,9 @@ class CaptionsController(QObject):
                 "vad": str(paths.vad),
                 # the specialists that are here (2.9.6: each comes once its language is wanted)
                 "turkish": self._folder("turkish", paths.turkish),  # 2.10: our Turkish Moonshine
+                # 2.16: its encoder and decoder as read (the Hub's newer ones once all came)
+                "turkish_encoder": self._folder("turkish", paths.turkish_encoder),
+                "turkish_decoder": self._folder("turkish", paths.turkish_decoder),
                 # 2.12.1: its language model, once here beside it (an older child ignores it)
                 "turkish_lm": (
                     self._folder(models.TURKISH_LM_KEY, paths.turkish_lm)
