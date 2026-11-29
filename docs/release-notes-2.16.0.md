@@ -86,6 +86,12 @@ others' distributions, which may have malware.**
   them quietly, checks each one, and reads Turkish with them from the next time captions start.
   Until all of them have arrived, the files you have keep working, and the files an older QiTV
   on the same computer reads stay as they are.
+- **The first update is already there: fewer Turkish mistakes.** A new language model takes
+  out what the speech model already knows about Turkish before adding its own, and the model's
+  files were quantized again, closer to the full model. On our test sets, words wrong fall
+  from 8.3 to 7.9 in every 100 on read speech (Common Voice), and on TV drama from 10.8 to 10.4,
+  13.5 to 13.1 and 17.7 to 17.2. It costs about 12 % more processor time than before. The download is
+  334 MB, once.
 
 ### On the phone
 - **The Library chooses its provider.** With two providers or more that have films or series,
