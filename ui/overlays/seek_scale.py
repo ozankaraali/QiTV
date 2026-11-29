@@ -63,6 +63,11 @@ def programme_at(spans: Sequence[Span], t: float) -> Optional[Span]:
     return None
 
 
+def _reached(span: Span, start: float, end: float) -> bool:
+    """`span` still overlaps the timeline `[start, end]`."""
+    return span.start <= end and span.end > start
+
+
 def tick_step(span: float) -> float:
     """The smallest round step that gives at most eight ticks over ``span``."""
     for step in _TICK_STEPS:
@@ -96,6 +101,7 @@ class ScaleState:
         self._shown: Optional[Scale] = None  # what the last frame() drew
         self._anchor: Optional[float] = None  # start of the placed 3 h window
         self._programme: Optional[Span] = None
+        self._fresh = True  # a scale just chosen: nothing of it drawn yet to keep
 
     def reset(self) -> None:
         """A new channel: no choice, no anchor."""
@@ -103,10 +109,12 @@ class ScaleState:
         self._shown = None
         self._anchor = None
         self._programme = None
+        self._fresh = True
 
     def choose(self, scale: Scale) -> None:
         self._chosen = scale
         self._shown = None
+        self._fresh = True
 
     def step(self, offered: tuple[Scale, ...]) -> Scale:
         """Choose the next offered scale after the current one (cyclic)."""
@@ -124,6 +132,18 @@ class ScaleState:
         self.choose(nxt)
         return nxt
 
+    def offers(
+        self,
+        start: float,
+        end: float,
+        position: float,
+        spans: Sequence[Span],
+        *,
+        frozen: bool,
+    ) -> tuple[Scale, ...]:
+        """The scales `frame` offers for these arguments, changing nothing."""
+        return self._offers(start, end, self._programme_for(start, end, position, spans, frozen))
+
     def frame(
         self,
         start: float,
@@ -132,13 +152,44 @@ class ScaleState:
         spans: Sequence[Span],
         *,
         frozen: bool,
+        default: bool = False,
     ) -> Frame:
-        p = programme_at(spans, position)
-        if frozen and self._programme is not None:
-            p = self._programme  # a drag or a pause keeps the programme it began in
-        elif not frozen:
+        """The range to draw. `frozen`: a drag or a pause, the range stays; `default`: the
+        default scale (`offered[0]`) whatever was chosen, the choice kept (a bar too narrow
+        for the chip)."""
+        kept = self._programme
+        if self._fresh or (frozen and kept is not None and not _reached(kept, start, end)):
+            # A scale just chosen (a pause has nothing of it to keep), or the timeline slid
+            # past what the drag or pause kept: drawn anew.
+            frozen = False
+        self._fresh = False
+        p = self._programme_for(start, end, position, spans, frozen)
+        if not frozen:
             self._programme = p
 
+        offers = self._offers(start, end, p)
+        scale = offers[0] if default else self._current(offers)
+        if not default:
+            self._shown = scale
+        if scale == Scale.PROGRAMME and p is not None:
+            view = View(max(p.start, start), p.end, min(p.end, end))
+            return Frame(scale, offers, view, p)
+        if scale == Scale.HOURS:
+            return Frame(scale, offers, self._hours_view(start, end, position, frozen), p)
+        return Frame(scale, offers, View(start, end, end), p)
+
+    def _programme_for(
+        self, start: float, end: float, position: float, spans: Sequence[Span], frozen: bool
+    ) -> Optional[Span]:
+        """The programme the range is for: a drag or a pause keeps the one it began in, while
+        the timeline still reaches it (a buffer evicting its oldest may slide past it)."""
+        kept = self._programme
+        if frozen and not self._fresh and kept is not None and _reached(kept, start, end):
+            return kept
+        return programme_at(spans, position)
+
+    @staticmethod
+    def _offers(start: float, end: float, p: Optional[Span]) -> tuple[Scale, ...]:
         offered: list[Scale] = []
         if p is not None:
             length = min(p.end, end) - max(p.start, start)
@@ -147,16 +198,7 @@ class ScaleState:
         if end - start >= OFFER_RATIO * HOURS_S:
             offered.append(Scale.HOURS)
         offered.append(Scale.ALL)
-        offers = tuple(offered)
-
-        scale = self._current(offers)
-        self._shown = scale
-        if scale == Scale.PROGRAMME and p is not None:
-            view = View(max(p.start, start), p.end, min(p.end, end))
-            return Frame(scale, offers, view, p)
-        if scale == Scale.HOURS:
-            return Frame(scale, offers, self._hours_view(start, end, position, frozen), p)
-        return Frame(scale, offers, View(start, end, end), p)
+        return tuple(offered)
 
     def _current(self, offers: tuple[Scale, ...]) -> Scale:
         if self._chosen is None:
@@ -175,6 +217,9 @@ class ScaleState:
             self._anchor = None  # following live: the window trails the edge
             return View(max(start, live_from), end, end)
         a = self._anchor
+        if a is not None and (a + HOURS_S <= start or a >= end):
+            a = self._anchor = None  # the timeline slid past it: placed anew, as if not frozen
+            frozen = False
         if a is not None and a <= position <= a + HOURS_S:
             pass  # still inside the placed window
         elif not frozen:

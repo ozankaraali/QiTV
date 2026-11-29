@@ -102,6 +102,54 @@ class SeekScaleTests(unittest.TestCase):
         self.assertEqual(s.frame(*DAY, -100.0, [], frozen=False).view, View(-10_800.0, 0.0, 0.0))
         self.assertEqual(s.frame(*DAY, -20_000.0, [], frozen=True).view, View(-10_800.0, 0.0, 0.0))
 
+    def test_a_frozen_programme_the_timeline_slid_past_is_dropped(self):
+        # Paused while the buffer evicted its oldest: the timeline starts after the film ended.
+        s = ScaleState()
+        s.frame(*DAY, -4_140.0, [FILM], frozen=False)
+        f = s.frame(4_000.0, 90_400.0, 5_000.0, [FILM], frozen=True)
+        self.assertIsNone(f.programme)
+        self.assertEqual(f.offered, (Scale.HOURS, Scale.ALL))
+        self.assertEqual(f.view, View(4_000.0, 14_800.0, 14_800.0))
+
+    def test_a_frozen_anchor_the_timeline_slid_past_is_dropped(self):
+        s = ScaleState()
+        s.choose(Scale.HOURS)
+        s.frame(*DAY, -40_000.0, [], frozen=False)  # placed at -45 400 … -34 600
+        f = s.frame(-30_000.0, 56_400.0, -20_000.0, [], frozen=True)
+        self.assertLessEqual(f.view.start, f.view.end)
+        self.assertEqual(f.view, View(-25_400.0, -14_600.0, -14_600.0))
+
+    def test_offers_says_what_frame_offers_and_changes_nothing(self):
+        s = ScaleState()
+        s.choose(Scale.HOURS)
+        offers = s.offers(*DAY, -40_000.0, [FILM], frozen=False)
+        self.assertEqual(offers, (Scale.HOURS, Scale.ALL))  # no programme at -40 000
+        self.assertEqual(
+            s.frame(*DAY, -4_140.0, [FILM], frozen=False).offered,
+            s.offers(*DAY, -4_140.0, [FILM], frozen=False),
+        )
+        # It placed no 3 h window: the frame still places it where the position is.
+        f = s.frame(*DAY, -40_000.0, [], frozen=False)
+        self.assertEqual(f.view, View(-45_400.0, -34_600.0, -34_600.0))
+
+    def test_a_scale_chosen_while_paused_is_placed_where_the_position_is(self):
+        s = ScaleState()
+        s.frame(*DAY, -40_000.0, [], frozen=True)  # paused far back, in the default 3 h
+        s.choose(Scale.ALL)
+        s.frame(*DAY, -40_000.0, [], frozen=True)
+        s.choose(Scale.HOURS)  # nothing of this scale to keep yet: placed at the position
+        f = s.frame(*DAY, -40_000.0, [], frozen=True)
+        self.assertEqual(f.view, View(-45_400.0, -34_600.0, -34_600.0))
+        self.assertEqual(s.frame(*DAY, -20_000.0, [], frozen=True).view, f.view)  # then kept
+
+    def test_the_default_frame_keeps_the_choice(self):
+        s = ScaleState()
+        s.choose(Scale.ALL)
+        f = s.frame(*DAY, -4_140.0, [FILM], frozen=False, default=True)
+        self.assertEqual(f.scale, Scale.PROGRAMME)
+        self.assertEqual(f.view, View(-4_800.0, 3_300.0, 0.0))
+        self.assertEqual(s.frame(*DAY, -4_140.0, [FILM], frozen=False).scale, Scale.ALL)
+
 
 if __name__ == "__main__":
     unittest.main()
