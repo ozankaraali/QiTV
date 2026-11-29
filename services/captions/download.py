@@ -37,6 +37,8 @@ from services.captions.models import (
     Unsupported,
     captions_root,
     has_contents,
+    hub_in_use,
+    keep_hub,
     mark_verified,
     missing,
     settle_hub,
@@ -257,6 +259,7 @@ class _DownloadWorker(QObject):
 
     def _run(self) -> None:
         downloads = self._plan(self._tier)
+        spare = hub_in_use(self._root)  # 2.16: what the models read as it begins (settle_hub)
         self._total = sum(download.file.size for download in downloads)
         self._root.mkdir(parents=True, exist_ok=True)
         need = space_needed(downloads)
@@ -269,14 +272,20 @@ class _DownloadWorker(QObject):
             self._total // _MB,
             self._tier,
         )
-        with requests.Session() as session:
-            session.headers["User-Agent"] = DEFAULT_USER_AGENT
-            for download in downloads:
-                self._fetch(session, download)
-                self._base += download.file.size
-                self._show(0, force=True)
-                if not download.file.extract:
-                    mark_verified(self._root, download.key(self._root), download.file.sha256)
+        try:
+            with requests.Session() as session:
+                session.headers["User-Agent"] = DEFAULT_USER_AGENT
+                for download in downloads:
+                    self._fetch(session, download)
+                    self._base += download.file.size
+                    self._show(0, force=True)
+                    if not download.file.extract:
+                        mark_verified(self._root, download.key(self._root), download.file.sha256)
+        finally:  # 2.16: a model whose Hub files all came is read by them, whatever fails next
+            try:
+                keep_hub(self._root)
+            except (OSError, ValueError) as e:
+                logger.warning("AI captions: the models' newest files were not recorded: %s", e)
         archives = [download for download in downloads if download.file.extract]
         if archives:
             self.preparing.emit()
@@ -284,7 +293,7 @@ class _DownloadWorker(QObject):
             self._unpack(download)
         logger.info("AI captions: the %s model is in place", self._tier)
         try:  # 2.16: a model whose Hub files all came reads them; hub/'s older ones go
-            settle_hub(self._root)
+            settle_hub(self._root, spare)
         except (OSError, ValueError) as e:
             logger.warning("AI captions: the models' newest files were not settled: %s", e)
 

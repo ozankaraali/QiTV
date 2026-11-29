@@ -1139,7 +1139,10 @@ class HubTests(DownloadTestCase):
         self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
         c_path = self.paths()[1]
         self.assertEqual(c_path.read_bytes(), c_decoder)
-        self.assertFalse(b_path.parent.exists())  # B's went, and its record
+        # B's stays one download more (a captions process may be starting with it) ...
+        self.assertTrue(b_path.exists())
+        models.settle_hub(self.root)  # ... and goes at the next
+        self.assertFalse(b_path.parent.exists())  # with its record
         verified = models.read_verified(self.root)
         self.assertNotIn(b_path.relative_to(self.root).as_posix(), verified)
         self.assertIn(c_path.relative_to(self.root).as_posix(), verified)
@@ -1156,6 +1159,38 @@ class HubTests(DownloadTestCase):
         models.settle_hub(self.root)
         self.assertFalse(hubbed.exists())
         self.assertEqual(models.read_hub(self.root)["kept"], {})
+
+    def test_a_fresh_install_whose_lm_failed_keeps_its_files_when_a_newer_commit_comes(self):
+        # the review: nothing said C's files were here, so a newer record made the model "not
+        # here" (its question again) and the next download removed them
+        new_decoder = blob(660, seed=51)
+        c = self.commit(9, **{DECODER: new_decoder, "lm": blob(560, seed=52)})
+        self.server.routes.pop(f"/{REPO}/resolve/{c}/lm/lm.int8.onnx")  # the LM doesn't come
+        with self.assertLogs("services.captions", "WARNING"):
+            self.assertEqual(len(self.fetch("turkish").failed), 1)
+        self.assertTrue(models.installed("turkish", self.root))
+        c_decoder = self.paths()[1]
+        self.commit(10, **{DECODER: blob(670, seed=53)})  # D
+        self.assertTrue(models.installed("turkish", self.root))
+        self.assertEqual(self.paths()[1], c_decoder)
+        models.settle_hub(self.root)
+        models.settle_hub(self.root)
+        self.assertEqual(c_decoder.read_bytes(), new_decoder)
+
+    def test_files_that_came_whole_before_a_newer_commit_are_kept_by_theirs(self):
+        # a download ended (QiTV closed) after its files landed, before it could say so
+        new_encoder = blob(730, seed=54)
+        self.commit(11, **{ENCODER: new_encoder})
+        for download in models.needed("turkish", self.root):
+            download.target.parent.mkdir(parents=True, exist_ok=True)
+            body = new_encoder if "hub" in download.file.path else self.bodies[download.file.path]
+            download.target.write_bytes(body)
+            models.mark_verified(self.root, download.key(self.root), sha(body))
+        self.assertEqual(models.read_hub(self.root)["kept"], {})
+        self.commit(12, **{ENCODER: blob(740, seed=55)})
+        self.assertIn("turkish", models.read_hub(self.root)["kept"])
+        self.assertTrue(models.installed("turkish", self.root))
+        self.assertEqual(self.paths()[0].read_bytes(), new_encoder)
 
     def test_a_file_not_as_the_record_says_fails_and_the_pins_still_read(self):
         self.assertEqual(self.fetch("turkish").failed, [])
@@ -1214,13 +1249,23 @@ class HubCheckTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
 
-    @staticmethod
-    def answer(commit: str = "1" * 40, **files: Any) -> dict:
+    FILES = {
+        "onnx/" + ENCODER: (70, "5" * 64),
+        "onnx/" + DECODER: (60, "6" * 64),
+        "lm/lm.int8.onnx": (40, "2" * 64),
+    }
+
+    @classmethod
+    def answer(cls, commit: str = "1" * 40, **changed: Any) -> dict:
         siblings = [
             {"rfilename": "onnx/tokens.txt", "size": 9, "blobId": "f" * 40},  # not in LFS
             {"rfilename": "README.md", "size": 3, "lfs": {"sha256": "0" * 64, "size": 3}},
         ]
-        for path, (size, digest) in files.items():
+        files = {**cls.FILES, **changed}
+        for path, value in files.items():
+            if value is None:
+                continue
+            size, digest = value
             siblings.append(
                 {"rfilename": path, "size": size, "lfs": {"sha256": digest, "size": size}}
             )
@@ -1229,19 +1274,20 @@ class HubCheckTests(unittest.TestCase):
     def test_only_qitv_s_files_kept_in_lfs_are_recorded(self):
         from services.captions import hub
 
-        lm = ("lm/lm.int8.onnx", (40, "2" * 64))
-        answer = self.answer(**{lm[0]: lm[1], "lm/other.onnx": (5, "3" * 64)})
-        self.assertEqual(hub.parse(REPO, answer), {"commit": "1" * 40, "files": dict([lm])})
+        answer = self.answer(**{"lm/other.onnx": (5, "3" * 64)})
+        self.assertEqual(hub.parse(REPO, answer), {"commit": "1" * 40, "files": self.FILES})
         for bad in (None, [], {"sha": "nope"}, {"siblings": []}):
             self.assertIsNone(hub.parse(REPO, bad))
-        broken = self.answer(**{lm[0]: (40, "not a sha")})
-        self.assertEqual(hub.parse(REPO, broken)["files"], {})
+        # the review: an answer without a file QiTV reads (moved, not in LFS, a sha that isn't
+        # one) is not "back to the pins": it changes nothing
+        self.assertIsNone(hub.parse(REPO, self.answer(**{"lm/lm.int8.onnx": None})))
+        self.assertIsNone(hub.parse(REPO, self.answer(**{"lm/lm.int8.onnx": (40, "not a sha")})))
 
     def test_a_check_records_the_answer_and_says_when_files_changed(self):
         from services.captions import hub
 
         asked = []
-        answer = self.answer(**{"lm/lm.int8.onnx": (40, "2" * 64)})
+        answer = self.answer()
 
         def get(url):
             asked.append(url)

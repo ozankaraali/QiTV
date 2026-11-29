@@ -831,9 +831,12 @@ def _write_hub(root: Path, hub: dict) -> None:
 
 def record_hub(root: Path, checked: float, repos: dict[str, dict]) -> bool:
     """The Hub's answer (services.captions.hub): each repository's latest record, the time
-    asked. True when a commit's files differ from what was recorded."""
+    asked. A model whose files of the commit it replaces are all here is kept by that commit
+    first (a download that ended before it could say so). True when a commit's files differ
+    from what was recorded."""
     with _hub_lock:
         hub = read_hub(root)
+        hub["kept"] = _kept_now(root, hub, read_verified(root))
         changed = any(
             hub["repos"].get(name, {}).get("files") != entry["files"]
             for name, entry in repos.items()
@@ -842,6 +845,41 @@ def record_hub(root: Path, checked: float, repos: dict[str, dict]) -> bool:
         hub["checked"] = checked
         _write_hub(root, hub)
     return changed
+
+
+def _kept_now(base: Path, hub: dict, verified: dict[str, str]) -> dict:
+    """hub's kept records, with each model whose latest commit's files are all here kept by
+    that commit (none for a commit whose files are the pins: nothing of hub/ is read then)."""
+    kept = dict(hub["kept"])
+    for key in HUB_FILES:
+        record = _records(key, hub)[0]
+        if not record or not _whole(_hub_set(key, base, record), base, verified):
+            continue
+        entry = record[_key_repo(key)]
+        pins = {pin.path: pin for pin in _pins(key)}
+        pinned = {
+            f.path: (pins[f.local].size, pins[f.local].sha256)
+            for f in HUB_FILES[key]
+            if f.local in pins
+        }
+        mine = {path: value for path, value in entry["files"].items() if path in pinned}
+        if all(mine.get(path, pin) == pin for path, pin in pinned.items()):
+            kept.pop(key, None)
+        else:
+            kept[key] = {"commit": entry["commit"], "files": mine}
+    return kept
+
+
+def keep_hub(root: Optional[Path] = None) -> None:
+    """A model whose latest commit's files are all here is kept by that commit (the download
+    worker says so as its files land, even when a later one fails)."""
+    base = _root(root)
+    with _hub_lock:
+        hub = read_hub(base)
+        kept = _kept_now(base, hub, read_verified(base))
+        if kept != hub["kept"]:
+            hub["kept"] = kept
+            _write_hub(base, hub)
 
 
 def _key_repo(key: str) -> str:
@@ -927,37 +965,29 @@ def _hub_update(key: str, base: Path) -> list[Download]:
     return downloads
 
 
-def settle_hub(root: Optional[Path] = None) -> None:
+def hub_in_use(root: Optional[Path] = None) -> frozenset[Path]:
+    """The hub/ folders the models read now (a download spares them: `settle_hub`)."""
+    base = _root(root)
+    hub, verified = read_hub(base), read_verified(base)
+    used = (_in_place(key, base, hub, verified) or [] for key in HUB_FILES)
+    return frozenset(d.target.parent for downloads in used for d in downloads)
+
+
+def settle_hub(root: Optional[Path] = None, spare: frozenset[Path] = frozenset()) -> None:
     """After a download: each model whose latest commit's files all came is kept by that commit
     (read by it even once a newer one is recorded, until that one's files come too); then hub/'s
-    files no model reads and no latest commit has (in place or on their way: a ".part" resumes)
-    are removed with their records (one in use, as a running model's on Windows, stays till a
-    later time)."""
+    files that no model reads, no latest commit has (in place or on their way: a ".part"
+    resumes) and `spare` doesn't name (what was read as the download began: a captions process
+    may be starting with it; a later download removes it) go, with their records (one in use, as
+    a running model's on Windows, stays till a later time)."""
     base = _root(root)
     with _hub_lock:
         hub, verified = read_hub(base), read_verified(base)
-        kept = dict(hub["kept"])
-        for key in HUB_FILES:
-            record = _records(key, hub)[0]
-            if not record or not _whole(_hub_set(key, base, record), base, verified):
-                continue
-            repo = _key_repo(key)
-            entry = record[repo]
-            pins = {pin.path: pin for pin in _pins(key)}
-            pinned = {
-                f.path: (pins[f.local].size, pins[f.local].sha256)
-                for f in HUB_FILES[key]
-                if f.local in pins
-            }
-            mine = {path: value for path, value in entry["files"].items() if path in pinned}
-            if all(mine.get(path, pin) == pin for path, pin in pinned.items()):
-                kept.pop(key, None)  # the pins are the latest: nothing of hub/ is read
-            else:
-                kept[key] = {"commit": entry["commit"], "files": mine}
+        kept = _kept_now(base, hub, verified)
         if kept != hub["kept"]:
             hub["kept"] = kept
             _write_hub(base, hub)
-        keep: set[Path] = set()
+        keep: set[Path] = set(spare)
         folders: set[Path] = set()
         for key in HUB_FILES:
             folders.add(base / _HUB_FOLDERS[key] / HUB_FOLDER)
@@ -1126,8 +1156,8 @@ def space_used(root: Optional[Path] = None) -> int:
     base = _root(root)
     for folder, _dirs, files in os.walk(base):
         for name in files:
-            if name == "speed.json" and Path(folder) == base:
-                continue
+            if name in ("speed.json", HUB_FILE) and Path(folder) == base:
+                continue  # (2.16: nor what the Hub said: nothing downloaded)
             try:
                 total += os.lstat(os.path.join(folder, name)).st_size
             except OSError:
@@ -1138,7 +1168,7 @@ def space_used(root: Optional[Path] = None) -> int:
 def delete_all(root: Optional[Path] = None) -> None:
     """Remove everything AI captions downloaded (call it while nothing downloads or runs)."""
     base = _root(root)
-    with _verified_lock:
+    with _hub_lock, _verified_lock:
         shutil.rmtree(base, ignore_errors=True)
     if base.exists():
         logger.warning("Some AI captions files could not be deleted")

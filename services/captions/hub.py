@@ -4,8 +4,9 @@ Hub (models.HUB_FILES says which files of which repository QiTV reads). No Qt.
 `check()` asks the Hub for each repository's latest commit and its files' sizes and sha256 (one
 small request each: /api/models/<repo>/revision/main with the files' LFS details) and records
 what it says in hub.json (models.record_hub); a download of a model then fetches those files,
-checked against that sha256 (models.needed, models.TURKISH_UPDATE_KEY). A file the Hub doesn't
-keep in LFS, a path it doesn't have, or an answer that isn't well formed leaves the pin. It runs
+checked against that sha256 (models.needed, models.TURKISH_UPDATE_KEY). An answer without every
+file QiTV reads there, in LFS (whose sha256 the Hub states), or not well formed, changes nothing:
+the models read what they have. It runs
 on a worker thread, at most once a day (`due`), and an answer that doesn't come changes nothing
 (the models read what they have).
 """
@@ -55,6 +56,8 @@ def parse(repo: str, answer: Any) -> Optional[dict]:
         size, sha = lfs.get("size"), lfs.get("sha256")
         if type(size) is int and size > 0 and models.is_sha256(sha):
             files[sibling["rfilename"]] = (size, sha)
+    if set(files) != wanted:
+        return None  # a file QiTV reads isn't there as it should be: what's here stays
     return {"commit": answer["sha"], "files": files}
 
 
