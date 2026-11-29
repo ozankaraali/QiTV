@@ -103,9 +103,11 @@ class ScaleState:
         self._trailing: Optional[float] = None  # start of the last 3 h drawn following live
         self._programme: Optional[Span] = None
         self._fresh = True  # a scale just chosen: nothing of it drawn yet to keep
+        self.revision = 0  # each choice and reset: a frame kept for the arguments is stale
 
     def reset(self) -> None:
         """A new channel: no choice, no anchor."""
+        self.revision += 1
         self._chosen = None
         self._shown = None
         self._anchor = None
@@ -114,6 +116,7 @@ class ScaleState:
         self._fresh = True
 
     def choose(self, scale: Scale) -> None:
+        self.revision += 1
         self._chosen = scale
         self._shown = None
         self._fresh = True

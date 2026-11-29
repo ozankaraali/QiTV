@@ -824,6 +824,13 @@ class Transport(Overlay):
         self._framed_at: Optional[float] = None  # the position the bar was last drawn for
         self._asked: Optional[float] = None  # the point a seek was asked for (`note_seek_target`)
         self._asked_seen = False  # a state's position was up to _ASKED_REACH_S short of it
+        # 2.16: worked out once for what they depend on (a move laid the guide over the bar out
+        # some 30 times, and built the card twice): each memo is (its key, its value).
+        self._offered_memo: Optional[tuple[tuple, tuple[Scale, ...]]] = None
+        self._frame_memo: Optional[tuple[tuple, Frame]] = None
+        self._guide_memo: Optional[tuple[tuple, bool]] = None
+        self._card_memo: Optional[tuple[tuple, Optional[_Card]]] = None
+        self._pictures_made = 0  # picture_ready()s: a picture at hand may have come
         self._edge_lag: float | None = None
         self._catching_up = False
         self._stalled = False  # the source stalled at the live edge: `WAITING` ...
@@ -1082,6 +1089,7 @@ class Transport(Overlay):
         for mirror in tuple(self._mirrors):
             if isValid(mirror):
                 mirror.picture_ready()
+        self._pictures_made += 1
         self._hover_changed()
 
     @_mirrored
@@ -1665,14 +1673,16 @@ class Transport(Overlay):
         tl = self._timeline
         if tl is None or not self._timeshift:
             return (Scale.ALL,)
-        return self._scale.offers(
-            tl.start,
-            tl.end,
-            tl.position,
-            self._spans,
-            frozen=self._frozen(),
-            at=self._programme_point(),
+        frozen = self._frozen()
+        key = (tl, self._spans, frozen, self._asked, self._scale.revision)
+        memo = self._offered_memo
+        if memo is not None and memo[0] == key:
+            return memo[1]
+        offered = self._scale.offers(
+            tl.start, tl.end, tl.position, self._spans, frozen=frozen, at=self._programme_point()
         )
+        self._offered_memo = (key, offered)
+        return offered
 
     def _programme_point(self) -> float:
         """Where the bar's programme is looked up: the position, else the point a seek was
@@ -1686,10 +1696,24 @@ class Transport(Overlay):
 
     def _frame(self) -> Frame:
         """What the bar spans now: the chosen scale where the chip shows, else the default
-        one (the choice is kept for when the chip shows again)."""
+        one (the choice is kept for when the chip shows again). Worked out once per state
+        (the timeline, the guide, a drag or a pause, the point asked, the chip, the choice):
+        asked again for them, the scale model gives the same."""
         tl = self._timeline
         assert tl is not None
         chip = any(name.startswith(_SCALE) for name in self._layout())
+        key = (
+            tl,
+            self._spans,
+            self._drag is not None,
+            self._paused,
+            self._asked,
+            chip,
+            self._scale.revision,
+        )
+        memo = self._frame_memo
+        if memo is not None and memo[0] == key:
+            return memo[1]
         frame = self._scale.frame(
             tl.start,
             tl.end,
@@ -1700,6 +1724,7 @@ class Transport(Overlay):
             at=self._programme_point(),
         )
         self._framed_at = tl.position
+        self._frame_memo = (key, frame)
         return frame
 
     def _shown_lag(self) -> float:
@@ -2104,13 +2129,19 @@ class Transport(Overlay):
         tl = self._timeline
         if tl is None or tl.end <= tl.start or not self._spans:
             return False
+        key = (tl.start, tl.end, tl.parts, self._spans, self.width())
+        memo = self._guide_memo
+        if memo is not None and memo[0] == key:
+            return memo[1]  # (each `_layout` asks it: once per state)
         un = ui_units(self.width())
         x, width = float(un.px(3)), float(self.width() - 2 * un.px(3))  # the bar's (`_layout_at`)
-        if width <= 0:
-            return False
-        gap = GAP_PX / width if len(tl.parts) > 1 else 0.0
-        bar = _BarMap(tl.start, tl.end, junctions(tl.parts), gap)
-        return bool(self._guide_extents(bar, x, width, tl.start, tl.end))
+        on = False
+        if width > 0:
+            gap = GAP_PX / width if len(tl.parts) > 1 else 0.0
+            bar = _BarMap(tl.start, tl.end, junctions(tl.parts), gap)
+            on = bool(self._guide_extents(bar, x, width, tl.start, tl.end))
+        self._guide_memo = (key, on)
+        return on
 
     def _guide_extents(
         self, bar: _BarMap, x: float, width: float, start: float, end: float
@@ -2701,12 +2732,39 @@ class Transport(Overlay):
     # ---- the card over the bar ----------------------------------------------------------------
 
     def _card(self) -> Optional[_Card]:
-        """The card over the time-shift bar now, as drawn (None: none)."""
+        """The card over the time-shift bar now, as drawn (None: none): built once for what it
+        depends on (`_card_key`), so a move or a tick asks the source once."""
+        key = self._card_key()
+        memo = self._card_memo
+        if memo is not None and memo[0] == key:
+            return memo[1]
         what = self._card_what()
-        if what is None:
-            return None
-        card, span, x = what
-        return self._card_layout(card, span, x)
+        card = None if what is None else self._card_layout(*what)
+        self._card_memo = (key, card)
+        return card
+
+    def _card_key(self) -> tuple:
+        """What the card depends on: the timeline and the guide, the controls' places, what the
+        bar spans, the pointer, a press and a drag, the picture asked last and the pictures
+        made, and the clock's second (its time of day)."""
+        tl = self._timeline
+        if not self._timeshift or self._audio or tl is None or not self.isVisible():
+            return ()
+        hover, at = self._hover_pos, self._pressed_at
+        return (
+            tl,
+            self._spans,
+            self._layout(),
+            self._frame(),
+            self._drag,
+            None if hover is None else (hover.x(), hover.y()),
+            None if at is None else (at.x(), at.y()),
+            self._pressed_block,
+            self._fetched,
+            self._source,
+            self._pictures_made,
+            math.floor(self._now().timestamp()),
+        )
 
     def _card_what(self) -> Optional[tuple[HoverCard, Optional[Span], float]]:
         """What the card says, the strip's block it names (None: a moment) and the x its pin

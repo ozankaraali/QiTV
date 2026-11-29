@@ -1364,6 +1364,57 @@ class ScaleTests(unittest.TestCase):
         elapse(PICTURE_REST_MS + 50)
         self.assertEqual(asked[-1], t.hover_card().t)
 
+    def test_a_move_builds_the_card_once_and_asks_the_source_once(self):
+        # The card is built for what it depends on: the move's own update and the repaint it
+        # asks for share it, so the source (a scan of the buffer's segments) is asked once.
+        t = self.wild()
+        t._rest.setInterval(3_600_000)  # (moves only: no rest asks for a picture here)
+        calls: list = []
+
+        def source(second, fetch):
+            calls.append(fetch)
+            return solid(16, 9)
+
+        t.set_picture_source(source)
+        point = self.on_bar(t, DAY - 1_800.0)
+        hover(t, point)
+        QApplication.processEvents()
+        for dx in (5.0, 10.0, 15.0):
+            calls.clear()
+            hover(t, point + QPointF(dx, 0))
+            QApplication.processEvents()  # (the repaint it asked for)
+            t.grab()
+            with self.subTest(dx=dx):
+                self.assertEqual(calls, [False])
+                self.assertIsNotNone(t.hover_card())  # (and asking it again builds nothing)
+                self.assertEqual(calls, [False])
+
+    def test_the_guide_over_the_bar_is_worked_out_once_per_state(self):
+        # Each `_layout` asks whether the guide's programmes make All's strip (a move asks it
+        # some 30 times): worked out once for what it depends on, kept while that stays.
+        t = self.strip_day()
+        starts = [(s.start, s.title) for s in GUIDE]
+        t.hide()  # (hidden, a state is only kept: nothing else lays the guide out meanwhile)
+
+        def later(shift, **changes):
+            edge = DAY + shift
+            return day(end=edge, live_edge=edge, **changes)
+
+        with mock.patch.object(t, "_guide_extents", wraps=t._guide_extents) as extents:
+            t.update_timeline(later(1.0), starts, GUIDE)  # the timeline slid on
+            self.assertEqual(extents.call_count, 0)
+            for _ in range(30):
+                t._layout()
+            self.assertEqual(extents.call_count, 1)
+            t.update_timeline(later(1.0, position=BEHIND + 1.0), starts, GUIDE)  # played on
+            for _ in range(30):
+                t._layout()
+            self.assertEqual(extents.call_count, 1)  # (the position is not what it reads)
+            t.update_timeline(later(2.0), starts, GUIDE)
+            for _ in range(30):
+                t._layout()
+            self.assertEqual(extents.call_count, 2)
+
     def test_a_pointer_resting_on_a_sliding_bar_stops_asking_after_two_minutes(self):
         # Each picture is a segment read and a frame decoded: resting on a bar that slides for
         # five minutes asks one at the rest, then one each time the card's second is over 10 s
