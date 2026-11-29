@@ -815,6 +815,7 @@
     "The AI captions download failed: {reason}": "a toast; reason: why, as the system or the server said it",
     "The PINs were not the same.": "said in the PIN card: the PIN was typed differently the second time",
     "The XMLTV file the guide is read from. Another one loads the guide again.": "help under Settings → Guide → Guide file (XMLTV: a guide's format)",
+    "The bar spans everything you can go back to": "tooltip of the seek bar's scale chip's All segment (buffer, server, archive)",
     "The bar spans the last 3 hours": "tooltip of the seek bar's scale chip's 3 h segment",
     "The bar spans the programme": "tooltip of the seek bar's scale chip's Programme segment",
     "The channel's server didn't send that part": "toast: rewinding past QiTV's buffer into what the channel's server keeps failed",

@@ -142,6 +142,15 @@ class SeekScaleTests(unittest.TestCase):
         self.assertEqual(f.view, View(-45_400.0, -34_600.0, -34_600.0))
         self.assertEqual(s.frame(*DAY, -20_000.0, [], frozen=True).view, f.view)  # then kept
 
+    def test_a_pause_while_following_live_keeps_the_window(self):
+        # 2 h 47 min behind live in the trailing 3 h, paused while live moves on 30 min.
+        s = ScaleState()
+        s.choose(Scale.HOURS)
+        drawn = s.frame(*DAY, -10_020.0, [], frozen=False).view
+        self.assertEqual(drawn, View(-10_800.0, 0.0, 0.0))
+        later = s.frame(-86_400.0 + 1_800.0, 1_800.0, -10_020.0, [], frozen=True).view
+        self.assertEqual(later, drawn)
+
     def test_the_default_frame_keeps_the_choice(self):
         s = ScaleState()
         s.choose(Scale.ALL)

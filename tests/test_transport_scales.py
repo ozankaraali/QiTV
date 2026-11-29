@@ -218,6 +218,8 @@ class ScaleTests(unittest.TestCase):
         t.update_timeline(day(position=DAY - 36_000.0, lag=36_000.0), [], [FILM])
         self.assertEqual(t.scales(), (Scale.HOURS, Scale.ALL))
         self.assertIn("scale:programme", t._layout())
+        dim = t.button_rect("scale:programme").center()
+        self.assertEqual(t.tooltip_at(dim), "The bar spans the programme")  # no key: Z skips it
         self.click(t, "scale:programme")
         self.assertIs(t.scale(), Scale.HOURS)
         self.assertTrue(t.step_scale())
@@ -282,6 +284,59 @@ class ScaleTests(unittest.TestCase):
             )
             self.assertAlmostEqual(t.fraction_of(seek), 0.5, delta=0.002)
             self.assertAlmostEqual(t.fraction_of(seek - 5_400.0), 0.0, delta=0.002)
+
+    def test_a_pause_in_the_trailing_three_hours_keeps_the_knob_where_it_was(self):
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        behind = DAY - 10_020.0  # 2 h 47 min behind live: inside the last 3 h
+        t.update_timeline(day(position=behind, lag=10_020.0, paused=True), [])
+        knob = t.fraction_of(behind)
+        self.assertAlmostEqual(knob, 780.0 / 10_800.0, delta=0.002)
+        t.update_timeline(  # live moves on 30 min while paused
+            day(position=behind, end=DAY + 1_800.0, live_edge=DAY + 1_800.0, paused=True), []
+        )
+        self.assertAlmostEqual(t.fraction_of(behind), knob, delta=0.002)
+        self.assertAlmostEqual(t.fraction_of(DAY - 10_800.0), 0.0, delta=0.002)
+
+    def test_a_press_on_the_knob_over_the_chip_grabs_the_knob(self):
+        # All, half the day back: the knob sits in the bar's middle, over the chip ("3 h").
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        middle = DAY / 2
+        t.update_timeline(day(position=middle, lag=middle), [])
+        self.click(t, "scale:all")
+        seek = t.seek_rect()
+        un = ui_units(1280)
+        radius = (un.px(1.7) + 2 * un.px(0.35)) / 2
+        centre = QPointF(seek.x() + seek.width() * t.fraction_of(middle), seek.center().y())
+        under = [n for n in t._layout() if n.startswith("scale:")]
+        segment = next(
+            t.button_rect(n)
+            for n in under
+            if t.button_rect(n).left() <= centre.x() <= t.button_rect(n).right()
+        )
+        below = QPointF(centre.x(), (segment.top() + centre.y() + radius) / 2)
+        self.assertTrue(segment.contains(below))  # (both the knob's and the chip's)
+        self.assertLess(below.y() - centre.y(), radius)
+        to = QSignalSpy(t.seekToRequested)
+        for point in (centre, below):
+            with self.subTest(y=point.y()):
+                self.assertEqual(t.control_at(point), "seek")
+                QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+                self.assertIsNotNone(t._drag)  # the knob is held
+                QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+                self.assertIs(t.scale(), Scale.ALL)
+        self.assertEqual(to.count(), 2)  # each a seek where it was let go
+
+    def test_z_steps_from_the_scale_shown_now(self):
+        # Programme shown, the controls hidden, a seek 10 h back where the guide knows nothing:
+        # the bar there is 3 h, and the first Z goes on to All.
+        t = self.guided()
+        self.assertIs(t.scale(), Scale.PROGRAMME)
+        t.hide()
+        t.update_timeline(day(position=DAY - 36_000.0, lag=36_000.0), [], [FILM])
+        self.assertTrue(t.step_scale())
+        self.assertIs(t.scale(), Scale.ALL)
 
     def test_a_guide_change_while_paused_moves_nothing(self):
         t = self.guided()

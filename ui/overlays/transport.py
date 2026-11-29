@@ -267,8 +267,7 @@ KEY_HINTS = {
     "scale:programme": (N_("The bar spans the programme"), "Z"),
     # i18n: tooltip of the seek bar's scale chip's 3 h segment
     "scale:hours": (N_("The bar spans the last 3 hours"), "Z"),
-    # i18n: tooltip of the seek bar's scale chip's All segment: the buffer, the server's, the
-    # archive's
+    # i18n: tooltip of the seek bar's scale chip's All segment (buffer, server, archive)
     "scale:all": (N_("The bar spans everything you can go back to"), "Z"),
 }
 # The scale chip's segments (shown with translate(), in their own context: never the channel
@@ -1160,6 +1159,8 @@ class Transport(Overlay):
             else:
                 what = tr("Add to favorites")  # i18n: tooltip of the star after the name
             return key_hint(what, FAVORITE_KEY)
+        if name.startswith(_SCALE) and Scale(name[len(_SCALE) :]) not in self._offered():
+            return translate(KEY_HINTS[name][0])  # dim: Z passes over it
         if name in KEY_HINTS:
             what, key = KEY_HINTS[name]
             return key_hint(translate(what), key)
@@ -2151,7 +2152,8 @@ class Transport(Overlay):
         return rects[name]
 
     def tick_marks(self) -> list[tuple[float, str, QRectF | None]]:
-        """The bar's programme ticks: (x, shown label, label box or None when dropped)."""
+        """The bar's ticks, the programmes' starts or else the clock's round times (as
+        `_tick_times`): (x, shown label, label box or None when dropped)."""
         seek = self._layout().get("seek")
         if seek is None or not self._timeshift:
             return []
@@ -2490,9 +2492,24 @@ class Transport(Overlay):
             p.restore()
         return QPointF(seek.x() + seek.width() * frac, seek.center().y())
 
+    @staticmethod
+    def _knob_ring(un: Units) -> float:
+        """The knob's diameter with its ring."""
+        return un.px(1.7) + 2 * un.px(0.35)
+
+    def _on_knob(self, rects: dict[str, QRectF], pos: QPointF) -> bool:
+        """`pos` is on the knob as drawn (its ring too): a press there holds it, even where
+        it passes over the scale chip."""
+        seek = rects.get("seek")
+        if seek is None or self._audio:
+            return False
+        centre = QPointF(seek.x() + seek.width() * self._shown_frac(), seek.center().y())
+        radius = self._knob_ring(ui_units(self.width())) / 2
+        return math.hypot(pos.x() - centre.x(), pos.y() - centre.y()) <= radius
+
     def _paint_knob(self, p: QPainter, un: Units, kc: QPointF) -> None:
         knob_d = un.px(1.7)
-        ring_d = knob_d + 2 * un.px(0.35)
+        ring_d = self._knob_ring(un)
         fill_round(
             p,
             QRectF(kc.x() - ring_d / 2, kc.y() - ring_d / 2, ring_d, ring_d),
@@ -2815,7 +2832,8 @@ class Transport(Overlay):
             self._set_level_at(pos.x(), always=True)
             return
         seek = rects.get("seek")
-        if seek is not None and self._seekable() and self._chip_at(rects, pos) is None:
+        on_bar = self._on_knob(rects, pos) or self._chip_at(rects, pos) is None
+        if seek is not None and self._seekable() and on_bar:
             if self._seek_hit(rects).contains(pos):
                 self._drag = self._frac_at(pos.x())
                 self._idle.stop()
@@ -2874,6 +2892,8 @@ class Transport(Overlay):
             if rect.contains(pos):
                 return name
         layout = self._layout()
+        if self._on_knob(layout, pos):
+            return "seek"  # the knob, over the chip too
         chip = self._chip_at(layout, pos)
         if chip is not None:
             return chip
@@ -3121,13 +3141,17 @@ class Transport(Overlay):
 
     def scales(self) -> tuple[Scale, ...]:
         """The scales its chip offers, in its order; () while no chip shows (the timeline
-        offers one, the bar's row has no room for it, or no bar shows)."""
+        offers one, the mini window or a bar under 560 px, or no bar shows). A dim Programme
+        segment is not one of them."""
         rects = self._layout()
         return tuple(s for s in self._offered() if _SCALE + s.value in rects)
 
     def step_scale(self) -> bool:
         """Z: the chip's next scale (after the last, the first again), as a click on it. False,
         and nothing changes, while no chip shows (`scales`)."""
+        if not self.scales():
+            return False
+        self._frame()  # from the scale shown now (hidden, the position may have moved since)
         offered = self.scales()
         if not offered:
             return False

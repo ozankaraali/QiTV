@@ -2131,8 +2131,8 @@ class TVController(QObject):
 
     def _step_scale(self) -> None:
         """Z: the seek bar's next scale, as a click on the scale chip; the controls show, so
-        the chip reads it. Where no chip shows (the timeline offers one scale, the bar's row
-        has no room for it, no bar), nothing."""
+        the chip reads it. Where no chip shows (the timeline offers one scale, the mini window
+        or a bar under 560 px, no bar), nothing."""
         transport = self.overlays.transport
         if self._current is None or not transport.scales():
             return

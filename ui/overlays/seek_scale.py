@@ -100,6 +100,7 @@ class ScaleState:
         self._chosen: Optional[Scale] = None
         self._shown: Optional[Scale] = None  # what the last frame() drew
         self._anchor: Optional[float] = None  # start of the placed 3 h window
+        self._trailing: Optional[float] = None  # start of the last 3 h drawn following live
         self._programme: Optional[Span] = None
         self._fresh = True  # a scale just chosen: nothing of it drawn yet to keep
 
@@ -108,6 +109,7 @@ class ScaleState:
         self._chosen = None
         self._shown = None
         self._anchor = None
+        self._trailing = None
         self._programme = None
         self._fresh = True
 
@@ -215,8 +217,13 @@ class ScaleState:
         live_from = end - HOURS_S
         if position >= live_from:
             self._anchor = None  # following live: the window trails the edge
+            self._trailing = max(start, live_from)
             return View(max(start, live_from), end, end)
         a = self._anchor
+        if a is None and frozen and self._trailing is not None:
+            # Paused while it trailed live, live moved on past the position: the window stays
+            # where it was drawn (a pause alone never moves the view).
+            a = self._anchor = self._trailing
         if a is not None and (a + HOURS_S <= start or a >= end):
             a = self._anchor = None  # the timeline slid past it: placed anew, as if not frozen
             frozen = False
