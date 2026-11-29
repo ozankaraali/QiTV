@@ -51,6 +51,11 @@ def script_texts(name: str, table: str) -> dict[str, str]:
 
 
 class PageStringTests(unittest.TestCase):
+    def test_the_rewind_button_says_the_tvs_15_seconds(self):
+        self.assertEqual(page_texts()["back_15"], "Back 15 seconds")
+        self.assertEqual(PAGE_STRINGS["back_15"], "Back 15 seconds")
+        self.assertNotIn("back_10", PAGE_STRINGS)
+
     def test_every_page_text_has_a_key(self):
         shown = {
             **page_texts(),
