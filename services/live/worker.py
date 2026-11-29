@@ -191,6 +191,13 @@ _RECORD_GRACE = 2.0  # at a session's teardown: for its recording to reach the l
 # 2.8.12: ... and then, its upstream closed, for one still copying what the buffer holds (one
 # started far back may have gigabytes to write): its buffer stays until then, at most this long.
 _RECORD_FINISH_S = 900.0
+# 2.15.2 (the owner: "← loads with friction, doesn't feel like it uses our buffer"): a server
+# part keeps this much of what the player read behind it, so a step back plays from what it
+# holds. The disk amount took a part's played segments first: a part watched for 9 minutes
+# held only its minute ahead, and each ← opened a part anew. Soft (`Ring.keep_from`): it goes
+# after the live buffer's oldest, never past the amount or a memory ring's own cap, and first
+# once the part holds over half the amount.
+KEEP_BEHIND_S = 300.0
 _SESSION_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")  # as the stream server requires
 _INTERNAL = "The live buffer stopped unexpectedly."
 _UNSUPPORTED = "The channel's stream cannot be time-shifted."
@@ -1577,8 +1584,12 @@ class _Session:
         """A server part (2.7) fetches no further while what it holds runs its `ahead_s`
         (2.15: `ahead` when given, a recording part's from its stop on) past the start of the
         segment the player reads (its oldest before any read); its ring keeps that segment and
-        what follows (`Ring.protect_from`). Only the player's reads count: a side reader's (AI
-        captions') never move `reading`, so they fetch nothing more."""
+        what follows (`Ring.protect_from`), and as the disk amount allows `KEEP_BEHIND_S` of
+        what came before it (2.15.2, `Ring.keep_from`). Only the player's reads count: a side
+        reader's (AI captions') never move `reading`, so they fetch nothing more. Both marks
+        move only while the part fetches: one whose input ended, kept after its hop into the
+        buffer, keeps them (about six minutes held) until Go live or another part, as far as
+        the disk amount's half allows (`DiskBudget`)."""
         window = self._start.get("window")
         if ahead is None:
             ahead = window.get("ahead_s") if isinstance(window, dict) else None
@@ -1589,14 +1600,18 @@ class _Session:
         if not spans:
             return False
         reading = self._helper.server.reading(self.sid)
-        if self._ring is not None:  # what the player reads and what lies ahead stay
-            self._ring.protect_from(reading if reading is not None else spans[0].seq)
+        ring = self._ring
+        if ring is not None:  # what the player reads and what lies ahead stay
+            ring.protect_from(reading if reading is not None else spans[0].seq)
         start = spans[0].start
         if reading is not None:
             found = next((span.start for span in spans if span.seq == reading), None)
             if found is None:  # the open segment (at the edge) or one evicted: fetch on
                 return False
             start = found
+        if ring is not None:  # from the segment holding the point that far back
+            kept = [span.seq for span in spans if span.start <= start - KEEP_BEHIND_S]
+            ring.keep_from(kept[-1] if kept else spans[0].seq)
         return timeline.end - start > float(ahead)
 
     def _follow(self, source: Source) -> None:

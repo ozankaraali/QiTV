@@ -127,6 +127,23 @@ class RamRingTests(unittest.TestCase):
         ring.protect_from(None)
         self.assertTrue(ring.retire_oldest())
 
+    def test_a_keep_mark_never_holds_a_ring_past_its_own_cap(self):
+        # 2.15.2: what a server part keeps behind the player is soft: a memory ring over the
+        # user's memory setting lets its oldest go as before.
+        ring = RamRing(300)
+        for seq in range(2):
+            ring.open_segment(seq, b"h")
+            ring.append(b"x" * 140)
+            ring.complete(seq)
+        ring.keep_from(0)
+        self.assertFalse(ring.spare())  # (none before the mark)
+        ring.open_segment(2, b"h")
+        ring.append(b"x" * 140)
+        self.assertEqual(ring.oldest_seq, 1)
+        self.assertLessEqual(ring.charged, 300)
+        ring.set_max_bytes(150)  # a smaller cap too
+        self.assertEqual(ring.oldest_seq, 2)
+
     def test_a_full_ring_with_only_protected_segments_takes_more_without_failing(self):
         # The writer is paced instead (a disk RingError would send the session to memory).
         ring = RamRing(300)
@@ -754,6 +771,80 @@ class DiskBudgetTests(unittest.TestCase):
         budget.trim()
         self.assertEqual(live.oldest_seq, 0)
         self.assertEqual(part.oldest_seq, 1)
+
+    def test_what_a_part_keeps_behind_the_player_goes_after_the_other_rings_oldest(self):
+        # 2.15.2 (the owner: "← loads with friction"): a part watched for minutes kept only
+        # its minute ahead, as the amount took its played segments first.
+        part, kept, live = self.ring(), self.ring(), self.ring()
+        self.fill(part, 3)  # the oldest of all by the wall clock (under half the amount)
+        self.fill(kept, 2)
+        self.fill(live, 3)
+        budget = DiskBudget(part.charged + kept.charged + live.charged)
+        budget.register(part, part=True)
+        budget.register(kept, parked=True)
+        budget.register(live)
+        part.protect_from(2)  # the player reads its third
+        part.keep_from(0)  # and keeps the two it read before
+        self.assertFalse(part.spare())
+        self.fill(live, 1)
+        budget.trim()
+        self.assertEqual((part.oldest_seq, kept.oldest_seq, live.oldest_seq), (0, 1, 0))
+        budget.unregister(kept)
+        budget.max_bytes = part.charged + live.charged - 1
+        self.assertEqual(budget.trim(), [live])  # then the live buffer's oldest
+        self.assertEqual((part.oldest_seq, live.oldest_seq), (0, 1))
+
+    def test_a_parts_segments_before_what_it_keeps_still_go_first(self):
+        live, part = self.ring(), self.ring()
+        self.fill(live, 3)  # older than the part's
+        self.fill(part, 4)
+        budget = DiskBudget(live.charged + part.charged)
+        budget.register(live)
+        budget.register(part, part=True)
+        part.protect_from(3)
+        part.keep_from(1)  # its first was read long ago
+        self.fill(live, 1)
+        budget.trim()
+        self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 0))
+
+    def test_a_part_over_half_the_amount_lets_what_it_keeps_go_first(self):
+        # 4K on a small amount: a part's few minutes never take the live buffer down to its
+        # newest segment.
+        live, part = self.ring(), self.ring()
+        self.fill(live, 2)  # older than the part's
+        self.fill(part, 4)
+        budget = DiskBudget(live.charged + part.charged)
+        budget.register(live)
+        budget.register(part, part=True)
+        part.protect_from(3)
+        part.keep_from(0)  # it keeps all it read: none spare
+        self.assertFalse(part.spare())
+        self.fill(live, 1)
+        self.assertEqual(budget.trim(), [part])  # it holds four of the amount's six
+        self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 0))
+        self.fill(live, 1)
+        self.assertEqual(2 * part.charged, budget.max_bytes)  # exactly half: not over it
+        budget.trim()  # so the live buffer's oldest
+        self.assertEqual((part.oldest_seq, live.oldest_seq), (1, 1))
+
+    def test_the_amount_still_holds_with_only_what_a_part_keeps_left(self):
+        # The last resort: a part's kept stretch goes, never what the player reads onward.
+        live, part = self.ring(), self.ring()
+        self.fill(part, 4)
+        live.open_segment(0, b"h" * 376)  # the live buffer holds its open segment alone,
+        live.append(b"d" * 128 * 1024)  # larger than the part (under half the amount)
+        budget = DiskBudget(live.charged + part.charged)
+        budget.register(live)
+        budget.register(part, part=True)
+        part.protect_from(3)
+        part.keep_from(0)
+        budget.max_bytes = live.charged + part.charged // 2
+        self.assertEqual(budget.trim(), [part])
+        self.assertEqual(part.oldest_seq, 2)
+        self.assertLessEqual(live.charged + part.charged, budget.max_bytes)
+        budget.max_bytes = live.charged
+        budget.trim()
+        self.assertEqual(part.oldest_seq, 3)  # protected: it stays, the amount waits
 
     def test_a_ring_that_unregisters_no_longer_counts(self):
         kept, live = self.ring(), self.ring()

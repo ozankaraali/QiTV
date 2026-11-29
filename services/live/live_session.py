@@ -475,6 +475,9 @@ _ASSUMED_BYTES_S = 1_000_000.0  # 8 Mbit/s: a site's best (its bitrate not measu
 _MEASURED_S = 10.0  # the buffer's bitrate, once it holds this much
 _ARCHIVE_JOIN_S = 2.0  # an archive part ending this near the buffer's start hops into it
 _PART_SLACK_S = 10.0  # a point this far before a part's start is still played from it
+# 2.15.2 (review): a point waiting for the playing part to fetch it opens a part after this
+# (its upstream stalled or reconnects; a site's recording may list it only 30-60 s later).
+_PART_AHEAD_WAIT_S = 8.0
 _PART_STEP_S = 6.0  # a part that broke off having brought less than this has nothing more
 # 2.15: a site's recording reaching at least this far past the buffer is offered on the bar,
 # and its stream joins the buffer's segment that begins this near where it stops (else VLC
@@ -1016,6 +1019,11 @@ class LiveSession(QObject):
         # The newest point asked while a part is on its way (it opens one part at a time), and
         # a closed part whose connection a provider with a limit must see closed first.
         self._part_next: Optional[float] = None
+        # 2.15.2: a point a step asked that the playing part does not hold that way yet, within
+        # what it fetches ahead, and the step's [lo, hi): played once it came (`_play_ahead`),
+        # never a part anew.
+        self._part_ahead: Optional[tuple[float, float, float]] = None
+        self._ahead_until = 0.0  # (review) when such a wait opens a part instead (`_ahead_late`)
         # 2.8.12, one stream: a closed part whose close is not confirmed yet; the parked live
         # upstream resumes only then (`_resume_owed`), as a new part opens only then.
         self._resume_held: Optional[str] = None
@@ -1453,10 +1461,11 @@ class LiveSession(QObject):
         return point if point is not None else self.position()
 
     def _part_point(self) -> Optional[float]:
-        """The point a server part on its way (or waiting to open) was asked for (2.7);
-        None without one."""
+        """The point a server part on its way (or waiting to open) was asked for (2.7; 2.15.2:
+        or the playing part is to fetch, `_part_ahead`); None without one."""
         part = self._part
         for point in (
+            self._part_ahead[0] if self._part_ahead is not None else None,
             self._part_next,
             part.asked if part is not None and not part.played else None,
             self._part_pending,
@@ -2945,6 +2954,7 @@ class LiveSession(QObject):
                 # (`_part_goes_on`), not from the point first asked.
                 _LOG.info("The server part broke off (%s); playing what came, then on.", refused)
                 part.ended = part.failed = True
+                self._play_ahead(part)  # 2.15.2: a point waiting for it opens a part there
             elif message in REFUSALS and self._part_tries < 2:
                 _LOG.info("The server part was refused; asking once more.")
                 self._retry_part(part)  # a stream just closed may still count: once more
@@ -3038,9 +3048,11 @@ class LiveSession(QObject):
             if self._part is not backfill:
                 return
         if self._part is not None and sid == self._part.sid:
-            self._part.ended = True  # 2.7: it reached the buffer (VLC's end hops)
-            if self._part.recording:
-                self._arm_join(self._part)  # 2.15: one stream on into the buffer
+            part = self._part
+            part.ended = True  # 2.7: it reached the buffer (VLC's end hops)
+            if part.recording:
+                self._arm_join(part)  # 2.15: one stream on into the buffer
+            self._play_ahead(part)  # 2.15.2: a point waiting for it
         elif sid == self._sid:
             self._ended = True
 
@@ -3390,6 +3402,7 @@ class LiveSession(QObject):
             if self._retry is not None:
                 self._emit_timeline()
                 return
+        self._ahead_late()  # 2.15.2: a point waiting for the part, too long
         part = self._part
         if part is not None and part.recording and not part.ended:
             self._follow_stop(part)  # 2.15: the buffer's start may have moved on
@@ -4751,20 +4764,106 @@ class LiveSession(QObject):
     def _seek_part(self, t: float, *, lo: float = -math.inf, hi: float = math.inf) -> None:
         """A seek before the buffer: within what the server part holds, locally; else a
         server part opens there. 2.15: within the backfill (what the channel listed before
-        the buffer), from it."""
+        the buffer), from it. 2.15.2: a point the playing part does not hold that way yet,
+        within what it surely fetches ahead (`_part_coming`), waits for it: a part a second
+        old holds a segment or two (or none closed), and a step on opened a part anew."""
         self._stay.user_seeked_back()
+        waited, self._part_ahead = self._part_ahead, None  # the newest point asked counts
         if self._part is not self._backfill and self._play_backfill(t):
             return
         part = self._part
         if part is not None:
             placed = part.spans(self._engine.spans(part.sid))
-            inside = [span for span in placed if lo <= span.start < hi]
-            if placed and placed[0].start <= t < placed[-1].end and inside:
-                before = [span for span in inside if span.start <= t]
-                span = before[-1] if before else inside[0]
-                self._open_at(span.seq, part)
+            if self._play_held(part, placed, t, lo, hi):
+                return
+            if self._part_coming(part, placed, t):
+                if waited is None:
+                    _LOG.info(
+                        "Waiting for the server part to fetch %.0f s before the buffer.",
+                        -self._before(t),
+                    )
+                    self._ahead_until = self._clock() + _PART_AHEAD_WAIT_S  # (`_ahead_late`)
+                self._part_ahead = (t, lo, hi)  # VLC plays on meanwhile (`_play_ahead`)
                 return
         self._open_part(t)
+
+    def _ahead_late(self) -> None:
+        """2.15.2 (review): a point waiting for the playing part `_PART_AHEAD_WAIT_S` (its
+        upstream stalled, or reconnects) opens a part there, as a step past what a part held
+        did before (the tick asks)."""
+        ahead = self._part_ahead
+        if ahead is None or self._clock() < self._ahead_until:
+            return
+        self._part_ahead = None
+        _LOG.info("The server part did not fetch the point asked in time; opening a part there.")
+        self._open_part(ahead[0])
+
+    def _play_held(
+        self, part: ServerPart, placed: Sequence[Span], t: float, lo: float, hi: float
+    ) -> bool:
+        """Play the server part from its segment holding `t` among those starting in [`lo`,
+        `hi`) (a step's direction), else the first of them after it; False when it holds
+        `t` or such a segment not yet."""
+        inside = [span for span in placed if lo <= span.start < hi]
+        if not (placed and placed[0].start <= t < placed[-1].end and inside):
+            return False
+        before = [span for span in inside if span.start <= t]
+        self._open_at((before[-1] if before else inside[0]).seq, part)
+        return True
+
+    def _part_coming(self, part: ServerPart, placed: Sequence[Span], t: float) -> bool:
+        """2.15.2: the part VLC plays, its input running, fetches `t` within a second or so:
+        from its start on, short of a minute (`WINDOW_AHEAD_S`, less `_PART_SLACK_S`) past
+        the start of the segment VLC plays (it fetches that far past the one the player
+        reads, which is never an earlier one)."""
+        if not self._part_playing or part.ended or part.offset is None:
+            return False
+        where = self._base + self._elapsed
+        playing = [span.start for span in placed if span.start <= where]
+        reach = (playing[-1] if playing else self._base) + WINDOW_AHEAD_S - _PART_SLACK_S
+        return (placed[0].start if placed else part.offset) <= t < reach
+
+    def _play_ahead(self, part: ServerPart) -> None:
+        """2.15.2: the point waiting for the playing part (`_part_ahead`) plays once the part
+        holds it that way (`_play_held`). The part let go of the segments before it meanwhile
+        (the disk amount): a point within `_PART_SLACK_S` of what it holds plays from there,
+        one further back opens a part there; so does one the part will no longer fetch: its
+        input broke off (review: whatever its state's end says) or ended, all of it placed,
+        or the point is out of its reach (`_part_coming`)."""
+        ahead = self._part_ahead
+        if ahead is None or part is not self._part or not self._part_playing:
+            return
+        t, lo, hi = ahead
+        placed = part.spans(self._engine.spans(part.sid))
+        self._part_ahead = None
+        inside = [span for span in placed if lo <= span.start < hi]
+        if self._play_held(part, placed, t, lo, hi):
+            pass
+        elif placed and inside and 0.0 < placed[0].start - t <= _PART_SLACK_S:
+            self._open_at(inside[0].seq, part)  # (as a point this near a part's start)
+        elif self._ahead_lost(part, placed, t):
+            self._open_part(t)
+            return
+        else:
+            self._part_ahead = ahead  # on its way still (or an ended part's last state)
+            return
+        _LOG.info(
+            "Playing the server part from %.0f s before the buffer.", -self._before(self._base)
+        )
+
+    def _ahead_lost(self, part: ServerPart, placed: Sequence[Span], t: float) -> bool:
+        """2.15.2: the playing part will not bring the point waiting for it (`_play_ahead`)."""
+        if placed and t < placed[0].start:
+            return True  # it let go of where it held it
+        if part.ended:
+            return part.failed or self._fetched_all(part, placed)
+        return not self._part_coming(part, placed, t)
+
+    def _fetched_all(self, part: ServerPart, placed: Sequence[Span]) -> bool:
+        """The spans of a part whose input ended hold all it fetched (2.15, live: a recording
+        part's end came before the state with its last segments)."""
+        end = _number(self._engine.snapshot(part.sid).get("end"))
+        return not placed or placed[-1].end + 0.5 >= (part.offset or 0.0) + end
 
     def _open_part(self, t: float) -> None:
         """A server part from live timeline second `t`, stopping before the media sequence
@@ -5251,29 +5350,31 @@ class LiveSession(QObject):
             )
         if self._part_ready and not self._part_playing:
             self._play_part()
+        self._play_ahead(part)
 
     def _play_part(self) -> None:
         """Play the server part once it is ready and placed: from the segment holding the
         point asked (the newest asked while it was on its way: one it starts after opens a
-        part anew), once that came within what it fetches ahead (an archive's address starts
-        on the minute), else from its first."""
+        part anew; 2.15.2: by its own start too while no segment of it closed, else it
+        played from there, 18 s after the point asked, and the next ← counted from there;
+        review: only a point asked meanwhile, as one opened for the point it was asked for
+        would open the same again and again), once that came within what it fetches ahead
+        (an archive's address starts on the minute), else from its first. The log says where
+        it plays from."""
         part = self._part
         if part is None or not self._part_ready or part.offset is None or part.played:
             return
+        moved = self._part_next is not None and self._part_next != part.asked
         if self._part_next is not None:
             part.asked, self._part_next = self._part_next, None
         placed = part.spans(self._engine.spans(part.sid))
-        if placed and part.asked < placed[0].start - _PART_SLACK_S:
+        begins = placed[0].start if placed else part.offset
+        if moved and part.asked < begins - _PART_SLACK_S:
             self._replace_part(part.asked)  # a step back went past where it starts
             return
         holding = [span for span in placed if span.start <= part.asked]
         coming = placed and part.asked < placed[0].start + WINDOW_AHEAD_S - _PART_SLACK_S
-        # (2.15, live: a recording part's end came before the state with its last segments)
-        whole = part.ended and (
-            not placed
-            or placed[-1].end + 0.5
-            >= part.offset + _number(self._engine.snapshot(part.sid).get("end"))
-        )
+        whole = part.ended and self._fetched_all(part, placed)
         if coming and not whole and part.asked >= placed[-1].end:
             return  # what holds it is on its way (`_on_part_updated` asks again)
         if holding:
@@ -5287,7 +5388,7 @@ class LiveSession(QObject):
             self._part_failed()
             return
         _LOG.info(
-            "Playing the server part from %.0f s before the buffer.", -self._before(part.asked)
+            "Playing the server part from %.0f s before the buffer.", -self._before(self._base)
         )
 
     def _part_start_of(self, part: ServerPart, seq: int) -> float:
@@ -5359,7 +5460,7 @@ class LiveSession(QObject):
         if not replacing:
             self._archive = None
         self._part_ready = self._in_part = self._part_playing = False
-        self._part_pending = self._part_again = self._part_next = None
+        self._part_pending = self._part_again = self._part_next = self._part_ahead = None
         if part is not None:
             self._close(part.sid)
             if self._one_stream and not self._dead:
@@ -5376,7 +5477,7 @@ class LiveSession(QObject):
             self._close_part()
             return
         self._in_part = self._part_playing = False
-        self._part_pending = self._part_again = self._part_next = None
+        self._part_pending = self._part_again = self._part_next = self._part_ahead = None
         self._resume_parked()
 
     def _resume_parked(self) -> None:
@@ -5968,6 +6069,7 @@ class LiveSession(QObject):
             if self._archive is not None:
                 self._archive.played = True
         self._in_part = self._part_playing = part is not None
+        self._part_ahead = None  # (a point waiting for the part gives way to what plays now)
         self._elapsed = 0.0
         self._last_ms = 0
         self._opened_at = self._last_open = self._clock()
