@@ -80,6 +80,16 @@ others' distributions, which may have malware.**
   picture can open a few seconds before a programme's start; the bar shows the programme you
   went to all the same, paused too, and so does a click on a block of **All**.
 
+### On the phone
+- **The Library chooses its provider.** With two providers or more that have films or series,
+  the providers are above the genres, as in the channel list, and the phone's choice never moves
+  the TV's Library; a provider that can't be reached says so, and why, instead of loading for
+  ever.
+- **Stop on the remote.** **Stop** sits under the arrows, between Search and More, no longer at
+  the bottom of More.
+- **Quit QiTV from the phone.** **More → Quit QiTV** asks first, then quits QiTV on the
+  computer as its own Quit does; while channels record, the phone is asked whether to stop them.
+
 ### In your language
 - The new words are in all 46 languages.
 
