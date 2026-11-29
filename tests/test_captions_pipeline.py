@@ -2689,6 +2689,31 @@ class StepDownTests(unittest.TestCase):
         self.captions._offer_specialist()
         self.assertEqual(started, ["turkish_update"])  # not again while QiTV runs
 
+    def test_a_hub_update_still_comes_after_a_specialist_installed_this_run(self):
+        self.disk.update(turkish=False, turkish_update=False)
+        self.config["ai_captions_language_models"] = True
+        self.captions._language = ("Turkish", "")
+        started: list = []
+        self.captions._start_download = lambda: started.append(self.captions._fetching)
+        from unittest import mock
+
+        with mock.patch("services.captions.models.download_size", return_value=317_000_000):
+            self.captions._offer_specialist()
+        self.assertEqual(started, ["turkish"])
+        # Hub check finishes with a newer commit once the pinned download has landed
+        self.disk["turkish"] = True
+        self.captions._on_hub_checked(True)
+        self.assertEqual(started, ["turkish", "turkish_update"])
+
+    def test_release_after_delete_lets_hub_and_specialists_be_checked_again(self):
+        self.captions._hub_asked = True
+        self.captions._offered.update({"turkish", "turkish_update"})
+        called: list = []
+        self.captions.release(lambda: called.append(True))
+        self.assertEqual(called, [True])
+        self.assertFalse(self.captions._hub_asked)
+        self.assertEqual(self.captions._offered, set())
+
     def test_the_load_names_the_encoder_and_decoder_read(self):
         self.captions._load_model()
         spec = self.loaded[-1]

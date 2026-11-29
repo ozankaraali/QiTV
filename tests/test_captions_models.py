@@ -1181,11 +1181,11 @@ class HubTests(DownloadTestCase):
         # a download ended (QiTV closed) after its files landed, before it could say so
         new_encoder = blob(730, seed=54)
         self.commit(11, **{ENCODER: new_encoder})
-        for download in models.needed("turkish", self.root):
-            download.target.parent.mkdir(parents=True, exist_ok=True)
-            body = new_encoder if "hub" in download.file.path else self.bodies[download.file.path]
-            download.target.write_bytes(body)
-            models.mark_verified(self.root, download.key(self.root), sha(body))
+        for item in models.needed("turkish", self.root):
+            item.target.parent.mkdir(parents=True, exist_ok=True)
+            body = new_encoder if "hub" in item.file.path else self.bodies[item.file.path]
+            item.target.write_bytes(body)
+            models.mark_verified(self.root, item.key(self.root), sha(body))
         self.assertEqual(models.read_hub(self.root)["kept"], {})
         self.commit(12, **{ENCODER: blob(740, seed=55)})
         self.assertIn("turkish", models.read_hub(self.root)["kept"])
@@ -1212,6 +1212,22 @@ class HubTests(DownloadTestCase):
         part.write_bytes(b"half")
         models.settle_hub(self.root)
         self.assertTrue(part.exists())
+
+    def test_a_missing_hub_file_whose_record_stays_in_verified_is_fetched_again(self):
+        self.assertEqual(self.fetch("turkish").failed, [])
+        new_lm = blob(555, seed=56)
+        self.commit(13, lm=new_lm)
+        self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
+        hub_lm = self.paths()[2]
+        self.assertEqual(hub_lm.read_bytes(), new_lm)
+        hub_lm.unlink()  # gone from disk while verified.json still names it
+        self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+        self.assertEqual(
+            [d.target for d in models.needed(models.TURKISH_UPDATE_KEY, self.root)], [hub_lm]
+        )
+        self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
+        self.assertEqual(hub_lm.read_bytes(), new_lm)
+        self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
 
     def test_the_record_keeps_only_well_formed_entries_of_known_repositories(self):
         self.assertEqual(models.read_hub(self.root), {"checked": 0, "repos": {}, "kept": {}})

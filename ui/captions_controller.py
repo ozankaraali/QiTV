@@ -1149,6 +1149,8 @@ class CaptionsController(QObject):
                 return
             then()
             self._disk.clear()  # the files went
+            self._offered.clear()  # specialists, extras and Hub updates may be asked again
+            self._hub_asked = False  # hub.json went too: look up the latest commit again
             self._config_set(_LANGUAGE_MODELS_OK, False)  # the first question again, sizes and all
             self._stepped_down = False  # Automatic by this computer's speed again
             self.changed.emit()
@@ -1561,10 +1563,12 @@ class CaptionsController(QObject):
         from services.captions.languages import own_name, specialist_for
 
         key = specialist_for(self._language[0])
-        if key is None or key in self._offered or not self._enabled:
+        if key is None or not self._enabled:
             return
         if self._here(key):
             self._fetch_extra(key)
+            return
+        if key in self._offered:
             return
         if self._asking or self._download is not None or self._card is None:
             return

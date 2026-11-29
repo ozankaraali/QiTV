@@ -961,7 +961,11 @@ def _hub_update(key: str, base: Path) -> list[Download]:
         latest = _latest(model, base, hub)
         if _whole(latest, base, verified) or _in_place(model, base, hub, verified) is None:
             continue
-        downloads += [d for d in latest if verified.get(d.key(base)) != d.file.sha256]
+        downloads += [
+            d
+            for d in latest
+            if verified.get(d.key(base)) != d.file.sha256 or not has_contents(d.folder, d.contents)
+        ]
     return downloads
 
 
@@ -1058,10 +1062,9 @@ def _specialist(key: str, base: Path) -> list[Download]:
         return [Download(base / COHERE_FOLDER, COHERE_FILE, COHERE_CONTENTS)]
     if key == TURKISH_KEY:
         return _latest(TURKISH_KEY, base, read_hub(base))
-    folder, files = (
-        (TURKISH_FOLDER, TURKISH_FILES) if key == TURKISH_KEY else (EUROPEAN_FOLDER, EUROPEAN_FILES)
-    )
-    return [Download(base / folder, file, ((file.path, file.size),)) for file in files]
+    return [
+        Download(base / EUROPEAN_FOLDER, file, ((file.path, file.size),)) for file in EUROPEAN_FILES
+    ]
 
 
 def _translation(base: Path) -> list[Download]:
