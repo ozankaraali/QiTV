@@ -2,15 +2,17 @@
 network)."""
 
 import logging
+import os
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QImage
 
-from services import seek_pictures
+from services import recording_thumbs, seek_pictures
 from services.seek_pictures import SeekPictures
 
 app = QCoreApplication.instance() or QCoreApplication([])
@@ -36,11 +38,11 @@ class SeekPicturesTests(unittest.TestCase):
     def make(self, fetch=None, grab=None):
         self.fetches, self.grabs = [], []
 
-        def default_fetch(url):
+        def default_fetch(url, *_):
             self.fetches.append(url)
             return b"ts"
 
-        def default_grab(path):
+        def default_grab(path, *_):
             self.grabs.append(path)
             return image()
 
@@ -73,7 +75,7 @@ class SeekPicturesTests(unittest.TestCase):
         release = threading.Event()
         started = threading.Event()
 
-        def grab(path):
+        def grab(path, *_):
             started.set()
             release.wait(3.0)
             return image()
@@ -91,7 +93,7 @@ class SeekPicturesTests(unittest.TestCase):
     def test_an_evicted_segment_gives_no_picture_once(self):
         calls = []
 
-        def fetch(url):
+        def fetch(url, *_):
             calls.append(url)
             return None  # 404: gone from the ring
 
@@ -127,7 +129,71 @@ class SeekPicturesTests(unittest.TestCase):
         self.assertEqual(self.fetches, ["u1"])
 
 
+class CloseTests(unittest.TestCase):
+    def test_close_while_a_grab_blocks_cancels_it_and_returns_in_time(self):
+        seen = []
+        started = threading.Event()
+        errors = []
+        hook = threading.excepthook
+        threading.excepthook = lambda args: errors.append(args)
+        self.addCleanup(setattr, threading, "excepthook", hook)
+
+        def grab(path, cancelled):
+            started.set()
+            while not cancelled():
+                time.sleep(0.01)
+            seen.append(cancelled())
+            return image()
+
+        pictures = SeekPictures(tempfile.mkdtemp(), lambda url, *_: b"ts", grab)
+        pictures.picture(("s", 1), "u", True)
+        self.assertTrue(started.wait(3.0))
+        began = time.monotonic()
+        pictures.close()
+        self.assertLess(time.monotonic() - began, recording_thumbs.QUIT_WAIT_S)
+        self.assertEqual(seen, [True])
+        self.assertFalse(pictures._worker.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_close_removes_the_segment_file(self):
+        folder = tempfile.mkdtemp()
+        pictures = SeekPictures(folder, lambda url, *_: b"ts", lambda path, *_: image())
+        pictures.picture(("s", 1), "u", True)
+        self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(folder, "segment.ts"))))
+        pictures.close()
+        self.assertFalse(os.path.exists(os.path.join(folder, "segment.ts")))
+
+
 class FetchTests(unittest.TestCase):
+    def test_a_trickling_stream_is_cut_at_the_read_time(self):
+        class Slow:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read1(self, _n):
+                time.sleep(0.3)
+                return b"x"
+
+        began = time.monotonic()
+        with mock.patch.object(seek_pictures.urllib.request, "urlopen", lambda *a, **k: Slow()):
+            data = seek_pictures.fetch_segment("http://127.0.0.1:9/x.ts")
+        self.assertLess(time.monotonic() - began, seek_pictures.READ_S + 0.5)
+        self.assertTrue(data)
+
+    def test_the_read_timeout_is_short(self):
+        seen = {}
+
+        def urlopen(request, timeout=None):
+            seen["timeout"] = timeout
+            raise OSError
+
+        with mock.patch.object(seek_pictures.urllib.request, "urlopen", urlopen):
+            self.assertIsNone(seek_pictures.fetch_segment("http://127.0.0.1:9/x.ts"))
+        self.assertLessEqual(seen["timeout"], 0.5)
+
     def test_a_bad_address_gives_none(self):
         self.assertIsNone(seek_pictures.fetch_segment("http://127.0.0.1:9/x.ts"))
 

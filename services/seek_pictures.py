@@ -29,21 +29,26 @@ logger = logging.getLogger(__name__)
 CACHE_PICTURES = 32
 READ_BYTES = 3 * 1024 * 1024  # a segment's start is enough for its first frame
 READ_S = 1.5
-CONNECT_S = 2.0
+READ_TIMEOUT_S = 0.5  # one read waits this long at most (the connect too)
 GRAB_S = 3.0
 FILE = "segment.ts"
 _CHUNK = 64 * 1024
 
 
-def fetch_segment(url: str) -> Optional[bytes]:
+def fetch_segment(url: str, cancelled: Optional[Callable[[], bool]] = None) -> Optional[bytes]:
     """The start of the stream at the loopback `url`: at most READ_BYTES, or READ_S seconds
     of reading, then the connection closes (the server streams on for ever). None on any
-    error (a 404 is a segment gone from the ring)."""
+    error (a 404 is a segment gone from the ring); `cancelled()` true stops the reading.
+    Each read waits READ_TIMEOUT_S at most, so the whole takes READ_S + READ_TIMEOUT_S at most."""
     try:
         end = time.monotonic() + READ_S
         data = bytearray()
-        with urllib.request.urlopen(urllib.request.Request(url), timeout=CONNECT_S) as response:
+        with urllib.request.urlopen(
+            urllib.request.Request(url), timeout=READ_TIMEOUT_S
+        ) as response:
             while len(data) < READ_BYTES and time.monotonic() < end:
+                if cancelled is not None and cancelled():
+                    return None
                 chunk = response.read1(_CHUNK) if hasattr(response, "read1") else b""
                 if not chunk:
                     break
@@ -54,9 +59,9 @@ def fetch_segment(url: str) -> Optional[bytes]:
         return None
 
 
-def grab_segment(path: str) -> Optional[QImage]:
-    """A frame of the segment file at `path`."""
-    return recording_thumbs.grab_frame(path, 0.0, timeout_s=GRAB_S)
+def grab_segment(path: str, cancelled: Optional[Callable[[], bool]] = None) -> Optional[QImage]:
+    """A frame of the segment file at `path` (`cancelled()` true: it stops)."""
+    return recording_thumbs.grab_frame(path, 0.0, cancelled=cancelled, timeout_s=GRAB_S)
 
 
 class SeekPictures(QObject):
@@ -67,8 +72,8 @@ class SeekPictures(QObject):
     def __init__(
         self,
         folder: str,
-        fetch: Callable[[str], Optional[bytes]] = fetch_segment,
-        grab: Callable[[str], Optional[QImage]] = grab_segment,
+        fetch: Callable[..., Optional[bytes]] = fetch_segment,
+        grab: Callable[..., Optional[QImage]] = grab_segment,
         parent: Optional[QObject] = None,
     ) -> None:
         super().__init__(parent)
@@ -110,6 +115,13 @@ class SeekPictures(QObject):
         worker = self._worker
         if worker is not None and worker is not threading.current_thread():
             worker.join(recording_thumbs.QUIT_WAIT_S)
+        try:
+            os.remove(os.path.join(self._folder, FILE))
+        except OSError:
+            pass  # none was made, or the worker still holds it
+
+    def _is_closed(self) -> bool:
+        return self._closed
 
     def _start(self) -> None:
         if self._worker is None:
@@ -140,18 +152,21 @@ class SeekPictures(QObject):
                 key, url = job
                 image = self._make(url)
                 if image is not None and not self._closed:
-                    self._made.emit(key, image)
+                    try:
+                        self._made.emit(key, image)
+                    except RuntimeError:  # the owner was deleted: nobody wants it
+                        return
 
     def _make(self, url: str) -> Optional[QImage]:
         try:
-            data = self._fetch(url)
+            data = self._fetch(url, self._is_closed)
             if not data or self._closed:
                 return None
             os.makedirs(self._folder, exist_ok=True)
             path = os.path.join(self._folder, FILE)
             with open(path, "wb") as handle:
                 handle.write(data)
-            image = self._grab(path)
+            image = self._grab(path, self._is_closed)
             return None if image is None or image.isNull() else image
         except Exception as error:  # a picture is a nicety: none, quietly
             logger.info("A seek picture could not be made: %s", type(error).__name__)
