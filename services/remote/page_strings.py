@@ -254,7 +254,7 @@ PAGE_STRINGS: dict[str, str] = {
     "left": N_("Left"),  # i18n: the phone remote: an arrow button (screen reader)
     "volume_up": N_("Volume up"),  # i18n: the phone remote: a button (screen reader)
     "volume_down": N_("Volume down"),  # i18n: the phone remote: a button (screen reader)
-    "back_10": N_("Back 10 seconds"),  # i18n: the phone remote: a button (screen reader)
+    "back_15": N_("Back 15 seconds"),  # i18n: the phone remote: a button (screen reader)
     "play_pause": N_("Play or pause"),  # i18n: the phone remote: a button (screen reader)
     "forward_10": N_("Forward 10 seconds"),  # i18n: the phone remote: a button (screen reader)
     "mute": N_("Mute"),  # i18n: the phone remote: a button, pressed while muted (screen reader)

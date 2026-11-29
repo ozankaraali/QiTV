@@ -37,6 +37,7 @@ from services.navigation import (
 )
 from services.playback import PlaybackState
 from services.provider_ids import ALL_PROVIDERS, NETWORK_PROVIDER, mixed_group_id, provider_of
+from services.seek_pictures import SeekPictures
 from services.settings_model import GENERAL, PROVIDERS, sections
 from services.vlc_profile import DEFAULT_USER_AGENT, STB_USER_AGENT, PlayKind
 from services.watch_state import WatchState
@@ -50,6 +51,7 @@ from ui.overlays.drawer import LOADING_TEXT, PROVIDER_ERROR_TEXT, Drawer
 from ui.overlays.guide import Guide
 from ui.overlays.next_card import NextCard
 from ui.overlays.popup_menu import ABOVE
+from ui.overlays.seek_scale import Span
 from ui.overlays.settings_drawer import SettingsDrawer
 from ui.overlays.toast import Toast
 from ui.overlays.transport import SPEEDS, Transport
@@ -675,6 +677,15 @@ class FakeTransport(FakeOverlay):
         self.logo = logo
         self.visible, self.shows_failed = True, False
 
+    picture_source = None  # what set_picture_source was last given (Task 8)
+    repaints = 0
+
+    def set_picture_source(self, source):
+        self.picture_source = source
+
+    def picture_ready(self):
+        self.repaints += 1
+
     def show_timeshift(self, title, subtitle, logo=None):
         self.record("show_timeshift", title, subtitle)
         self.logo = logo
@@ -695,9 +706,13 @@ class FakeTransport(FakeOverlay):
     def set_logo(self, logo):
         self.record("set_logo", logo)
 
-    def update_timeline(self, state, ticks):
+    def update_timeline(self, state, ticks, spans=()):
         self.record("update_timeline", state, ticks)
+        self.record("timeline_spans", tuple(spans))
         self.speed = 1.0 if state.get("mode") == "live" else state.get("rate", 1.0)
+
+    def note_seek_target(self, t):
+        self.record("note_seek_target", t)
 
     def update_position(self, position, length):
         self.record("update_position", position, length)
@@ -722,6 +737,15 @@ class FakeTransport(FakeOverlay):
                 self.speed = SPEEDS[index]
                 self.speedRequested.emit(self.speed)
         return self.speed_buttons
+
+    offered_scales: tuple = ("hours", "all")  # the scale chip's (Transport.scales)
+
+    def scales(self):
+        return self.offered_scales
+
+    def step_scale(self):
+        self.record("step_scale")
+        return bool(self.offered_scales)
 
     def poke(self):
         self.record("poke")
@@ -949,6 +973,12 @@ class FakeLiveSession(QObject):
         self.playback.stop()
         if direct and not self.playback.holds_input():
             self.released.emit()  # as LiveSession: at once when nothing is left open
+
+    held = None  # picture_source(): what it answers, ((sid, seq), url) or None
+
+    def picture_source(self, t):
+        self.calls.append(("picture_source", t))
+        return self.held
 
     def play_pipeline(self):
         """The session is ready: VLC opens the loopback stream."""
@@ -1990,7 +2020,7 @@ class KeyTests(ControllerTestCase):
         self.session.seekable = True
         self.controller.handle(Action.SEEK_FWD)
         self.controller.handle(Action.SEEK_BACK)
-        self.assertEqual(self.session.relative, [10000, -10000])
+        self.assertEqual(self.session.relative, [10000, -15000])
 
     def test_volume_and_mute(self):
         self.controller.handle(Action.VOL_UP)
@@ -2125,6 +2155,21 @@ class VodTests(ControllerTestCase):
         self.transport.speed_buttons = True
         self.transport.calls.clear()
         self.controller.handle(Action.SLOWER)
+        self.assertEqual(self.transport.calls, [])
+
+    def test_z_is_the_scale_chips_next_segment(self):
+        # Z steps the seek bar's scale as a click on the chip does, the controls showing so
+        # the chip reads it; where no chip shows (one scale, a narrow bar), nothing.
+        self.play_movie()
+        self.catalog.linkReady.emit(1, "http://vod/heat.mkv")
+        self.transport.dismiss()
+        self.transport.calls.clear()
+        self.controller.handle(Action.SCALE)
+        calls = [c for c in self.transport.calls if c[0] in ("poke", "step_scale")]
+        self.assertEqual(calls, [("poke",), ("step_scale",)])
+        self.transport.offered_scales = ()
+        self.transport.calls.clear()
+        self.controller.handle(Action.SCALE)
         self.assertEqual(self.transport.calls, [])
 
     def test_a_right_click_on_the_picture_offers_what_plays(self):  # 2.9.3
@@ -3160,7 +3205,7 @@ class TuneFailureAndKeyTests(ControllerTestCase):
         self.session.seekable = True
         self.controller.handle(Action.MEDIA_PREV)
         self.controller.handle(Action.MEDIA_NEXT)
-        self.assertEqual(self.session.relative, [-10_000, 10_000])
+        self.assertEqual(self.session.relative, [-15_000, 10_000])
         self.assertEqual(len(self.catalog.links), 3)
 
     def test_live_link_in_flight_then_vod_plays_only_the_vod(self):
@@ -4218,6 +4263,75 @@ class ResumeTests(PipelineCase):
         self.assertEqual(self.requested(), ["One"])
 
 
+class BarPictureTests(PipelineCase):
+    """Task 8: the bar's card takes its pictures from the live session's held segments, one
+    maker for the window; none for a direct play or a provider archive."""
+
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        patch = mock.patch.object(
+            TVController, "_make_pictures", lambda me: SeekPictures(folder, parent=me)
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+        super().setUp()
+        self.pictures = self.controller._live_controls._pictures
+
+    def asked(self):
+        calls = []
+
+        def picture(key, url, fetch):
+            calls.append((key, url, fetch))
+            return "image"
+
+        patch = mock.patch.object(self.pictures, "picture", picture)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return calls
+
+    def test_a_pipeline_channel_draws_the_card_from_the_held_segments(self):
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        source = self.transport.picture_source
+        self.assertIsNotNone(source)
+        calls = self.asked()
+        self.live.held = (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts")
+        self.assertEqual(source(101.0, False), "image")
+        self.assertEqual(source(101.0, True), "image")
+        self.assertEqual(
+            calls,
+            [
+                (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts", False),
+                (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts", True),
+            ],
+        )
+        self.live.held = None  # nothing held there
+        self.assertIsNone(source(5.0, True))
+        self.assertEqual(len(calls), 2)
+
+    def test_no_picture_is_asked_while_a_provider_archive_plays(self):
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        source = self.transport.picture_source
+        calls = self.asked()
+        self.live.held = (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts")
+        with mock.patch.object(self.controller._live_controls.catchup, "active", lambda: True):
+            self.assertIsNone(source(101.0, True))
+        self.assertEqual(calls, [])
+        self.assertNotIn(("picture_source", 101.0), self.live.calls)
+
+    def test_a_direct_play_has_no_pictures(self):
+        self.start_channel(0)
+        self.live.play_direct()
+        self.controller.mouse_moved()
+        self.assertIsNone(self.transport.picture_source)
+
+    def test_a_made_picture_repaints_the_card(self):
+        self.assertEqual(self.transport.repaints, 0)
+        self.pictures.ready.emit()
+        self.assertEqual(self.transport.repaints, 1)
+
+
 class PipelineControlTests(PipelineCase):
     STATE = {
         "start": 0.0,
@@ -4239,7 +4353,7 @@ class PipelineControlTests(PipelineCase):
             self.controller.handle(action)
         self.assertEqual(
             self.live.calls[before:],
-            [("seek_relative", -10.0), ("seek_relative", 10.0), ("go_live",), ("toggle_pause",)],
+            [("seek_relative", -15.0), ("seek_relative", 10.0), ("go_live",), ("toggle_pause",)],
         )
         self.assertEqual((self.session.relative, self.session.toggles), ([], 0))
 
@@ -4365,6 +4479,98 @@ class PipelineControlTests(PipelineCase):
         self.catalog.epg[1] = []  # no guide: the oldest point
         self.transport.programmeStartRequested.emit()
         self.assertEqual(self.live.named("seek_to"), [(1800.0,), (2000.0,), (2000.0,)])
+
+    def test_programme_start_tells_the_bar_the_point_asked_before_it_seeks(self):
+        # The seek opens a few seconds short of the programme's start: the bar is told the
+        # point first (the seek's state comes at once), so it shows that programme, not the
+        # end of the one before; a step forgets it.
+        self.catalog.epg[1] = [
+            Programme("News", NOW - timedelta(minutes=30), NOW + timedelta(minutes=30))
+        ]
+        self.start_pipeline(0)
+        self.live.timelineChanged.emit(dict(self.STATE))  # watching 10 min behind: News
+        told: list = []
+        original = self.live.seek_to
+
+        def seek_to(t):
+            told.append(self.transport.named("note_seek_target")[-1:])
+            original(t)
+
+        self.live.seek_to = seek_to
+        self.transport.programmeStartRequested.emit()
+        self.assertEqual(self.live.named("seek_to"), [(1800.0,)])
+        self.assertEqual(told, [[(1800.0,)]])  # told before the seek
+        self.transport.seekRelativeRequested.emit(-15_000)
+        self.assertEqual(self.transport.named("note_seek_target")[-1], (None,))
+
+    def test_the_bar_gets_the_guides_programmes_as_spans(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(minutes=30), NOW + timedelta(minutes=60)),
+            Programme("Long Night", NOW + timedelta(hours=1), NOW + timedelta(hours=14)),
+        ]
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        self.live.timelineChanged.emit(dict(self.STATE, live_edge=3480.0, end=3480.0))
+        self.assertEqual(
+            self.transport.named("timeline_spans")[-1][0],
+            (Span(1680.0, 7080.0, "Wild Coasts"),),  # a 13 h placeholder is left out
+        )
+
+    def test_a_programmes_edge_in_a_gap_is_clipped_to_the_part(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(minutes=45), NOW - timedelta(minutes=30)),
+            Programme("Deep Sea", NOW - timedelta(minutes=30), NOW - timedelta(minutes=10)),
+            Programme("Long Night", NOW - timedelta(minutes=10), NOW + timedelta(minutes=10)),
+        ]
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        now = NOW.timestamp()
+        # Two parts with a gap in the day between them (now-2000 s to now-1500 s).
+        parts = [[0, 0.0, now - 3000.0], [5, 1000.0, now - 1500.0]]
+        state = dict(self.STATE, parts=parts, live_edge=2500.0, end=2500.0, position=2000.0)
+        self.live.timelineChanged.emit(state)
+        self.assertEqual(
+            self.transport.named("timeline_spans")[-1][0],
+            (
+                Span(300.0, 1000.0, "Wild Coasts"),  # its stop is in the gap: the part after
+                Span(1000.0, 1900.0, "Deep Sea"),  # its start is in the gap: the part after
+                Span(1900.0, 3100.0, "Long Night"),
+            ),
+        )
+
+    def test_a_programme_wholly_in_a_gap_is_left_out(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(minutes=45), NOW - timedelta(minutes=34)),
+            Programme("Short Cut", NOW - timedelta(minutes=33), NOW - timedelta(minutes=26)),
+            Programme("Long Night", NOW - timedelta(minutes=26), NOW + timedelta(minutes=10)),
+        ]
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        now = NOW.timestamp()
+        # The gap is now-2000 s to now-1500 s: Short Cut (now-1980 to now-1560) is all in it.
+        parts = [[0, 0.0, now - 3000.0], [5, 1000.0, now - 1500.0]]
+        state = dict(self.STATE, parts=parts, live_edge=2500.0, end=2500.0, position=2000.0)
+        self.live.timelineChanged.emit(state)
+        self.assertEqual(
+            [span.title for span in self.transport.named("timeline_spans")[-1][0]],
+            ["Wild Coasts", "Long Night"],
+        )
+
+    def test_programme_start_at_a_programmes_start_goes_to_the_one_before(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(seconds=3000), NOW - timedelta(seconds=600)),
+            Programme("News", NOW - timedelta(seconds=600), NOW + timedelta(minutes=30)),
+        ]
+        everything = self.catalog.epg[1]  # the guide gives what is not over yet, as the real one
+        self.catalog.programmes = lambda channel, now, limit=8: [
+            p for p in everything if p.stop > now
+        ][:limit]
+        self.start_pipeline(0)
+        self.live.timelineChanged.emit(dict(self.STATE, position=3003.0, lag=597.0))
+        self.transport.programmeStartRequested.emit()  # 3 s after News began
+        self.live.timelineChanged.emit(dict(self.STATE, position=3030.0, lag=570.0))
+        self.transport.programmeStartRequested.emit()  # 30 s after: its own start
+        self.assertEqual(self.live.named("seek_to"), [(600.0,), (3000.0,)])
 
     def test_a_latency_change_reaches_the_running_channel(self):
         self.start_pipeline(0)

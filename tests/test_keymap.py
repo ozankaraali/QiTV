@@ -186,6 +186,12 @@ class ClosedKeymapTests(unittest.TestCase):
         self.assertEqual(closed(K.Key_X, "x"), (Action.STOP, ""))
         self.assertEqual(guide(K.Key_X, "x"), (Action.STOP, ""))
 
+    def test_z_steps_the_seek_bars_scale_on_the_player_only(self):
+        self.assertEqual(closed(K.Key_Z, "z"), (Action.SCALE, ""))
+        self.assertEqual(closed(K.Key_Z, "Z", SHIFT), (Action.SCALE, ""))
+        self.assertIsNone(guide(K.Key_Z, "z"))
+        self.assertEqual(opened(K.Key_Z, "z"), (Action.NAV_TEXT, "z"))  # the find types it
+
     def test_brackets_step_the_speed_on_the_player_and_in_the_guide(self):
         # [ and ] are the speed chip's − and + (VLC's and mpv's keys); the lists type them.
         for context in ("player", "guide"):

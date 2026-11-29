@@ -144,6 +144,7 @@ from services.provider_ids import (
 )
 from services.provider_types import is_media_server, is_plex
 from services.redact import safe_traceback, scrub
+from services.seek_pictures import SeekPictures
 from services.sessions import SessionManager, Slot, records
 from services.song_facts import BRAND_COLOURS
 from services.sound_sync import SoundSync
@@ -206,7 +207,8 @@ HIDDEN_TEXT = N_("Hidden while locked. Settings → Parental controls shows it a
 TIDIED_TEXT = N_("Hidden. Settings → Providers → Hidden groups shows it again.")
 RECORDING_MS = 5000  # "Recording saved in <folder>: <name>" (a name to read)
 VOLUME_STEP = 5
-SEEK_STEP_MS = 10_000
+SEEK_BACK_MS = 15_000
+SEEK_FWD_MS = 10_000
 TUNING_KEEP_MS = 3000  # under the banner's 4 s: it is shown again while a link resolves
 TUNING_CAP_S = 20.0  # and while the channel opens, up to this long after the tune
 EXTERNAL_SETTLE_MS = 1000  # the zap burst window: an external player opens once zapping stops
@@ -473,6 +475,7 @@ class TVController(QObject):
             reask=self._reask_site,
             waits_for_live=self._waits_for_live,
             recording_of=self._site_recording,
+            pictures=self._make_pictures(),
             parent=self,
         )
         # Cards over the TV of their own (File → Open Link…'s, plan 4; add_card).
@@ -1017,6 +1020,7 @@ class TVController(QObject):
         self._lanes.close()
         self._forget_kept_listings()  # 2.15: a recording's kept listing goes with QiTV
         self._live_controls.stop_waiting()  # a site's channel waited for is asked no more
+        self._live_controls.shutdown()  # the card's pictures stop being made
         for stop in self._site_stops:
             stop.set()  # a site still asked answers no one: its ask ends
         self._autoplay.close()
@@ -1454,6 +1458,14 @@ class TVController(QObject):
 
         self._jobs.run_worker(RecordingJob(page, stop), answered, failed)
         return stop.set
+
+    def _make_pictures(self) -> Optional[SeekPictures]:
+        """Task 8: the one maker of the pictures on the bar's card, its folder in the cache
+        (None without a config folder)."""
+        folder = getattr(self.config, "get_config_dir", None)
+        if not callable(folder):
+            return None
+        return SeekPictures(str(Path(folder()) / "cache" / "seek-pictures"), parent=self)
 
     def _sites_dir(self) -> Optional[str]:
         """2.15: QiTV's own folder for a Twitch recording's kept listing (beside the config),
@@ -2029,7 +2041,7 @@ class TVController(QObject):
             elif delta < 0 and self._audio_dock_shows():
                 self._previous_track()  # a lone song's ⏮, as the dock's: from its start
             elif self._on_demand():
-                self._seek(delta * SEEK_STEP_MS)
+                self._seek(-SEEK_BACK_MS if delta < 0 else SEEK_FWD_MS)
             else:
                 self._zap(delta)
                 self._show_transport()
@@ -2061,7 +2073,7 @@ class TVController(QObject):
         elif action in (Action.SEEK_BACK, Action.SEEK_FWD):
             back = action is Action.SEEK_BACK
             if not self._live_controls.seek_live(back):
-                self._seek(-SEEK_STEP_MS if back else SEEK_STEP_MS)
+                self._seek(-SEEK_BACK_MS if back else SEEK_FWD_MS)
         elif action in (Action.TAB, Action.BACK_TAB):
             if self._grid is not None and self.multiview_shown():
                 self._grid.step_focus(1 if action is Action.TAB else -1)  # 2.14: tile by key
@@ -2101,6 +2113,7 @@ class TVController(QObject):
             Action.VOL_DOWN: lambda: self._change_volume(-VOLUME_STEP),
             Action.SLOWER: lambda: self._step_speed(-1),
             Action.FASTER: lambda: self._step_speed(1),
+            Action.SCALE: self._step_scale,
             Action.ESCAPE: self._escape,
             Action.NAV_UP: lambda: drawer.move_by(-1),
             Action.NAV_DOWN: lambda: drawer.move_by(1),
@@ -2126,6 +2139,16 @@ class TVController(QObject):
             return
         self._show_transport()
         transport.step_speed(step, "the ] key" if step > 0 else "the [ key")
+
+    def _step_scale(self) -> None:
+        """Z: the seek bar's next scale, as a click on the scale chip; the controls show, so
+        the chip reads it. Where no chip shows (the timeline offers one scale, the mini window
+        or a bar under 560 px, no bar), nothing."""
+        transport = self.overlays.transport
+        if self._current is None or not transport.scales():
+            return
+        self._show_transport()
+        transport.step_scale()
 
     def _play_pause(self) -> None:
         if self._stopped is not None and self._current is None:

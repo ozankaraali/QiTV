@@ -2120,6 +2120,15 @@ class LivePipelineWindowTests(WindowCase):
         self.assertTrue(playing(main, live)())
         self.assertEqual(sorted(window.budget.holders(PROVIDER_NAME)), ["main", "pip"])
         frame, label = window.pip_frame, window.pip_label
+        transport, banner = window.overlays.transport, window.overlays.banner
+        # The tune showed the controls and the zap banner: the PiP rests in its corner once
+        # both go (a swap announces its channel again). At the live edge the controls hold the
+        # time-shift bar now, taller than the banner's row.
+        transport.dismiss()
+        banner.dismiss()
+        self.assertTrue(
+            wait_until(lambda: not (transport.isVisible() or banner.isVisible() or frame.lifting()))
+        )
         page = window.player_page.rect()
         small = frame.small_rect()
         self.assertEqual(small, window.pip_surface.geometry())
@@ -2128,7 +2137,6 @@ class LivePipelineWindowTests(WindowCase):
         self.assertEqual(label.geometry(), small)  # host coordinates: the host covers the page
         self.assertTrue(label.isVisible())
         self.assertEqual(label.info()[0], "Channel 1")
-        transport = window.overlays.transport
         window.controller.mouse_moved()  # the transport shows: the PiP rises above it
         self.assertTrue(transport.isVisible())
         self.assertTrue(wait_until(lambda: frame.small_rect().bottom() < transport.controls_top()))

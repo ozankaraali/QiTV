@@ -99,9 +99,11 @@ ON_SCREEN: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ),
     ("player", "Backspace"): (("transport", "previous"),),
     ("player", "Return"): (("picture", "click"),),
-    # Movies and a channel behind live: ◀10 10▶; at a time-shifted channel's live edge: ◀10.
-    ("player", "Left, Right"): (("transport", "back10"), ("transport", "fwd10")),
+    # Movies and a time-shifted channel: ◀15 10▶ (at its live edge 10▶ is dim: nothing ahead).
+    ("player", "Left, Right"): (("transport", "back15"), ("transport", "fwd10")),
     ("player", "[, ]"): (("transport", "slower"), ("transport", "faster")),  # the speed chip's
+    # The scale chip under the seek bar: "3 h | All" (with a guide "Programme | 3 h | All").
+    ("player", "Z"): (("transport", "scale:hours"),),
     ("player", "Space"): (("transport", "play"),),
     ("player", "X"): (("transport", "stop"),),  # 2.6: ■ beside ▶
     ("player", "L"): (("transport", "golive"),),
@@ -258,7 +260,7 @@ AUDIO_ON_SCREEN: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {
     ("player", "+, -"): (("dock", "level"),),
     ("player", "M"): (("dock", "volume"),),
     ("player", "Tab"): (("dock", "volume"),),
-    ("player", "Left, Right"): (("dock", "seek"),),  # no ◀10 10▶: the scrub reaches any moment
+    ("player", "Left, Right"): (("dock", "seek"),),  # no ◀15 10▶: the scrub reaches any moment
     ("player", "Space"): (("dock", "play"),),
     ("player", "X"): (("more", "stop"),),
     ("player", "J, K"): (("more", "audio"),),  # the Sound panel: its − and +
@@ -301,6 +303,7 @@ AUDIO_EXEMPT: dict[tuple[str, str], str] = {
     ("player", "V"): _LIVE + " (the multiview)",
     ("player", "Tab, Shift+Tab"): _LIVE + " (the multiview's tiles)",
     ("player", "[, ]"): "the dock has no speed chip (no − and + to click): on a song, nothing",
+    ("player", "Z"): "the dock's scrub has no scales (a song's length): on a song, nothing",
     ("menu", "Ctrl+4"): _LIVE + " (the multiview)",
     ("menu", "Ctrl+Q"): EXEMPT[("menu", "Ctrl+Q")],
 }
@@ -325,8 +328,8 @@ def _host() -> QWidget:
 
 
 def _transport(host: QWidget) -> set[str]:
-    """Every control the player controls lay out: live, at the live edge, behind it, a movie
-    from the Library."""
+    """Every control the player controls lay out: live, at the live edge, behind it (a day
+    behind it too), a movie from the Library."""
     t = Transport(host)
     t.set_pip_state(True, False)
     t.set_grid_state(True, False)
@@ -342,6 +345,10 @@ def _transport(host: QWidget) -> set[str]:
     t.update_timeline(TIMELINE, [])
     take()
     t.update_timeline(dict(TIMELINE, position=300.0, lag=300.0, mode="shifted"), [])
+    take()
+    # A day of the channel's server window, an hour behind live: the scale chip shows.
+    day = dict(TIMELINE, end=86_400.0, live_edge=86_400.0, position=82_800.0, lag=3_600.0)
+    t.update_timeline(dict(day, mode="shifted"), [])
     take()
     t.set_library_available(True)
     t.show_vod("Film", "")

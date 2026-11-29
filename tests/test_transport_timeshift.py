@@ -4,11 +4,15 @@ import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
+from PySide6.QtGui import QFontMetricsF, QPainter
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QWidget
 from timer_fixtures import elapse
 
+from ui.keymap import key_hint
+from ui.overlays.painting import ui_units
+from ui.overlays.seek_scale import Span
 from ui.overlays.transport import GAP_PX, Transport, fmt_behind
 from ui.theme import PALETTE
 
@@ -117,12 +121,16 @@ class TimeShiftCase(unittest.TestCase):
         self.assertEqual(t.texts()[1], "−29:00 behind live")
         elapse(250)
         self.assertTrue(t.isVisible())
-        t.update_timeline(at_edge(), PROGRAMME)  # caught up mid-drag: the bar stays until release
+        t.update_timeline(at_edge(), PROGRAMME)  # caught up mid-drag: it still reads where it goes
         self.assertIn("seek", t._layout())
+        self.assertEqual(t.texts()[1], "−29:00 behind live")
         QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, QPoint(round(r.center().x()), y))
         self.assertEqual(spy.count(), 1)
         self.assertAlmostEqual(spy.at(0)[0], 1740.0, delta=6.0)
         self.assertTrue(t.isVisible())
+        elapse(250)
+        self.assertTrue(t.isVisible())  # the pointer rests on the bar (it shows at live too)
+        QApplication.sendEvent(t, QEvent(QEvent.Type.Leave))  # onto the picture
         elapse(250)
         self.assertFalse(t.isVisible())
 
@@ -157,13 +165,24 @@ class TimeShiftCase(unittest.TestCase):
         self.assertIn("golive", t._layout())
         t.update_timeline(timeline(position=3479.0, lag=1.0, mode="catching_up"), PROGRAMME)
         self.assertIn("golive", t._layout())
-        # Stay-live far behind the target is still live: the edge row, no bar, no chip.
+        # Stay-live far behind the target is still live: the bar with LIVE in Go live's place.
         t.update_timeline(at_edge(lag=5.0, rate=1.10), PROGRAMME)
-        self.assertNotIn("seek", t._layout())
+        self.assertIn("seek", t._layout())
         self.assertNotIn("golive", t._layout())
+        self.assertIn("live", t._layout())
         t.update_timeline(at_edge(), PROGRAMME)
         self.assertNotIn("golive", t._layout())
-        self.assertNotIn("seek", t._layout())
+        self.assertIn("live", t._layout())
+        self.assertIsNone(t.control_at(t.button_rect("live").center()))  # a badge, no button
+        self.click(t, t.button_rect("live").center().toPoint())
+        self.assertEqual(spy.count(), 1)  # (the first click's, behind live)
+
+    def test_back_button_steps_fifteen_seconds(self):
+        t = self.shifted()
+        spy = QSignalSpy(t.seekRelativeRequested)
+        self.click(t, t.button_rect("back15").center().toPoint())
+        self.assertEqual(spy.at(0)[0], -15_000)
+        self.assertIn("15", t.tooltip_at(t.button_rect("back15").center()))
 
     def test_timeshift_buttons_emit(self):
         t = self.shifted()
@@ -171,9 +190,9 @@ class TimeShiftCase(unittest.TestCase):
         self.click(t, t.button_rect("start").center().toPoint())
         self.assertEqual(start.count(), 1)
         rel = QSignalSpy(t.seekRelativeRequested)
-        for name in ("back10", "fwd10", "fwd60"):
+        for name in ("back15", "fwd10", "fwd60"):
             self.click(t, t.button_rect(name).center().toPoint())
-        self.assertEqual([rel.at(i)[0] for i in range(3)], [-10_000, 10_000, 60_000])
+        self.assertEqual([rel.at(i)[0] for i in range(3)], [-15_000, 10_000, 60_000])
         speed = QSignalSpy(t.speedRequested)
         self.click(t, t.button_rect("faster").center().toPoint())
         self.click(t, t.button_rect("slower").center().toPoint())
@@ -184,7 +203,7 @@ class TimeShiftCase(unittest.TestCase):
         left_to_right = [
             "play",
             "start",
-            "back10",
+            "back15",
             "fwd10",
             "fwd60",
             "stop",
@@ -196,36 +215,36 @@ class TimeShiftCase(unittest.TestCase):
         self.assertEqual(xs, sorted(xs))
 
     def test_the_buttons_keep_their_places_when_the_bar_comes(self):
-        # A pause at the live edge brings the bar: a second click on the same spot resumes
-        # (it jumped to the buffer's start: ⏮ had taken play's place), ◀10 steps back again,
-        # and the right-hand buttons keep one order (2.8.12).
+        # The bar comes with the session's first state: a second click on the same spot
+        # resumes (⏮ takes ■'s place, not play's), ◀15 steps back again, and the right-hand
+        # buttons keep one order (2.8.12). From then on the live edge's row is the one behind
+        # live: a pause there moves nothing, every button (and the chip, LIVE or Go live, in
+        # one place) stays under the pointer.
         for width in (800, 1024, 1280, 1600, 1920):
             t = self.make()
             t.setGeometry(0, 0, width, width * 9 // 16)
             t.show_timeshift("104 · Nature One HD", "Wild Coasts")
             t.set_pip_state(True, False)
             t.set_grid_state(True, False)
+            first = t._layout()  # before the first state
+            self.assertNotIn("seek", first)
             t.update_timeline(at_edge(), PROGRAMME)
             edge = t._layout()
             t.update_timeline(timeline(paused=True), PROGRAMME)
             behind = t._layout()
-            self.assertIn("seek", behind)
-            for name in ("play", "back10", "previous", "guide", "search", "volume", "audio"):
-                self.assertEqual(edge[name], behind[name], (width, name))
+            self.assertIn("seek", edge)
+            for name in ("play", "back15", "previous", "guide", "search", "volume", "audio"):
+                self.assertEqual(first[name], behind[name], (width, name))
             for name in ("subtitles", "picture", "external", "grid", "pip", "fullscreen"):
+                self.assertEqual(first[name], behind[name], (width, name))
+            buttons = set(behind) - {"golive", "times", "seek"}
+            self.assertEqual(buttons, set(edge) - {"live", "indicator", "times", "seek"}, width)
+            for name in buttons:
                 self.assertEqual(edge[name], behind[name], (width, name))
+            self.assertEqual(edge["live"].right(), behind["golive"].right(), width)
             spy = QSignalSpy(t.playPauseRequested)
-            self.click(t, edge["play"].center().toPoint())
+            self.click(t, first["play"].center().toPoint())
             self.assertEqual(spy.count(), 1)
-            # The steps forward lie where the edge row shows only labels (or nothing).
-            for name in ("fwd10", "fwd60"):
-                spot = behind[name].center()
-                self.assertFalse(
-                    any(
-                        r.contains(spot) for n, r in edge.items() if n not in ("indicator", "live")
-                    ),
-                    (width, name),
-                )
 
     def test_the_bar_buttons_name_themselves(self):
         t = self.shifted()
@@ -239,14 +258,16 @@ class TimeShiftCase(unittest.TestCase):
         self.click(t, t.button_rect("faster").center().toPoint())
         self.assertEqual(speed.at(0)[0], 1.75)  # 2.15: 1.75x comes after 1.5x
         t.update_timeline(at_edge(lag=4.0, rate=1.05), PROGRAMME)  # stay-live's nudge, not a choice
-        self.assertNotIn("speed", t._layout())  # the edge row has no speed chip
+        self.assertEqual(t._speed, 1.0)  # the edge's dim chip reads 1x, and does nothing
+        self.click(t, t.button_rect("faster").center().toPoint())
+        self.assertEqual(speed.count(), 1)
         t.update_timeline(timeline(position=3476.0, lag=4.0), PROGRAMME)  # the nudge is not kept
         self.click(t, t.button_rect("faster").center().toPoint())
         self.assertEqual(speed.at(1)[0], 1.25)
 
     def test_the_speed_keys_do_nothing_at_the_live_edge(self):
-        # [ and ]: at the live edge the row has no − and +, so nothing (stay-live's nudges are
-        # not a chosen speed); behind live they step as the buttons do.
+        # [ and ]: at the live edge the speed chip is dim, its − and + do nothing, nor do these
+        # (stay-live's nudges are not a chosen speed); behind live they step as the buttons do.
         t = self.shifted()
         speed = QSignalSpy(t.speedRequested)
         t.update_timeline(at_edge(lag=4.0, rate=1.05), PROGRAMME)
@@ -277,15 +298,196 @@ class TimeShiftCase(unittest.TestCase):
 
     # ---- live edge ----------------------------------------------------------------------------
 
-    def test_live_edge_shows_the_indicator_instead_of_the_bar(self):
+    def test_the_bar_shows_at_the_live_edge(self):
         t = self.make()
         t.show_timeshift("104", "Nature")
         t.update_timeline(at_edge(), PROGRAMME)
-        self.assertEqual(t.texts(), ("LIVE", "Stay live ● ≈ 1 s behind source"))
+        layout = t._layout()
+        self.assertIn("seek", layout)
+        self.assertIn("live", layout)  # the LIVE badge, in Go live's place
+        self.assertNotIn("golive", layout)
+        self.assertAlmostEqual(t.fraction_of(3479.1), 1.0, delta=0.001)  # the knob on live
+
+    def test_the_row_keeps_its_buttons_from_live_to_behind(self):
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        edge = {n: t.button_rect(n) for n in ("play", "back15", "start", "fwd10", "fwd60")}
+        t.update_timeline(timeline(), PROGRAMME)  # one ← later: behind live
+        for name, rect in edge.items():
+            self.assertEqual(t.button_rect(name), rect, name)
+
+    def test_forward_steps_do_nothing_at_the_edge(self):
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        rel = QSignalSpy(t.seekRelativeRequested)
+        speed = QSignalSpy(t.speedRequested)
+        for name in ("fwd10", "fwd60", "faster", "slower", "speed"):
+            self.click(t, t.button_rect(name).center().toPoint())
+        self.assertEqual((rel.count(), speed.count()), (0, 0))
+        self.click(t, t.button_rect("back15").center().toPoint())  # back acts
+        self.assertEqual([rel.at(i)[0] for i in range(rel.count())], [-15_000])
+
+    def test_the_indicator_reads_under_the_bar(self):
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        self.assertTrue(t.texts()[1].startswith("Stay live"), t.texts())
+        layout = t._layout()
+        self.assertTrue(layout["times"].contains(layout["indicator"]))
+        self.assertAlmostEqual(layout["indicator"].right(), layout["times"].right(), delta=0.5)
+
+    def lit(self, t, name):
+        """How many pixels of a control's rect are painted near white (the dim ones are not)."""
+        image = t.grab().toImage()
+        rect = t.button_rect(name).toAlignedRect()
+        return sum(
+            image.pixelColor(x, y).lightness() > 200
+            for x in range(rect.left(), rect.right())
+            for y in range(rect.top(), rect.bottom())
+        )
+
+    def test_the_steps_forward_and_the_speed_are_dim_at_the_edge_and_live_a_badge(self):
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(timeline(), PROGRAMME)
+        names = ("fwd10", "fwd60", "speed", "back15")
+        behind = {name: self.lit(t, name) for name in names}
+        t.update_timeline(at_edge(), PROGRAMME)
+        edge = {name: self.lit(t, name) for name in names}
+        for name in ("fwd10", "fwd60", "speed"):
+            self.assertGreater(behind[name], 20, name)
+            self.assertEqual(edge[name], 0, name)
+        self.assertEqual(edge["back15"], behind["back15"])  # ◀15 acts there
+        live = t.button_rect("live")
+        image = t.grab().toImage()
+        fill = image.pixelColor(round(live.left() + live.height() / 3), round(live.center().y()))
+        self.assertEqual(fill.name(), PALETTE.live.lower())  # the red badge
+        self.assertEqual(t.tooltip_at(live.center()), "")
+
+    def test_the_dim_steps_and_speed_name_no_key_at_the_edge(self):
+        # Their keys do nothing there either (as the buttons): the tooltip says what they do.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        hints = {"fwd10": ("Forward 10 seconds", "Right"), "slower": ("Slower", "[")}
+        hints["faster"] = ("Faster", "]")
+        t.update_timeline(timeline(), PROGRAMME)
+        for name, (what, key) in hints.items():
+            tip = t.tooltip_at(t.button_rect(name).center())
+            self.assertEqual(tip, key_hint(what, key), name)  # behind live: with its key
+        t.update_timeline(at_edge(), PROGRAMME)
+        for name, (what, _key) in hints.items():
+            self.assertEqual(t.tooltip_at(t.button_rect(name).center()), what, name)
+        self.assertEqual(
+            t.tooltip_at(t.button_rect("back15").center()), key_hint("Back 15 seconds", "Left")
+        )  # ◀15 acts there
+
+    def test_at_the_live_edge_the_knob_sits_on_the_live_dot_on_a_short_buffer(self):
+        # A tune's first seconds: stay-live plays 3 s behind a 20 s buffer. The knob and the
+        # played line are on live, not 15% short of it; the bubble reads the moment playing.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        short = dict(start=0.0, end=20.0, live_edge=20.0, position=17.0, lag=3.0)
+        t.update_timeline(timeline(mode="live", **short), [])
+        self.assertAlmostEqual(t._shown_frac(), t.fraction_of(20.0), delta=0.01)
+        self.assertEqual(t.bubble_text(), "19:41:57")
+        self.assertFalse(t.grab().isNull())
+        t.update_timeline(timeline(**short), [])  # behind live: where it plays
+        self.assertAlmostEqual(t._shown_frac(), 17.0 / 20.0, delta=0.01)
+
+    def knob(self, t):
+        """The knob's centre as drawn, and its ring's radius."""
+        seek = t.seek_rect()
+        centre = QPointF(seek.x() + seek.width() * t._shown_frac(), seek.center().y())
+        return centre, (ui_units(t.width()).px(1.7) + 2 * ui_units(t.width()).px(0.35)) / 2
+
+    def test_at_the_live_edge_a_click_on_the_knob_opens_nothing(self):
+        # Nothing is ahead of live: a press let go on the knob (or at or after what plays)
+        # asks no seek, so the stream is not opened again; a drag back seeks.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        to = QSignalSpy(t.seekToRequested)
+        centre, radius = self.knob(t)
+        for dx in (0.0, -radius * 0.6):  # its centre, and its left part (a moment back)
+            self.click(t, QPointF(centre.x() + dx, centre.y()).toPoint())
+        self.assertEqual(to.count(), 0)
+        seek = t.seek_rect()
+        middle = QPoint(round(seek.center().x()), round(seek.center().y()))
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, centre.toPoint())
+        QTest.mouseMove(t, middle)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, middle)
+        self.assertEqual(to.count(), 1)
+        self.assertAlmostEqual(to.at(0)[0], 1740.0, delta=6.0)
+
+    def test_the_texts_under_the_bar_take_no_press(self):
+        # The left text and the Stay live indicator only say: a stray press there seeks
+        # nowhere (it jumped back tens of minutes). Just above the line the bar still takes it.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        to = QSignalSpy(t.seekToRequested)
+        layout = t._layout()
+        times, box = layout["times"], layout["indicator"]
+        for point in (box.center(), QPointF(times.left() + 20, times.center().y())):
+            QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+            self.assertIsNone(t._drag)
+            QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+        self.assertEqual(to.count(), 0)
+        seek = t.seek_rect()
+        above = QPoint(round(seek.x() + seek.width() * 0.3), round(seek.top() - seek.height() / 2))
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, above)
+        self.assertIsNotNone(t._drag)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, above)
+        self.assertEqual(to.count(), 1)
+
+    def test_a_films_bar_takes_a_press_just_under_it(self):
+        # Only the time-shift bar's texts under it are inert: a film's bar takes a press as
+        # much again under it as over it, as before.
+        t = self.make()
+        t.show_vod("Film", "")
+        t.update_position(30_000, 120_000)
+        seek = t.seek_rect()
+        to = QSignalSpy(t.seekRequested)
+        under = QPoint(round(seek.center().x()), round(seek.bottom() + seek.height() / 2))
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, under)
+        self.assertIsNotNone(t._drag)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, under)
+        self.assertEqual(to.count(), 1)
+
+    def test_no_timeline_keeps_todays_row(self):
+        t = self.make()
+        t.show_timeshift("104", "Nature")  # no state from the session yet
         layout = t._layout()
         self.assertNotIn("seek", layout)
+        self.assertNotIn("indicator", layout)
+        self.assertEqual(t.texts(), ("LIVE", ""))
+        xs = [layout[n].x() for n in ("play", "stop", "back15", "live")]
+        self.assertEqual(xs, sorted(xs))
+
+    def test_the_first_state_at_the_edge_shows_the_bar(self):
+        # Every tune begins so: nothing buffered yet, at live; the bar is there from it on.
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(
+            timeline(start=0.0, end=0.0, live_edge=0.0, position=0.0, lag=0.0, mode="live"), []
+        )
+        layout = t._layout()
+        for name in ("seek", "times", "live", "indicator", "start", "fwd10"):
+            self.assertIn(name, layout)
+        self.assertEqual(t.texts(), ("Buffer from 19:42", "Stay live ● ≈ 0 s behind source"))
+        self.assertFalse(t.grab().isNull())
+
+    def test_live_edge_shows_the_indicator_under_the_bar(self):
+        t = self.make()
+        t.show_timeshift("104", "Nature")
+        t.update_timeline(at_edge(), PROGRAMME)
+        self.assertEqual(t.texts(), ("Buffer from 18:44", "Stay live ● ≈ 1 s behind source"))
+        layout = t._layout()
+        self.assertIn("seek", layout)
         self.assertNotIn("golive", layout)
-        self.assertLess(layout["indicator"].right(), layout["live"].x())
+        self.assertTrue(layout["times"].contains(layout["indicator"]))
         play = QSignalSpy(t.playPauseRequested)
         self.click(t, t.button_rect("play").center().toPoint())
         self.assertEqual(play.count(), 1)
@@ -338,7 +540,7 @@ class TimeShiftCase(unittest.TestCase):
         t.show_timeshift("104", "Nature")
         auto = {"auto": True, "target": 2.5, "adjusted": False}
         t.update_timeline(dict(at_edge(lag=2.6), **auto), PROGRAMME)
-        self.assertEqual(t.texts(), ("LIVE", "Stay live ● ≈ 2.5 s behind"))
+        self.assertEqual(t.texts(), ("Buffer from 18:44", "Stay live ● ≈ 2.5 s behind"))
         auto = {"auto": True, "target": 4.5, "adjusted": True}
         t.update_timeline(dict(at_edge(lag=7.2), **auto), PROGRAMME)
         self.assertEqual(t.texts()[1], "Stay live ● ≈ 7 s behind · adjusted")
@@ -351,21 +553,99 @@ class TimeShiftCase(unittest.TestCase):
         t.update_timeline(dict(at_edge(lag=2.6), target=2.5), PROGRAMME)  # a fixed latency
         self.assertEqual(t.texts()[1], "Stay live ● ≈ 2.5 s behind source")
 
+    def painted(self, t):
+        """The texts painted on `t` (QPainter.drawText into a rect): (rect, text)."""
+        drawn: list = []
+        original = QPainter.drawText
+
+        def record(painter, *args):
+            if isinstance(args[0], QRectF) and isinstance(args[-1], str):
+                drawn.append((QRectF(args[0]), args[-1]))
+            return original(painter, *args)
+
+        QPainter.drawText = record
+        try:
+            t.grab()
+        finally:
+            QPainter.drawText = original
+        return drawn
+
+    def test_at_the_edge_the_indicator_wins_over_the_text_at_its_left(self):
+        # The owner's ruling: the bar's left text (time · programme) is cut short first, then
+        # reads its time alone, then nothing, before the indicator drops anything. Small
+        # windows (no chip) with a very long programme's name: the indicator reads whole.
+        long_name = Span(
+            1680.0, 4080.0, "A Very Long Documentary About the Northern Coastlines at Dawn"
+        )
+        for state, tail in (
+            (at_edge(lag=3.0), "≈ 3 s behind source"),
+            (dict(at_edge(lag=3.0), stalled=True, reconnecting=True), "Reconnecting…"),
+        ):
+            forms = set()
+            for width in (540, 480, 360, 300):
+                t = self.make()
+                t.setGeometry(0, 0, width, width * 9 // 16)
+                t.show_timeshift("104", "Nature")
+                t.update_timeline(state, PROGRAMME, [long_name])
+                with self.subTest(tail=tail, width=width):
+                    layout = t._layout()
+                    self.assertEqual(t.scales(), ())  # no chip
+                    self.assertEqual(t.indicator_text(), f"Stay live ● {tail}")  # whole
+                    whole, box = t.texts()[0], layout["indicator"]
+                    clock = whole.split(" · ")[0]
+                    self.assertTrue(whole.endswith(long_name.title), whole)
+                    drawn = self.painted(t)
+                    self.assertIn(tail, [text for _r, text in drawn])  # its text, not cut
+                    left = [(r, x) for r, x in drawn if x.startswith(clock)]
+                    gap = ui_units(width).px(1.5)
+                    for rect, text in left:  # never under the indicator
+                        self.assertNotEqual(text, whole)
+                        self.assertLessEqual(rect.right(), box.left() - gap + 0.5)
+                        fm = QFontMetricsF(t._times_font(ui_units(width)))
+                        self.assertLessEqual(fm.horizontalAdvance(text), rect.width() + 0.5)
+                    shown = left[0][1] if left else ""
+                    if shown and shown != clock:  # the programme's name cut short
+                        self.assertTrue(shown.startswith(f"{clock} · ") and shown.endswith("…"))
+                    forms.add("cut" if shown not in (clock, "") else shown or "nothing")
+            self.assertIn("cut", forms, tail)
+
     def test_a_narrow_transport_shortens_the_auto_text_as_the_others(self):
-        t = self.make()
-        state = dict(at_edge(lag=4.9), auto=True, target=4.5, adjusted=True)
-        t.show_timeshift("104", "Nature")
-        t.update_timeline(state, PROGRAMME)
-        whole = t._layout()["indicator"].width()
-        t.setGeometry(0, 0, 480, 270)
-        layout = t._layout()
-        box = layout["indicator"]
-        self.assertLess(box.width(), whole)  # shortened: the tail is painted elided
-        self.assertLessEqual(box.right(), layout["live"].left())
-        self.assertGreaterEqual(box.left(), layout["back10"].right())
+        # Auto's "adjusted" gives way first, as the other texts: wherever the indicator first
+        # reads shorter, it reads without it. Without the chip that is where the whole times
+        # row gets too narrow (the text at its left went first); with it, after the chip.
+        # Measured with the font in use: the width depends on it.
+        busiest = dict(at_edge(lag=4.9, rate=0.95), nudge=0.95, auto=True, target=4.5)
+        busiest["adjusted"] = True
+        guided = dict(busiest, start=0.0, end=86_400.0, live_edge=86_400.0, position=86_395.1)
+        film = Span(81_600.0, 89_700.0, "Wild Coasts")  # three segments in the chip
+        for state, spans, chip in ((busiest, [], False), (guided, [film], True)):
+            t = self.make()
+            t.setGeometry(0, 0, 2400, 1350)  # room for its whole text
+            t.show_timeshift("104", "Nature")
+            t.update_timeline(state, PROGRAMME, spans)
+            whole = t.indicator_text()
+            self.assertIn("adjusted", whole)
+            for width in range(2400, 148, -4):
+                t.setGeometry(0, 0, width, width * 9 // 16)
+                if t.indicator_text() != whole:
+                    break
+            with self.subTest(chip=chip, width=width):
+                self.assertEqual(t.indicator_text(), whole.replace(" · adjusted", ""))
+                self.assertEqual(bool(t.scales()), chip)
+                layout = t._layout()
+                box = layout["indicator"]
+                self.assertTrue(layout["times"].contains(box))
+                if chip:
+                    pill = layout["scale:all"].united(layout["scale:programme"])
+                    self.assertGreaterEqual(
+                        box.left(), pill.right() + ui_units(width).px(1.0) - 0.5
+                    )
+                else:  # the text at its left went first
+                    painted = [x for _r, x in self.painted(t) if x.startswith("Buffer")]
+                    self.assertEqual(painted, [])
 
     def dot_colors(self, t):
-        """Colours along the middle of the indicator pill, as painted."""
+        """Colours along the middle of the indicator, as painted."""
         box = t._layout()["indicator"]
         image = t.grab().toImage()
         y = round(box.center().y() * image.devicePixelRatio())
@@ -381,7 +661,7 @@ class TimeShiftCase(unittest.TestCase):
         t.update_timeline(at_edge(lag=2.6), PROGRAMME)
         self.assertIn(PALETTE.ok.lower(), self.dot_colors(t))
         t.update_timeline(dict(at_edge(lag=2.6, rate=1.05), stalled=True), PROGRAMME)
-        self.assertEqual(t.texts(), ("LIVE", "Stay live ● Waiting for the channel…"))
+        self.assertEqual(t.texts(), ("Buffer from 18:44", "Stay live ● Waiting for the channel…"))
         colors = self.dot_colors(t)
         self.assertNotIn(PALETTE.ok.lower(), colors)
         self.assertIn(PALETTE.warn.lower(), colors)
@@ -393,7 +673,7 @@ class TimeShiftCase(unittest.TestCase):
         t = self.make()
         t.show_timeshift("104", "Nature")
         t.update_timeline(dict(at_edge(lag=4.0), captions_wait=True), PROGRAMME)
-        self.assertEqual(t.texts(), ("LIVE", "Stay live ● Starting captions…"))
+        self.assertEqual(t.texts(), ("Buffer from 18:44", "Stay live ● Starting captions…"))
         self.assertIn(PALETTE.warn.lower(), self.dot_colors(t))
         t.update_timeline(dict(at_edge(lag=8.0), captions_wait=False), PROGRAMME)
         self.assertEqual(t.texts()[1], "Stay live ● ≈ 8 s behind source")
@@ -409,11 +689,13 @@ class TimeShiftCase(unittest.TestCase):
         t = self.shifted()
         t.update_timeline(at_edge(lag=20.0, rate=1.10), PROGRAMME)
         layout = t._layout()
-        self.assertNotIn("seek", layout)
+        self.assertIn("live", layout)
         self.assertNotIn("golive", layout)
-        self.assertEqual(t.texts(), ("LIVE", "Stay live ● ≈ 20 s behind source · catching up 1.1×"))
+        self.assertEqual(
+            t.texts(), ("Buffer from 18:44", "Stay live ● ≈ 20 s behind source · catching up 1.1×")
+        )
         t.update_timeline(at_edge(lag=20.0), PROGRAMME)
-        self.assertNotIn("seek", t._layout())
+        self.assertIn("live", t._layout())
         self.assertNotIn("catching up", t.texts()[1])
 
     def test_shifted_mode_shows_the_bar_even_when_close_to_live(self):
@@ -423,16 +705,19 @@ class TimeShiftCase(unittest.TestCase):
             self.assertIn("seek", t._layout(), mode)
             self.assertIn("golive", t._layout(), mode)
 
-    def test_drag_keeps_the_bar_in_live_mode(self):
+    def test_a_drag_at_the_live_edge_reads_where_it_would_go(self):
         t = self.make()
         t.show_timeshift("104", "Nature")
         t.update_timeline(at_edge(lag=1.0), PROGRAMME)
+        layout = t._layout()
         t._drag = 0.5
         t.update_timeline(at_edge(lag=1.0), PROGRAMME)
-        self.assertIn("seek", t._layout())
+        self.assertIs(t._layout(), layout)  # nothing moves
+        self.assertEqual(t.texts()[1], "−29:00 behind live")
+        self.assertFalse(t.grab().isNull())
         t._drag = None
         t.update_timeline(at_edge(lag=1.0), PROGRAMME)
-        self.assertNotIn("seek", t._layout())
+        self.assertEqual(t.texts()[1], "Stay live ● ≈ 1 s behind source")
 
     def test_non_finite_or_negative_lag_reads_as_zero(self):
         for bad in (float("inf"), float("-inf"), float("nan"), -4.0):
@@ -440,7 +725,7 @@ class TimeShiftCase(unittest.TestCase):
         t = self.shifted()
         for bad in (float("inf"), float("nan"), -4.0):
             t.update_timeline(at_edge(lag=bad), PROGRAMME)
-            self.assertEqual(t.texts(), ("LIVE", "Stay live ● ≈ 0 s behind source"), bad)
+            self.assertEqual(t.texts()[1], "Stay live ● ≈ 0 s behind source", bad)
             self.assertFalse(t.grab().isNull())
             t.update_timeline(timeline(lag=bad), PROGRAMME)
             self.assertEqual(t.texts()[1], "−00:00 behind live", bad)

@@ -31,7 +31,7 @@ from ui.overlays.painting import (
 ICONS = [
     "play",
     "pause",
-    "back10",
+    "back15",
     "fwd10",
     "prev",
     "next",

@@ -65,14 +65,13 @@ def indicator_variants(t) -> list[str]:
 def designed_indicator(t) -> str | None:
     """What the indicator must read in its room, measured with the font in use: the first
     reading that fits whole (all, then without "adjusted", then without the name), else None
-    (it is cut). The room is the one the player bar's layout gives it."""
+    (it is cut). The room is the one the player bar's layout gives it: the whole times row
+    under the bar (no scale chip here; the text at its left gives way first)."""
     un = Units(t.width())
-    rects = t._layout()
-    left_end = rects["back10"].right() + un.px(1.5)  # ◀10 and its gap, at the live edge
-    room = rects["live"].left() - un.px(0.8) - left_end
+    room = t._layout()["times"].width()
     fm = QFontMetricsF(t._indicator_font(un))
     for (head, tail), reading in zip(t._indicator_variants(), indicator_variants(t)):
-        if t._indicator_bare(un, fm, head) + fm.horizontalAdvance(tail) <= room:
+        if t._indicator_bare(un, head) + fm.horizontalAdvance(tail) <= room:
             return reading
     return None
 
@@ -137,7 +136,7 @@ class LanguageLayoutChecks:
         box = t._layout()["indicator"]
         head, tail, _width = t._indicator_fit(Units(1280), box.width() + 0.01)
         fm = QFontMetricsF(t._indicator_font(Units(1280)))
-        bare = t._indicator_bare(Units(1280), fm, head)
+        bare = t._indicator_bare(Units(1280), head)
         self.assertGreaterEqual(box.width() + 0.01, bare + fm.horizontalAdvance(tail))
 
 

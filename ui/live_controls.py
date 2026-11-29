@@ -67,11 +67,11 @@ from typing import Any, Callable, Optional, Sequence, cast
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QObject, QTimer, SignalInstance
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 
 from services import favorites, free_radio, recording
 from services.catchup_memory import CatchupMemory
-from services.epg_view import Programme
+from services.epg_view import PLACEHOLDER_SPAN, Programme
 from services.i18n import N_, tr, tr_n, translate
 from services.live import parts as live_parts
 from services.live.live_session import UNAVAILABLE, LiveSession
@@ -83,6 +83,7 @@ from services.playback import PlaybackState
 from services.provider_api import known_http_only, portal_http_only
 from services.provider_ids import NETWORK_PROVIDER
 from services.revive import revive_wait
+from services.seek_pictures import SeekPictures
 from services.vlc_profile import PlayKind
 from services.zapping import ZapContext
 from ui import item_provider
@@ -92,11 +93,13 @@ from ui.live_tuner import LiveStart, LiveTuner
 from ui.overlays.back_notice import LEFT_OFF
 from ui.overlays.painting import fmt_clock
 from ui.overlays.retry_notice import ended_text, waiting_text
+from ui.overlays.seek_scale import Span
 from ui.overlays.transport import NO_RECORDING, NOTHING_PLAYING, Transport
 
 logger = logging.getLogger(__name__)
 
-LIVE_SEEK_S = 10.0  # ←/→ while time-shifting (spec §6.7)
+LIVE_BACK_S = 15.0  # ← while time-shifting (spec §6.7)
+LIVE_FWD_S = 10.0  # → while time-shifting
 # 2.6: the Resume pill shows this long (2.13.3, the owner: "they will know if they want to
 # stay in 10-15 secs"; a minute before)
 BACK_NOTICE_MS = 15_000
@@ -117,6 +120,7 @@ def _reach(state: dict) -> float:
 
 _AT_START_S = 5.0  # ⏮ this near a programme's start goes to the one before (the archive)
 TICK_PROGRAMMES = 6  # programme starts marked on the time-shift bar
+SPAN_PROGRAMMES = 64  # guide entries the bar's scales look up (from its oldest moment)
 # When its limit is not known (shown with translate()).
 LIMITED_TEXT = N_("Your provider limits concurrent streams")  # i18n: error toast
 ERROR_MS = 6000
@@ -267,6 +271,7 @@ class LiveControls(QObject):
         recording_of: Optional[
             Callable[[str, Callable[[object], None]], Callable[[], None]]
         ] = None,
+        pictures: Optional[SeekPictures] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         """`explain(item, title)` asks why the failure just toasted happened at the item's
@@ -290,8 +295,13 @@ class LiveControls(QObject):
         it is then the large picture's, and counted in its row), False where it does not.
         `recording_of(page, then)` (2.15): asks a site channel's site for its running
         broadcast's recording once the channel plays through its buffer (`then(recording)`
-        on this thread; returns what stops the ask): the live session then rewinds into it."""
+        on this thread; returns what stops the ask): the live session then rewinds into it.
+        `pictures` (Task 8): the window's one maker of the pictures on the bar's card (None:
+        the card shows none); closed with `shutdown`."""
         super().__init__(parent)
+        self._pictures = pictures
+        if pictures is not None:
+            pictures.ready.connect(self._on_picture_ready)
         self._waits_for_live = waits_for_live
         self._recording_of = recording_of
         # the ask made: (the target, its live session, that session's start count); once a start
@@ -346,6 +356,7 @@ class LiveControls(QObject):
         self._logo = logo
         self._explain = explain
         self._ticks: list[tuple[float, str]] = []
+        self._spans: list[Span] = []
         # 2.7: how far back each channel's own server keeps it (seconds, as last seen this
         # run, by the channel's key), and a guide's start waiting for its window to show.
         self._windows: dict[str, float] = {}
@@ -530,6 +541,7 @@ class LiveControls(QObject):
         self._recording_asked = None
         self._recording_timer.stop()
         self._ticks = []
+        self._spans = []
         self._reconnects = 0
         self._link_tries = 0
         self._link_well_since = None
@@ -745,6 +757,7 @@ class LiveControls(QObject):
         self.catchup.reset()
         self._tuner.stop()
         self._ticks = []
+        self._spans = []
 
     def _stb(self, current: Optional[Target]) -> bool:
         return (
@@ -1139,7 +1152,8 @@ class LiveControls(QObject):
         transport = self._transport
         if transport.isVisible():
             self._ticks = self._programme_ticks(current.item, state)
-        transport.update_timeline(state, self._ticks)
+            self._spans = self._programme_spans(current.item, state)
+        transport.update_timeline(state, self._ticks, self._spans)
 
     def _on_archive_changed(self) -> None:
         """The archive's bar moved (it plays, opened, or was sought): the transport follows."""
@@ -1153,7 +1167,8 @@ class LiveControls(QObject):
         transport = self._transport
         if transport.isVisible():
             self._ticks = self._programme_ticks(current.item, state)
-        transport.update_timeline(state, self._ticks)
+            self._spans = self._programme_spans(current.item, state)
+        transport.update_timeline(state, self._ticks, self._spans)
 
     def _programme_ticks(self, channel: dict, state: dict) -> list[tuple[float, str]]:
         """Programme starts in timeline seconds: the live edge is now (as the transport), and
@@ -1168,6 +1183,34 @@ class LiveControls(QObject):
             if t is not None:
                 ticks.append((t, p.title))
         return ticks
+
+    def _programme_spans(self, channel: dict, state: dict) -> list[Span]:
+        """The guide's programmes in timeline seconds, from the bar's oldest moment through the
+        one on now and the next (a stop past now lies past the live edge). An edge where nothing
+        was kept (a kept buffer's time away, 2.6) is clipped to the part: a programme that began
+        there begins where the next part begins, one that ended there ends there, and one wholly
+        in it is left out; a day-long filler (a placeholder) is no programme."""
+        stamp = self._now().timestamp()
+        oldest = live_parts.wall_in(state, float(state["start"]), stamp)
+        since = datetime.fromtimestamp(min(oldest, stamp), timezone.utc)
+        starts = [part.start for part in live_parts.from_state(state.get("parts"))]
+
+        def clipped(wall: float) -> Optional[float]:
+            """Time of day `wall` on the timeline; in a gap, where the part after it begins."""
+            t = live_parts.t_in(state, wall, stamp)
+            if t is not None:
+                return t
+            return next((s for s in starts if live_parts.wall_in(state, s, stamp) >= wall), None)
+
+        spans = []
+        for p in self._programmes(channel, since, SPAN_PROGRAMMES):
+            if p.stop - p.start >= PLACEHOLDER_SPAN:
+                continue
+            begin = clipped(p.start.timestamp())
+            end = clipped(p.stop.timestamp())
+            if begin is not None and end is not None and begin < end:
+                spans.append(Span(begin, end, p.title))
+        return spans
 
     def _on_live_notice(self, text: str) -> None:
         if self._closed():
@@ -1469,13 +1512,15 @@ class LiveControls(QObject):
     def seek_live(self, back: bool) -> bool:
         """←/→ on a time-shifted channel (or its archive): False when it is not one (the
         caller seeks)."""
-        step = -LIVE_SEEK_S if back else LIVE_SEEK_S
+        step = -LIVE_BACK_S if back else LIVE_FWD_S
         if self.catchup.active():
+            self._transport.note_seek_target(None)  # (a step: no point asked of the bar)
             self.catchup.seek_relative(step)
             self._show_transport()
             return True
         if not self.pipeline_live() or self.live is None:
             return False
+        self._transport.note_seek_target(None)
         if not (back and self._rewind_to_archive(step)):
             self.catchup.cancel()  # within the buffer: a probe for the archive is dropped
             self.live.seek_relative(step)
@@ -1485,8 +1530,10 @@ class LiveControls(QObject):
     def _seek_relative_ms(self, delta_ms: int) -> None:
         seconds = delta_ms / 1000.0
         if self.catchup.active():
+            self._transport.note_seek_target(None)  # (a step: no point asked of the bar)
             self.catchup.seek_relative(seconds)
         elif self.pipeline_live() and self.live is not None:
+            self._transport.note_seek_target(None)
             if not (seconds < 0 and self._rewind_to_archive(seconds)):
                 self.catchup.cancel()
                 self.live.seek_relative(seconds)
@@ -1570,12 +1617,21 @@ class LiveControls(QObject):
             # Where it began on the timeline (2.6: by its part; None: where nothing was kept).
             begin = programme.start.timestamp()
             start = live_parts.t_in(state, begin, stamp)
+            if start is not None and position - start < _AT_START_S:
+                # At its start: the one before (through the archive when before the reach).
+                earlier = self._programme_at(current.item, programme.start - timedelta(seconds=1))
+                if earlier is not None:
+                    begin = earlier.start.timestamp()
+                    start = live_parts.t_in(state, begin, stamp)
             if start is not None and start >= oldest:
                 target = start
             elif self._open_archive_moment(begin):
                 self._show_transport()
                 return
         self.catchup.cancel()
+        # The bar shows the programme asked for, not the end of the one before: the seek
+        # opens up to a few seconds short of it (told first: its state comes at once).
+        self._transport.note_seek_target(target)
         self.live.seek_to(target)
         self._show_transport()
 
@@ -1586,11 +1642,14 @@ class LiveControls(QObject):
         watching = datetime.fromtimestamp(position, timezone.utc)
         programme = self._programme_at(current.item, watching)
         if programme is None:
-            self.catchup.seek_relative(-LIVE_SEEK_S)
+            self._transport.note_seek_target(None)
+            self.catchup.seek_relative(-LIVE_BACK_S)
         else:
             if (watching - programme.start).total_seconds() < _AT_START_S:
                 earlier = programme.start - timedelta(seconds=1)
                 programme = self._programme_at(current.item, earlier) or programme
+            # (the archive's bar is in Unix seconds, as its seek)
+            self._transport.note_seek_target(programme.start.timestamp())
             self.catchup.seek_to(programme.start.timestamp())
         self._show_transport()
 
@@ -1600,10 +1659,37 @@ class LiveControls(QObject):
                 return programme
         return None
 
+    def _picture_at(self, t: float, fetch: bool) -> Optional[QImage]:
+        """The bar card's picture for timeline second `t` (`fetch`: the pointer rested, make
+        it if it is not made): from the segments QiTV holds; None while a provider archive
+        plays directly (QiTV holds nothing of it), or when no live channel plays through the
+        buffer (a film keeps the source it was left, which then answers nothing)."""
+        live, pictures = self.live, self._pictures
+        if live is None or pictures is None or self.catchup.active() or not self.pipeline_live():
+            return None
+        found = live.picture_source(t)
+        if found is None:
+            return None
+        key, url = found
+        return pictures.picture(key, url, fetch)
+
+    def _on_picture_ready(self) -> None:
+        self._transport.picture_ready()
+
+    def shutdown(self) -> None:
+        """QiTV closes: the pictures' worker stops."""
+        if self._pictures is not None:
+            self._pictures.close()
+
     def show_live_transport(self, target: Target) -> None:
         now = self._now_title(target.item)
         subtitle = now[0] if now else ""
         transport = self._transport
+        # the card's pictures: only a channel through the buffer has them (a direct play: none)
+        has_pictures = self._pictures is not None and (
+            self.catchup.active() or self.pipeline_live()
+        )
+        transport.set_picture_source(self._picture_at if has_pictures else None)
         transport.set_favorite(favorites.is_favorite(self.config, target.item))  # its star
         if self.catchup.active():
             transport.show_timeshift(target.title, subtitle, self._logo(target.item))
@@ -1617,7 +1703,8 @@ class LiveControls(QObject):
         if timeline is not None:
             timeline = self.catchup.extend(timeline, target)  # into an archive, if any
             self._ticks = self._programme_ticks(target.item, timeline)
-            transport.update_timeline(timeline, self._ticks)
+            self._spans = self._programme_spans(target.item, timeline)
+            transport.update_timeline(timeline, self._ticks, self._spans)
 
 
 def _log_name(item: Optional[dict]) -> str:

@@ -709,6 +709,9 @@ def _number(value: Any) -> float:
 # quality is not known counts as a key.
 _QUALITY_RANK = {"key": 0, "open": 1, "none": 2}
 
+# How far back from a segment that starts without a keyframe the bar's card looks for one.
+PICTURE_BACK_S = 10.0
+
 
 def _locate(spans: Sequence[Span], t: float) -> Optional[Span]:
     """The closed span holding `t`, clamped to the closed spans; None when there is none."""
@@ -1966,6 +1969,46 @@ class LiveSession(QObject):
         if not url:
             return None
         return url, int(span.seq), float(span.start)
+
+    def picture_source(self, t: float) -> Optional[tuple[tuple[str, int], str]]:
+        """Task 8: where the seek bar's card takes its picture for timeline second `t`:
+        `((sid, seq), side_url)` of the closed segment QiTV holds there (the live buffer's,
+        else the server part's or the backfill's, placed on the timeline); a segment that
+        starts without a keyframe gives way to the nearest earlier one that starts with one
+        (or an open one) within PICTURE_BACK_S. Memory only (the spans the GUI has), always the
+        `side` URL (it never moves what a server part fetches). None when nothing held covers
+        `t` (the open, newest segment is not closed yet), without video, or with no helper."""
+        if self._phase is not _Phase.PIPELINE or self._sid is None:
+            return None
+        if self._snapshot().get("video") is False:
+            return None
+        sources: list[tuple[str, list[Span]]] = [(self._sid, self._engine.spans(self._sid))]
+        seen = set()
+        for part in (self._part, self._backfill):
+            if part is None or part.sid in seen or part.offset is None:
+                continue
+            seen.add(part.sid)
+            sources.append((part.sid, part.spans(self._engine.spans(part.sid))))
+        for sid, spans in sources:
+            index = next((i for i, s in enumerate(spans) if s.start <= t < s.end), None)
+            if index is None:
+                continue
+            held = spans[index]
+            chosen: Optional[Span] = held
+            if held.start_quality == "none":
+                chosen = next(
+                    (
+                        s
+                        for s in reversed(spans[:index])
+                        if s.start_quality != "none" and held.start - s.start <= PICTURE_BACK_S
+                    ),
+                    None,
+                )
+            if chosen is None:
+                return None
+            url = self._engine.stream_url(sid, chosen.seq, side=True)
+            return ((sid, int(chosen.seq)), url) if url else None
+        return None
 
     def caption_end(self) -> Optional[float]:
         """2.15: where what AI captions read ends for good on the timeline: the end of the
@@ -4755,6 +4798,10 @@ class LiveSession(QObject):
                 reach = min(start, position) - WINDOW_BAR_S
                 window_start = min(window_start, reach)
                 state["archive_part"] = True  # not the channel's own window
+                if beyond > 0.0:
+                    # 2.16: where the channel's own window begins all the same (the seek bar's
+                    # card says its server's from here, the archive's before it)
+                    state["server_start"] = start - beyond
             state["buffer_start"] = start
             state["window_start"] = window_start
             state["start"] = max(reach, window_start)

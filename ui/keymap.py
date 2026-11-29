@@ -75,6 +75,7 @@ class Action(str, Enum):
     # [ and ]: the speed chip's − and + (VLC's and mpv's keys; S swaps the pictures here)
     SLOWER = "slower"
     FASTER = "faster"
+    SCALE = "scale"  # Z: the seek bar spans the programme, the last 3 hours or everything
 
 
 # "subtitles": the OpenSubtitles search over the player (2.2): it types like the drawer.
@@ -137,6 +138,7 @@ _PLAYER_CHARS = {
     _K.Key_X.value: Action.STOP,
     _K.Key_BracketLeft.value: Action.SLOWER,
     _K.Key_BracketRight.value: Action.FASTER,
+    _K.Key_Z.value: Action.SCALE,
 }
 # [ and ] by the text they type too: on a Mac's Turkish keyboard they are ⌥8 and ⌥9, on Windows
 # often AltGr (Ctrl+Alt); ⌘[ and ⌘] (Ctrl elsewhere) stay shortcuts.
@@ -368,9 +370,11 @@ SHORTCUTS: dict[str, list[tuple[str, str]]] = {
         ("0…9", N_("Type a channel number")),
         ("Backspace", N_("Previous channel")),
         ("Return", N_("Channel list")),
-        ("Left, Right", N_("Back / forward 10 seconds")),
+        ("Left, Right", N_("Back 15 seconds / forward 10 seconds")),
         # i18n: what [ and ] do: the speed chip's − and + (0.5x … 3x)
         ("[, ]", N_("Playback speed: slower / faster")),
+        # i18n: what Z does: the seek bar's scale chip's next segment (what the bar spans)
+        ("Z", N_("Seek bar: the programme, the last 3 hours or everything")),
         ("Space", N_("Play / pause")),
         ("X", N_("Stop: nothing plays or streams (Space plays it again)")),
         ("L", N_("Go live")),

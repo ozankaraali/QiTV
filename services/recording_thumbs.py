@@ -211,9 +211,10 @@ def grab_frame(
     at: float,
     vlc_module: Any = None,
     cancelled: Optional[Callable[[], bool]] = None,
+    timeout_s: float = TIMEOUT_S,
 ) -> Optional[QImage]:
     """A frame of the recording at `path`, `at` seconds in, WIDTH × HEIGHT (None when none
-    came within TIMEOUT_S, or `cancelled()` said stop). Muted and with no window: libVLC
+    came within `timeout_s`, or `cancelled()` said stop). Muted and with no window: libVLC
     draws into memory."""
     if vlc_module is None:
         try:
@@ -259,7 +260,7 @@ def grab_frame(
         player.play()
         ended = (vlc.State.Ended, vlc.State.Error, vlc.State.Stopped)
         waited = 0.0
-        while not done.wait(STEP_S) and waited < TIMEOUT_S:
+        while not done.wait(STEP_S) and waited < timeout_s:
             waited += STEP_S
             if player.get_state() in ended:  # past its end, or unreadable: no frame
                 break
