@@ -1061,11 +1061,20 @@ class ScaleTests(unittest.TestCase):
         hover(t, self.on_bar(t, DAY - 1_800.0))
         t.grab()
         plain = t.hover_rect()
+        # The windows' first paints, whole, pending since they showed (grab() paints a pixmap,
+        # not the window): delivered now, before what the picture repaints is recorded.
+        elapse(50)
         painted = _Painted(t)
         made.append(True)  # the picture was made
-        with mock.patch.object(mirror, "picture_ready", wraps=mirror.picture_ready) as told:
+        with (
+            mock.patch.object(mirror, "picture_ready", wraps=mirror.picture_ready) as told,
+            mock.patch.object(t, "update", wraps=t.update) as updates,
+        ):
             t.picture_ready()
         self.assertEqual(told.call_count, 1)
+        self.assertTrue(updates.call_args_list)
+        for call in updates.call_args_list:
+            self.assertEqual(len(call.args), 1, call)  # a rect each: never the whole overlay
         elapse(50)  # (the repaint asked for)
         card = t.hover_rect()
         un = ui_units(1280)
