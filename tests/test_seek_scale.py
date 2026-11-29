@@ -159,6 +159,18 @@ class SeekScaleTests(unittest.TestCase):
         self.assertEqual(f.view, View(-4_800.0, 3_300.0, 0.0))
         self.assertEqual(s.frame(*DAY, -4_140.0, [FILM], frozen=False).scale, Scale.ALL)
 
+    def test_the_programme_is_looked_up_where_asked(self):
+        # A seek to the film's start opened 8 s short of it, in the news before: `at` is the
+        # point asked; the position stays the position (the 3 h place by it).
+        news = Span(-9_000.0, -4_800.0, "Evening News")
+        s = ScaleState()
+        f = s.frame(*DAY, -4_808.0, [news, FILM], frozen=False, at=-4_800.0)
+        self.assertEqual(f.programme, FILM)
+        self.assertEqual(f.view, View(-4_800.0, 3_300.0, 0.0))
+        offers = s.offers(*DAY, -4_808.0, [news, FILM], frozen=False, at=-4_800.0)
+        self.assertEqual(offers, f.offered)
+        self.assertEqual(s.frame(*DAY, -4_808.0, [news, FILM], frozen=False).programme, news)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,7 +94,9 @@ the knob an upright bar, the clock's round times above it; a click on a block pl
 its start (from what the bar reaches of it), a drag goes to the point (in a kept buffer's
 break, the next part's start), a press on the knob holds it. A drag keeps what the
 bar spans, and so does a pause while the position stays (a seek or a step while paused moves
-it); another channel starts at the default scale.
+it); another channel starts at the default scale. ⏮ and a click on a block open a few seconds
+short of the programme's start (a clean start in the one before): told the point asked
+(`note_seek_target`), the bar shows that programme until the position reaches it.
 Hovering the time-shift bar (its press area: never the times row, the chip or the buttons), or
 dragging on it, shows a card over the point (the approved mockup's, `hover_card`): the moment's
 picture where the source has one at hand (`set_picture_source`; once the pointer rested
@@ -203,6 +205,11 @@ BOTTOM_FRACTION = 0.42
 TICK_LABEL_MAX_U = 25.0
 GAP_PX = 14.0  # 2.6: the break in the bar where nothing was kept between two parts
 _FUTURE_ALPHA = 0.1  # the line past live in the Programme scale: drawn faint, not seekable
+# A seek opens at a clean start up to this far before the point asked (the live session's
+# reach: 10 s back for a clean start, 2 s more for a keyframe's): until the position reaches
+# that point, the bar's programme is the one there (⏮ and a block's click land a few seconds
+# into the programme before, and paused they stay there).
+_ASKED_REACH_S = 12.0
 # All with a guide (the approved mockup's Day frame): the bar is a strip of the guide's
 # programmes this tall (u), its blocks this round (u), a name inside one at least this wide (u);
 # QiTV's own buffer a band this tall (px) under them; the knob an upright bar this wide (px),
@@ -804,6 +811,7 @@ class Transport(Overlay):
         self._spans: tuple[Span, ...] = ()
         self._scale = ScaleState()  # what the bar spans: its own, a mirror's is the mirror's
         self._framed_at: Optional[float] = None  # the position the bar was last drawn for
+        self._asked: Optional[float] = None  # the point a seek was asked for (`note_seek_target`)
         self._edge_lag: float | None = None
         self._catching_up = False
         self._stalled = False  # the source stalled at the live edge: `WAITING` ...
@@ -985,6 +993,9 @@ class Transport(Overlay):
         """
         tl = _Timeline.from_state(state)
         self._timeline = tl
+        asked = self._asked
+        if asked is not None and not 0.0 <= asked - tl.position <= _ASKED_REACH_S:
+            self._asked = None  # reached (or it landed elsewhere): the position's own again
         self._ticks = [(float(t), str(label)) for t, label in ticks]
         self._spans = tuple(spans)
         live = tl.mode is Mode.LIVE
@@ -1003,6 +1014,15 @@ class Transport(Overlay):
         self._controls_changed()
         if self._hover_pos is not None or self._drag is not None or self._lifted:
             self._hover_changed()  # (the bar may have gone from under the card)
+
+    @_mirrored
+    def note_seek_target(self, t: Optional[float]) -> None:
+        """A seek to timeline second `t` is asked (⏮ to a programme's start; a block of All's
+        strip clicked; None: a seek or a step elsewhere), told before it is: it opens up to
+        `_ASKED_REACH_S` before `t`, in the programme before, and until the position reaches
+        `t` the bar's programme is the one at `t` (paused there, it stays so). Forgotten once
+        a state's position is past `t` or further back than that, and with the channel."""
+        self._asked = None if t is None else float(t)
 
     @_mirrored
     def update_position(self, position_ms: int, length_ms: int) -> None:
@@ -1625,7 +1645,24 @@ class Transport(Overlay):
         tl = self._timeline
         if tl is None or not self._timeshift:
             return (Scale.ALL,)
-        return self._scale.offers(tl.start, tl.end, tl.position, self._spans, frozen=self._frozen())
+        return self._scale.offers(
+            tl.start,
+            tl.end,
+            tl.position,
+            self._spans,
+            frozen=self._frozen(),
+            at=self._programme_point(),
+        )
+
+    def _programme_point(self) -> float:
+        """Where the bar's programme is looked up: the position, else the point a seek was
+        asked for while it opened up to `_ASKED_REACH_S` short of it (`note_seek_target`)."""
+        tl = self._timeline
+        assert tl is not None
+        asked = self._asked
+        if asked is not None and 0.0 < asked - tl.position <= _ASKED_REACH_S:
+            return asked
+        return tl.position
 
     def _frame(self) -> Frame:
         """What the bar spans now: the chosen scale where the chip shows, else the default
@@ -1634,7 +1671,13 @@ class Transport(Overlay):
         assert tl is not None
         chip = any(name.startswith(_SCALE) for name in self._layout())
         frame = self._scale.frame(
-            tl.start, tl.end, tl.position, self._spans, frozen=self._frozen(), default=not chip
+            tl.start,
+            tl.end,
+            tl.position,
+            self._spans,
+            frozen=self._frozen(),
+            default=not chip,
+            at=self._programme_point(),
         )
         self._framed_at = tl.position
         return frame
@@ -2538,11 +2581,12 @@ class Transport(Overlay):
 
     def _watched(self, blocks: list[tuple[QRectF, Span]]) -> Optional[Span]:
         """Of `blocks`, the programme playing (at the position: at the live edge too, where
-        the knob sits on live a few seconds after it)."""
-        tl = self._timeline
-        if tl is None:
+        the knob sits on live a few seconds after it; a block just clicked, opened a few
+        seconds short of its start, is it: `_programme_point`)."""
+        if self._timeline is None:
             return None
-        return next((s for _r, s in blocks if s.start <= tl.position < s.end), None)
+        at = self._programme_point()
+        return next((s for _r, s in blocks if s.start <= at < s.end), None)
 
     def _block_at(self, pos: QPointF) -> Optional[Span]:
         """The strip's block under `pos` (its band too, and the pixel between two blocks);
@@ -3903,9 +3947,11 @@ class Transport(Overlay):
             target_t = self._shown_t() if timeshift else 0.0
             target_ms = 0 if timeshift else self._shown_ms()
             block, self._pressed_block = self._pressed_block, None
-            if timeshift and block is not None and self._near_press(pos):
+            clicked = timeshift and block is not None and self._near_press(pos)
+            if clicked:
                 # A click on a block of All's strip: that programme from its start (from what
                 # the bar reaches of it), as ⏮ for the one on now.
+                assert block is not None
                 target_t = max(block.start, self._frame().view.start)
             knob, self._pressed_knob = self._pressed_knob, None
             self._pressed_at = None
@@ -3927,6 +3973,8 @@ class Transport(Overlay):
             if inert:
                 return
             if timeshift:
+                # (told before the seek: its new state comes at once)
+                self.note_seek_target(target_t if clicked else None)
                 self.seekToRequested.emit(target_t)
             else:
                 self.seekRequested.emit(target_ms)
@@ -4127,6 +4175,7 @@ class Transport(Overlay):
         self._spans = ()
         self._scale.reset()  # another channel starts at the default scale
         self._framed_at = None
+        self._asked = None
         self._edge_lag = None
         self._auto = None
         self._catching_up = False

@@ -142,9 +142,11 @@ class ScaleState:
         spans: Sequence[Span],
         *,
         frozen: bool,
+        at: Optional[float] = None,
     ) -> tuple[Scale, ...]:
         """The scales `frame` offers for these arguments, changing nothing."""
-        return self._offers(start, end, self._programme_for(start, end, position, spans, frozen))
+        point = position if at is None else at
+        return self._offers(start, end, self._programme_for(start, end, point, spans, frozen))
 
     def frame(
         self,
@@ -155,17 +157,19 @@ class ScaleState:
         *,
         frozen: bool,
         default: bool = False,
+        at: Optional[float] = None,
     ) -> Frame:
         """The range to draw. `frozen`: a drag or a pause, the range stays; `default`: the
         default scale (`offered[0]`) whatever was chosen, the choice kept (a bar too narrow
-        for the chip)."""
+        for the chip); `at`: where the programme is looked up (default `position`: a seek
+        that opened a few seconds short of the point asked looks it up at that point)."""
         kept = self._programme
         if self._fresh or (frozen and kept is not None and not _reached(kept, start, end)):
             # A scale just chosen (a pause has nothing of it to keep), or the timeline slid
             # past what the drag or pause kept: drawn anew.
             frozen = False
         self._fresh = False
-        p = self._programme_for(start, end, position, spans, frozen)
+        p = self._programme_for(start, end, position if at is None else at, spans, frozen)
         if not frozen:
             self._programme = p
 

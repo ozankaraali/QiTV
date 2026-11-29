@@ -711,6 +711,9 @@ class FakeTransport(FakeOverlay):
         self.record("timeline_spans", tuple(spans))
         self.speed = 1.0 if state.get("mode") == "live" else state.get("rate", 1.0)
 
+    def note_seek_target(self, t):
+        self.record("note_seek_target", t)
+
     def update_position(self, position, length):
         self.record("update_position", position, length)
 
@@ -4477,6 +4480,29 @@ class PipelineControlTests(PipelineCase):
         self.transport.programmeStartRequested.emit()
         self.assertEqual(self.live.named("seek_to"), [(1800.0,), (2000.0,), (2000.0,)])
 
+    def test_programme_start_tells_the_bar_the_point_asked_before_it_seeks(self):
+        # The seek opens a few seconds short of the programme's start: the bar is told the
+        # point first (the seek's state comes at once), so it shows that programme, not the
+        # end of the one before; a step forgets it.
+        self.catalog.epg[1] = [
+            Programme("News", NOW - timedelta(minutes=30), NOW + timedelta(minutes=30))
+        ]
+        self.start_pipeline(0)
+        self.live.timelineChanged.emit(dict(self.STATE))  # watching 10 min behind: News
+        told: list = []
+        original = self.live.seek_to
+
+        def seek_to(t):
+            told.append(self.transport.named("note_seek_target")[-1:])
+            original(t)
+
+        self.live.seek_to = seek_to
+        self.transport.programmeStartRequested.emit()
+        self.assertEqual(self.live.named("seek_to"), [(1800.0,)])
+        self.assertEqual(told, [[(1800.0,)]])  # told before the seek
+        self.transport.seekRelativeRequested.emit(-15_000)
+        self.assertEqual(self.transport.named("note_seek_target")[-1], (None,))
+
     def test_the_bar_gets_the_guides_programmes_as_spans(self):
         self.catalog.epg[1] = [
             Programme("Wild Coasts", NOW - timedelta(minutes=30), NOW + timedelta(minutes=60)),
@@ -4490,7 +4516,7 @@ class PipelineControlTests(PipelineCase):
             (Span(1680.0, 7080.0, "Wild Coasts"),),  # a 13 h placeholder is left out
         )
 
-    def test_a_programme_ending_in_a_gap_ends_where_the_next_part_begins(self):
+    def test_a_programmes_edge_in_a_gap_is_clipped_to_the_part(self):
         self.catalog.epg[1] = [
             Programme("Wild Coasts", NOW - timedelta(minutes=45), NOW - timedelta(minutes=30)),
             Programme("Deep Sea", NOW - timedelta(minutes=30), NOW - timedelta(minutes=10)),
@@ -4507,8 +4533,27 @@ class PipelineControlTests(PipelineCase):
             self.transport.named("timeline_spans")[-1][0],
             (
                 Span(300.0, 1000.0, "Wild Coasts"),  # its stop is in the gap: the part after
-                Span(1900.0, 3100.0, "Long Night"),  # Deep Sea began in the gap: left out
+                Span(1000.0, 1900.0, "Deep Sea"),  # its start is in the gap: the part after
+                Span(1900.0, 3100.0, "Long Night"),
             ),
+        )
+
+    def test_a_programme_wholly_in_a_gap_is_left_out(self):
+        self.catalog.epg[1] = [
+            Programme("Wild Coasts", NOW - timedelta(minutes=45), NOW - timedelta(minutes=34)),
+            Programme("Short Cut", NOW - timedelta(minutes=33), NOW - timedelta(minutes=26)),
+            Programme("Long Night", NOW - timedelta(minutes=26), NOW + timedelta(minutes=10)),
+        ]
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        now = NOW.timestamp()
+        # The gap is now-2000 s to now-1500 s: Short Cut (now-1980 to now-1560) is all in it.
+        parts = [[0, 0.0, now - 3000.0], [5, 1000.0, now - 1500.0]]
+        state = dict(self.STATE, parts=parts, live_edge=2500.0, end=2500.0, position=2000.0)
+        self.live.timelineChanged.emit(state)
+        self.assertEqual(
+            [span.title for span in self.transport.named("timeline_spans")[-1][0]],
+            ["Wild Coasts", "Long Night"],
         )
 
     def test_programme_start_at_a_programmes_start_goes_to_the_one_before(self):

@@ -1186,31 +1186,29 @@ class LiveControls(QObject):
 
     def _programme_spans(self, channel: dict, state: dict) -> list[Span]:
         """The guide's programmes in timeline seconds, from the bar's oldest moment through the
-        one on now and the next (a stop past now lies past the live edge). A programme that began
-        where nothing was kept is left out; one that ended there ends where the next part begins;
-        a day-long filler (a placeholder) is no programme."""
+        one on now and the next (a stop past now lies past the live edge). An edge where nothing
+        was kept (a kept buffer's time away, 2.6) is clipped to the part: a programme that began
+        there begins where the next part begins, one that ended there ends there, and one wholly
+        in it is left out; a day-long filler (a placeholder) is no programme."""
         stamp = self._now().timestamp()
         oldest = live_parts.wall_in(state, float(state["start"]), stamp)
         since = datetime.fromtimestamp(min(oldest, stamp), timezone.utc)
         starts = [part.start for part in live_parts.from_state(state.get("parts"))]
+
+        def clipped(wall: float) -> Optional[float]:
+            """Time of day `wall` on the timeline; in a gap, where the part after it begins."""
+            t = live_parts.t_in(state, wall, stamp)
+            if t is not None:
+                return t
+            return next((s for s in starts if live_parts.wall_in(state, s, stamp) >= wall), None)
+
         spans = []
         for p in self._programmes(channel, since, SPAN_PROGRAMMES):
             if p.stop - p.start >= PLACEHOLDER_SPAN:
                 continue
-            begin = live_parts.t_in(state, p.start.timestamp(), stamp)
-            if begin is None:
-                continue
-            end = live_parts.t_in(state, p.stop.timestamp(), stamp)
-            if end is None:  # in a gap: where the part after it begins
-                end = next(
-                    (
-                        t
-                        for t in starts
-                        if live_parts.wall_in(state, t, stamp) >= p.stop.timestamp()
-                    ),
-                    None,
-                )
-            if end is not None:
+            begin = clipped(p.start.timestamp())
+            end = clipped(p.stop.timestamp())
+            if begin is not None and end is not None and begin < end:
                 spans.append(Span(begin, end, p.title))
         return spans
 
@@ -1516,11 +1514,13 @@ class LiveControls(QObject):
         caller seeks)."""
         step = -LIVE_BACK_S if back else LIVE_FWD_S
         if self.catchup.active():
+            self._transport.note_seek_target(None)  # (a step: no point asked of the bar)
             self.catchup.seek_relative(step)
             self._show_transport()
             return True
         if not self.pipeline_live() or self.live is None:
             return False
+        self._transport.note_seek_target(None)
         if not (back and self._rewind_to_archive(step)):
             self.catchup.cancel()  # within the buffer: a probe for the archive is dropped
             self.live.seek_relative(step)
@@ -1530,8 +1530,10 @@ class LiveControls(QObject):
     def _seek_relative_ms(self, delta_ms: int) -> None:
         seconds = delta_ms / 1000.0
         if self.catchup.active():
+            self._transport.note_seek_target(None)  # (a step: no point asked of the bar)
             self.catchup.seek_relative(seconds)
         elif self.pipeline_live() and self.live is not None:
+            self._transport.note_seek_target(None)
             if not (seconds < 0 and self._rewind_to_archive(seconds)):
                 self.catchup.cancel()
                 self.live.seek_relative(seconds)
@@ -1627,6 +1629,9 @@ class LiveControls(QObject):
                 self._show_transport()
                 return
         self.catchup.cancel()
+        # The bar shows the programme asked for, not the end of the one before: the seek
+        # opens up to a few seconds short of it (told first: its state comes at once).
+        self._transport.note_seek_target(target)
         self.live.seek_to(target)
         self._show_transport()
 
@@ -1637,11 +1642,14 @@ class LiveControls(QObject):
         watching = datetime.fromtimestamp(position, timezone.utc)
         programme = self._programme_at(current.item, watching)
         if programme is None:
+            self._transport.note_seek_target(None)
             self.catchup.seek_relative(-LIVE_BACK_S)
         else:
             if (watching - programme.start).total_seconds() < _AT_START_S:
                 earlier = programme.start - timedelta(seconds=1)
                 programme = self._programme_at(current.item, earlier) or programme
+            # (the archive's bar is in Unix seconds, as its seek)
+            self._transport.note_seek_target(programme.start.timestamp())
             self.catchup.seek_to(programme.start.timestamp())
         self._show_transport()
 

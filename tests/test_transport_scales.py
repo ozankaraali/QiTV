@@ -386,6 +386,44 @@ class ScaleTests(unittest.TestCase):
             self.assertAlmostEqual(t.fraction_of(seek), 0.5, delta=0.002)
             self.assertAlmostEqual(t.fraction_of(seek - 5_400.0), 0.0, delta=0.002)
 
+    def test_a_programme_start_landing_short_of_it_shows_that_programme(self):
+        # ⏮ to the film's start opens 8 s short of it (a clean start in the news before it):
+        # the bar shows the film asked for, not the news' end, and paused there it stays so,
+        # on the mirror's bar too. Once the position is past the point (or a seek lands
+        # elsewhere) the programme is the position's again.
+        landed = FILM.start - 8.0
+        states = (day(paused=True), day(position=landed, lag=DAY - landed, paused=True))
+        plain = self.make()  # (never told the point: the news)
+        plain.show_timeshift("Harbour TV", "")
+        for state in states:
+            plain.update_timeline(state, [], GUIDE)
+        self.assertEqual(plain._frame().programme, NEWS)
+        self.assertEqual(plain.texts()[0], "17:12 · Evening News")
+        t = self.make()
+        mirror = self.make(480, 270)  # (no chip: its default scale)
+        t.add_mirror(mirror)
+        t.show_timeshift("Harbour TV", "The Long Harbour")
+        t.update_timeline(states[0], [], GUIDE)
+        t.note_seek_target(FILM.start)  # (told before the seek, as LiveControls does)
+        for tick in ("the seek's state", "paused on"):
+            t.update_timeline(states[1], [], GUIDE)
+            for each in (t, mirror):
+                with self.subTest(tick=tick, window=each.width()):
+                    self.assertIs(each.scale(), Scale.PROGRAMME)
+                    self.assertEqual(each._frame().programme, FILM)
+            self.assertEqual(t.texts()[0], "18:22 · The Long Harbour")
+            self.assertAlmostEqual(t.fraction_of(landed), 0.0, delta=0.002)  # its left end
+        t.update_timeline(day(position=FILM.start + 1.0, lag=4_799.0), [], GUIDE)  # played on
+        self.assertIsNone(t._asked)
+        self.assertEqual(t._frame().programme, FILM)
+        t.note_seek_target(FILM.start)
+        t.update_timeline(day(position=FILM.start - 300.0, lag=5_100.0), [], GUIDE)  # elsewhere
+        self.assertIsNone(t._asked)
+        self.assertEqual(t._frame().programme, NEWS)
+        t.note_seek_target(FILM.start)
+        t.show_timeshift("Quay TV", "")  # another channel
+        self.assertIsNone(t._asked)
+
     def test_a_pause_in_the_trailing_three_hours_keeps_the_knob_where_it_was(self):
         t = self.make()
         t.show_timeshift("Harbour TV", "")
@@ -669,6 +707,27 @@ class ScaleTests(unittest.TestCase):
         self.assertEqual(to.count(), 5)
         point = DAY * (above.x() - seek.x()) / seek.width()
         self.assertAlmostEqual(to.at(4)[0], point, delta=1.0)
+
+    def test_a_block_click_landing_short_of_it_outlines_that_block(self):
+        # Paused, a click on the news' block opens 8 s short of its start, in the quiz: the
+        # outline is on the news, also paused there. A click elsewhere on the bar forgets it.
+        t = self.strip_day(day(paused=True))
+        starts = [(s.start, s.title) for s in GUIDE]
+        to = QSignalSpy(t.seekToRequested)
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, self.block(t, NEWS).center().toPoint())
+        self.assertEqual(to.at(0)[0], NEWS.start)
+        landed = NEWS.start - 8.0
+        for tick in ("the seek's state", "paused on"):
+            t.update_timeline(day(position=landed, lag=DAY - landed, paused=True), starts, GUIDE)
+            with self.subTest(tick=tick):
+                self.assertIs(t.scale(), Scale.ALL)
+                self.assertEqual(t.watched_block(), NEWS)
+                self.assertEqual(t._frame().programme, NEWS)
+        seek = t.seek_rect()
+        above = QPoint(round(seek.center().x()), round(seek.top() - seek.height() / 2))
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, above)  # (to the point)
+        self.assertEqual(to.count(), 2)
+        self.assertIsNone(t._asked)
 
     def test_drag_on_the_strip_seeks_to_the_point(self):
         t = self.strip_day()
