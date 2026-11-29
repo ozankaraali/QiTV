@@ -144,6 +144,7 @@ from services.provider_ids import (
 )
 from services.provider_types import is_media_server, is_plex
 from services.redact import safe_traceback, scrub
+from services.seek_pictures import SeekPictures
 from services.sessions import SessionManager, Slot, records
 from services.song_facts import BRAND_COLOURS
 from services.sound_sync import SoundSync
@@ -474,6 +475,7 @@ class TVController(QObject):
             reask=self._reask_site,
             waits_for_live=self._waits_for_live,
             recording_of=self._site_recording,
+            pictures=self._make_pictures(),
             parent=self,
         )
         # Cards over the TV of their own (File → Open Link…'s, plan 4; add_card).
@@ -1018,6 +1020,7 @@ class TVController(QObject):
         self._lanes.close()
         self._forget_kept_listings()  # 2.15: a recording's kept listing goes with QiTV
         self._live_controls.stop_waiting()  # a site's channel waited for is asked no more
+        self._live_controls.shutdown()  # the card's pictures stop being made
         for stop in self._site_stops:
             stop.set()  # a site still asked answers no one: its ask ends
         self._autoplay.close()
@@ -1455,6 +1458,14 @@ class TVController(QObject):
 
         self._jobs.run_worker(RecordingJob(page, stop), answered, failed)
         return stop.set
+
+    def _make_pictures(self) -> Optional[SeekPictures]:
+        """Task 8: the one maker of the pictures on the bar's card, its folder in the cache
+        (None without a config folder)."""
+        folder = getattr(self.config, "get_config_dir", None)
+        if not callable(folder):
+            return None
+        return SeekPictures(str(Path(folder()) / "cache" / "seek-pictures"), parent=self)
 
     def _sites_dir(self) -> Optional[str]:
         """2.15: QiTV's own folder for a Twitch recording's kept listing (beside the config),

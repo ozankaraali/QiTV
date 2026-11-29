@@ -67,7 +67,7 @@ from typing import Any, Callable, Optional, Sequence, cast
 from urllib.parse import urlsplit
 
 from PySide6.QtCore import QObject, QTimer, SignalInstance
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 
 from services import favorites, free_radio, recording
 from services.catchup_memory import CatchupMemory
@@ -83,6 +83,7 @@ from services.playback import PlaybackState
 from services.provider_api import known_http_only, portal_http_only
 from services.provider_ids import NETWORK_PROVIDER
 from services.revive import revive_wait
+from services.seek_pictures import SeekPictures
 from services.vlc_profile import PlayKind
 from services.zapping import ZapContext
 from ui import item_provider
@@ -270,6 +271,7 @@ class LiveControls(QObject):
         recording_of: Optional[
             Callable[[str, Callable[[object], None]], Callable[[], None]]
         ] = None,
+        pictures: Optional[SeekPictures] = None,
         parent: Optional[QObject] = None,
     ) -> None:
         """`explain(item, title)` asks why the failure just toasted happened at the item's
@@ -293,8 +295,13 @@ class LiveControls(QObject):
         it is then the large picture's, and counted in its row), False where it does not.
         `recording_of(page, then)` (2.15): asks a site channel's site for its running
         broadcast's recording once the channel plays through its buffer (`then(recording)`
-        on this thread; returns what stops the ask): the live session then rewinds into it."""
+        on this thread; returns what stops the ask): the live session then rewinds into it.
+        `pictures` (Task 8): the window's one maker of the pictures on the bar's card (None:
+        the card shows none); closed with `shutdown`."""
         super().__init__(parent)
+        self._pictures = pictures
+        if pictures is not None:
+            pictures.ready.connect(lambda: self._transport.picture_ready())
         self._waits_for_live = waits_for_live
         self._recording_of = recording_of
         # the ask made: (the target, its live session, that session's start count); once a start
@@ -1644,10 +1651,34 @@ class LiveControls(QObject):
                 return programme
         return None
 
+    def _picture_at(self, t: float, fetch: bool) -> Optional[QImage]:
+        """The bar card's picture for timeline second `t` (`fetch`: the pointer rested, make
+        it if it is not made): from the segments QiTV holds; None while a provider archive
+        plays directly (QiTV holds nothing of it), or when no live channel plays through the
+        buffer (a film keeps the source it was left, which then answers nothing)."""
+        live, pictures = self.live, self._pictures
+        if live is None or pictures is None or self.catchup.active() or not self.pipeline_live():
+            return None
+        found = live.picture_source(t)
+        if found is None:
+            return None
+        key, url = found
+        return pictures.picture(key, url, fetch)
+
+    def shutdown(self) -> None:
+        """QiTV closes: the pictures' worker stops."""
+        if self._pictures is not None:
+            self._pictures.close()
+
     def show_live_transport(self, target: Target) -> None:
         now = self._now_title(target.item)
         subtitle = now[0] if now else ""
         transport = self._transport
+        # the card's pictures: only a channel through the buffer has them (a direct play: none)
+        has_pictures = self._pictures is not None and (
+            self.catchup.active() or self.pipeline_live()
+        )
+        transport.set_picture_source(self._picture_at if has_pictures else None)
         transport.set_favorite(favorites.is_favorite(self.config, target.item))  # its star
         if self.catchup.active():
             transport.show_timeshift(target.title, subtitle, self._logo(target.item))

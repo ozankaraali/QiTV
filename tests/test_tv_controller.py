@@ -37,6 +37,7 @@ from services.navigation import (
 )
 from services.playback import PlaybackState
 from services.provider_ids import ALL_PROVIDERS, NETWORK_PROVIDER, mixed_group_id, provider_of
+from services.seek_pictures import SeekPictures
 from services.settings_model import GENERAL, PROVIDERS, sections
 from services.vlc_profile import DEFAULT_USER_AGENT, STB_USER_AGENT, PlayKind
 from services.watch_state import WatchState
@@ -676,6 +677,15 @@ class FakeTransport(FakeOverlay):
         self.logo = logo
         self.visible, self.shows_failed = True, False
 
+    picture_source = None  # what set_picture_source was last given (Task 8)
+    repaints = 0
+
+    def set_picture_source(self, source):
+        self.picture_source = source
+
+    def picture_ready(self):
+        self.repaints += 1
+
     def show_timeshift(self, title, subtitle, logo=None):
         self.record("show_timeshift", title, subtitle)
         self.logo = logo
@@ -960,6 +970,12 @@ class FakeLiveSession(QObject):
         self.playback.stop()
         if direct and not self.playback.holds_input():
             self.released.emit()  # as LiveSession: at once when nothing is left open
+
+    held = None  # picture_source(): what it answers, ((sid, seq), url) or None
+
+    def picture_source(self, t):
+        self.calls.append(("picture_source", t))
+        return self.held
 
     def play_pipeline(self):
         """The session is ready: VLC opens the loopback stream."""
@@ -4242,6 +4258,75 @@ class ResumeTests(PipelineCase):
         self.controller.stop_live()
         self.controller.resume_stopped()
         self.assertEqual(self.requested(), ["One"])
+
+
+class BarPictureTests(PipelineCase):
+    """Task 8: the bar's card takes its pictures from the live session's held segments, one
+    maker for the window; none for a direct play or a provider archive."""
+
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        patch = mock.patch.object(
+            TVController, "_make_pictures", lambda me: SeekPictures(folder, parent=me)
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+        super().setUp()
+        self.pictures = self.controller._live_controls._pictures
+
+    def asked(self):
+        calls = []
+
+        def picture(key, url, fetch):
+            calls.append((key, url, fetch))
+            return "image"
+
+        patch = mock.patch.object(self.pictures, "picture", picture)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return calls
+
+    def test_a_pipeline_channel_draws_the_card_from_the_held_segments(self):
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        source = self.transport.picture_source
+        self.assertIsNotNone(source)
+        calls = self.asked()
+        self.live.held = (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts")
+        self.assertEqual(source(101.0, False), "image")
+        self.assertEqual(source(101.0, True), "image")
+        self.assertEqual(
+            calls,
+            [
+                (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts", False),
+                (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts", True),
+            ],
+        )
+        self.live.held = None  # nothing held there
+        self.assertIsNone(source(5.0, True))
+        self.assertEqual(len(calls), 2)
+
+    def test_no_picture_is_asked_while_a_provider_archive_plays(self):
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        source = self.transport.picture_source
+        calls = self.asked()
+        self.live.held = (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts")
+        with mock.patch.object(self.controller._live_controls.catchup, "active", lambda: True):
+            self.assertIsNone(source(101.0, True))
+        self.assertEqual(calls, [])
+        self.assertNotIn(("picture_source", 101.0), self.live.calls)
+
+    def test_a_direct_play_has_no_pictures(self):
+        self.start_channel(0)
+        self.live.play_direct()
+        self.controller.mouse_moved()
+        self.assertIsNone(self.transport.picture_source)
+
+    def test_a_made_picture_repaints_the_card(self):
+        self.assertEqual(self.transport.repaints, 0)
+        self.pictures.ready.emit()
+        self.assertEqual(self.transport.repaints, 1)
 
 
 class PipelineControlTests(PipelineCase):
