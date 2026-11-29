@@ -10,7 +10,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRectF, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import QColor, QFontMetricsF, QImage, QMouseEvent, QPainter, QRegion
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QWidget
@@ -69,6 +69,37 @@ def hover(t, point):
 
 def leave(t):
     QApplication.sendEvent(t, QEvent(QEvent.Type.Leave))  # onto the picture
+
+
+def press_at(t, point):
+    """A left press at `point` on `t`, nothing else (no move before it, no release)."""
+    point = QPointF(point)
+    press = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        point,
+        QPointF(t.mapToGlobal(point.toPoint())),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(t, press)
+
+
+def live_day(shift=0.0):
+    """`day` at its live edge, `shift` seconds later (the 3 h bar trails live), no guide."""
+    edge = DAY + shift
+    return day(
+        end=edge, live_edge=edge, position=edge - 1.0, lag=1.0, mode="live", buffer_start=OWN
+    )
+
+
+class _CountingHost(QWidget):
+    """Stands in for the OverlayHost: counts what it is told (it masks anew each time)."""
+
+    changes = 0
+
+    def overlay_changed(self):
+        self.changes += 1
 
 
 def clock_of(t: float) -> str:
@@ -982,16 +1013,7 @@ class ScaleTests(unittest.TestCase):
         # A press off the bar (a button) takes it away too, until the pointer moves again.
         hover(t, point + QPointF(6, 0))
         self.assertIsNotNone(t.hover_card())
-        play = t.button_rect("play").center()
-        press = QMouseEvent(
-            QEvent.Type.MouseButtonPress,
-            play,
-            QPointF(t.mapToGlobal(play.toPoint())),
-            Qt.MouseButton.LeftButton,
-            Qt.MouseButton.LeftButton,
-            Qt.KeyboardModifier.NoModifier,
-        )
-        QApplication.sendEvent(t, press)
+        press_at(t, t.button_rect("play").center())
         self.assertIsNone(t.hover_card())
         # And with the bar: another mode, or the controls hiding.
         hover(t, point)
@@ -1178,23 +1200,23 @@ class ScaleTests(unittest.TestCase):
             hover(t, point + QPointF(30, 0.4))
         again.assert_not_called()
 
-    def test_the_mask_takes_the_card_in_while_it_shows(self):
-        class Host(QWidget):
-            changes = 0
-
-            def overlay_changed(self):
-                self.changes += 1
-
-        host = Host()
+    def hosted(self, source=None):
+        """`wild`'s state over a host that counts what it is told."""
+        host = _CountingHost()
         host.resize(1280, 720)
         self.addCleanup(host.close)
         t = Transport(host, idle_ms=3000, now=lambda: NOW)
         host.show()
         t.show_timeshift("Harbour TV", "Wild Coasts")
         t.update_timeline(day(buffer_start=OWN), [], [WILD])
-        t.set_picture_source(lambda second, fetch: solid(384, 216))
+        if source is not None:
+            t.set_picture_source(source)
         t.grab()
         self.assertTrue(t.isVisible())
+        return host, t
+
+    def test_the_mask_takes_the_card_in_while_it_shows(self):
+        host, t = self.hosted(lambda second, fetch: solid(384, 216))
         before = host.changes
         point = self.on_bar(t, DAY - 1_800.0)
         hover(t, point)
@@ -1210,6 +1232,156 @@ class ScaleTests(unittest.TestCase):
         leave(t)
         self.assertEqual(host.changes, before + 2)  # and as it went
         self.assertFalse(t.mask_region().contains(QPoint(640, round(card.top()) + 2)))
+
+    def test_a_resting_pointer_asks_again_as_the_bar_slides(self):
+        # The 3 h bar trails live: the second under a resting pointer moves on with it, and a
+        # picture is per segment, so each new second is asked for (the source keeps one each).
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        t.update_timeline(live_day(), [])
+        self.assertIs(t.scale(), Scale.HOURS)
+        calls: list = []
+
+        def source(second, fetch):
+            calls.append((second, fetch))
+            return solid(16, 9)
+
+        t.set_picture_source(source)
+        hover(t, self.on_bar(t, DAY - 1_800.0))
+        elapse(PICTURE_REST_MS + 50)
+        first = t.hover_card().t
+        self.assertEqual([s for s, fetch in calls if fetch], [first])
+        t.update_timeline(live_day(10.0), [])  # ten seconds on, the pointer still
+        second = t.hover_card().t
+        self.assertAlmostEqual(second, first + 10.0, delta=0.01)
+        self.assertEqual([s for s, fetch in calls if fetch], [first, second])
+        t.update_timeline(live_day(10.0), [])  # the same second: nothing more
+        self.assertEqual(len([1 for _s, fetch in calls if fetch]), 2)
+        hover(t, self.on_bar(t, DAY - 1_200.0))  # a move: it waits to rest again
+        t.update_timeline(live_day(20.0), [])
+        self.assertEqual(len([1 for _s, fetch in calls if fetch]), 2)
+        elapse(PICTURE_REST_MS + 50)
+        self.assertEqual([s for s, fetch in calls if fetch][-1], t.hover_card().t)
+
+    def test_no_picture_is_asked_once_the_card_went_before_the_rest(self):
+        for end in ("leave", "press", "hide"):
+            with self.subTest(end=end):
+                t = self.wild()
+                asked: list = []
+
+                def source(second, fetch, _asked=asked):
+                    _asked.append(fetch)
+                    return solid(16, 9)
+
+                t.set_picture_source(source)
+                hover(t, self.on_bar(t, DAY - 1_800.0))
+                if end == "leave":
+                    leave(t)
+                elif end == "press":
+                    press_at(t, t.button_rect("play").center())  # off the bar
+                else:
+                    t.dismiss()
+                elapse(PICTURE_REST_MS + 50)
+                self.assertNotIn(True, asked)
+
+    def test_over_a_picture_in_picture_the_card_keeps_its_clicks(self):
+        # The host cuts the PiP's hole out of the overlays but what they claim: the card's
+        # band is claimed while it shows, so the small picture does not cut it.
+        t = self.wild()
+        self.click(t, "scale:hours")
+        seek = t.seek_rect()
+        pip = QRect(round(seek.right()) - 420, round(seek.top()) - 280, 420, 240)
+        t.set_pip_rect(pip)
+        hover(t, self.on_bar(t, DAY - 600.0))  # near the bar's right end, under the PiP
+        card = t.hover_rect()
+        self.assertTrue(QRectF(pip).intersects(card))
+        self.assertTrue(covers(t.hole_claims(), card))
+        leave(t)
+        self.assertFalse(covers(t.hole_claims(), card))
+
+    def test_a_small_window_keeps_qitvs_own_words_whole(self):
+        # 480 px wide, the texts at the font floor (11 px): wider than the card's 25u.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        mirror = self.make(480, 270)
+        t.add_mirror(mirror)
+        t.update_timeline(day(buffer_start=OWN), [])  # no guide: the last 3 h
+        self.assertIs(mirror.scale(), Scale.HOURS)
+        hover(mirror, self.on_bar(mirror, DAY - 9_000.0))  # before the buffer
+        card = mirror.hover_card()
+        self.assertEqual(card.where, "from the channel's server")
+        self.assertIn("from the channel's server", self.drawn(mirror))  # whole
+        box, seek = mirror.hover_rect(), mirror.seek_rect()
+        self.assertGreater(box.width(), ui_units(480).px(25.0))
+        self.assertGreaterEqual(box.left(), seek.left())
+        self.assertLessEqual(box.right(), seek.right())
+
+    def test_a_picture_at_hand_tells_the_host_nothing(self):
+        made: list = []
+        picture = solid(384, 216)
+        host, t = self.hosted(lambda second, fetch: picture if made else None)
+        hover(t, self.on_bar(t, DAY - 1_800.0))
+        plain = t.hover_rect()
+        before = host.changes
+        made.append(True)
+        t.picture_ready()
+        self.assertEqual(host.changes, before)  # the mask already reaches the tallest card
+        card = t.hover_rect()
+        self.assertGreater(card.height(), plain.height())
+        self.assertTrue(covers(t.mask_region(), card))
+
+    def test_the_mask_lets_go_with_the_bar(self):
+        for end in ("vod", "dismiss"):
+            with self.subTest(end=end):
+                host, t = self.hosted()
+                hover(t, self.on_bar(t, DAY - 1_800.0))
+                top = t._card_reach().top() + 2
+                self.assertLess(top, 720 - round(720 * 0.42))  # over the shade: the lift's alone
+                self.assertTrue(t.mask_region().contains(QPoint(640, top)))
+                before = host.changes
+                if end == "vod":
+                    t.show_vod("Salt Roads", "2024")
+                else:
+                    t.dismiss()
+                self.assertGreater(host.changes, before)
+                self.assertFalse(t.mask_region().contains(QPoint(640, top)))
+
+    def test_a_drag_at_the_live_edge_shows_its_point_and_seeks_only_back(self):
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        t.update_timeline(at_live(), [])
+        self.assertTrue(t.texts()[1].startswith("Stay live"), t.texts())
+        seek = t.seek_rect()
+        y = round(seek.center().y())
+        live = QPoint(round(seek.right()) - 1, y)  # the knob, on live
+        to = QSignalSpy(t.seekToRequested)
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, live)
+        card = t.hover_card()
+        self.assertEqual(card.t, t._shown_t())
+        self.assertEqual(card.where, "in your buffer")
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, live)
+        self.assertEqual(to.count(), 0)  # at or after what plays: the stream is not opened again
+        back = QPoint(round(seek.x() + seek.width() * 0.9), y)
+        QTest.mousePress(t, Qt.LeftButton, Qt.NoModifier, live)
+        QTest.mouseMove(t, back)
+        card = t.hover_card()
+        self.assertEqual(card.t, t._shown_t())
+        self.assertAlmostEqual(t.hover_rect().center().x(), back.x(), delta=1.5)
+        QTest.mouseRelease(t, Qt.LeftButton, Qt.NoModifier, back)
+        self.assertEqual(to.count(), 1)
+        self.assertAlmostEqual(to.at(0)[0], card.t, delta=1.0)
+
+    def test_each_window_has_its_own_card(self):
+        t = self.wild()
+        mirror = self.make(480, 270)
+        t.add_mirror(mirror)
+        hover(t, self.on_bar(t, DAY - 1_800.0))
+        self.assertIsNotNone(t.hover_card())
+        self.assertIsNone(mirror.hover_card())
+        leave(t)
+        hover(mirror, self.on_bar(mirror, DAY - 1_800.0))
+        self.assertIsNotNone(mirror.hover_card())
+        self.assertIsNone(t.hover_card())
 
 
 if __name__ == "__main__":

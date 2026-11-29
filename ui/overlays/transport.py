@@ -98,13 +98,15 @@ it); another channel starts at the default scale.
 Hovering the time-shift bar (its press area: never the times row, the chip or the buttons), or
 dragging on it, shows a card over the point (the approved mockup's, `hover_card`): the moment's
 picture where the source has one at hand (`set_picture_source`; once the pointer rested
-`PICTURE_REST_MS` on the bar, it is asked to make that second's; `picture_ready` shows it), its
-time in bold, where it comes from ("in your buffer", "from the channel's server", "from the
-provider's archive") and the guide's programme there; over a block of All's strip, the block's
-name, its times and that a click plays it from its start (the block lighter). The knob's bubble
-gives way to it. It is painted with the bottom band (a move lays nothing out again), and while
-it shows the host's mask reaches as high as the tallest card (`mask_region`). It goes as the
-pointer leaves, at a press off the bar, and with the bar.
+`PICTURE_REST_MS` on the bar, it is asked to make that second's, and resting on, each new second
+a sliding bar brings under it; `picture_ready` shows it), its time in bold, where it comes from
+("in your buffer", "from the channel's server", "from the provider's archive") and the guide's
+programme there; over a block of All's strip, the block's name, its times and that a click plays
+it from its start (the block lighter). QiTV's own words are never cut short (in a small window
+they widen it). The knob's bubble gives way to it. It is painted with the bottom band (a move
+lays nothing out again), and while it shows the host's mask reaches as high as the tallest card
+(`mask_region`) and a picture in picture does not cut it (`hole_claims`). It goes as the pointer
+leaves, at a press off the bar, and with the bar.
 Audio (Plan 4, `show_audio`): over the audio screen (ui/overlays/audio_screen.py) it is the
 screen's dock, as the approved mockup draws it, in the screen's unit: the scrub across the whole
 width (the time played at its left, the song's length at its right), then shuffle, the previous
@@ -664,9 +666,11 @@ class _Card:
     lines: tuple[tuple[str, bool, bool, QRectF], ...]
 
     def look(self) -> tuple:
-        """What a repaint compares: what it says, where it is, whether a picture shows."""
+        """What a repaint compares: what it says, where it is, and its picture (another one
+        repaints it too)."""
         box = self.box.toAlignedRect().getRect()
-        return (self.card, self.span, box, round(self.pin.center().x()), self.image is not None)
+        picture = self.image.cacheKey() if self.image is not None else None
+        return (self.card, self.span, box, round(self.pin.center().x()), picture)
 
     def area(self) -> QRectF:
         """What it covers: the box and the pin."""
@@ -823,6 +827,9 @@ class Transport(Overlay):
         self._card_drawn = QRectF()
         self._card_seen: Optional[tuple] = None
         self._lifted = False
+        # Resting on the bar, the whole second its picture was asked to be made for (None: the
+        # pointer moved since, or has not rested): a bar sliding under it asks for the next.
+        self._fetched: Optional[int] = None
         self._rest = QTimer(self)  # the pointer rests on the bar: the picture is asked for
         self._rest.setSingleShot(True)
         self._rest.setInterval(PICTURE_REST_MS)
@@ -1235,8 +1242,10 @@ class Transport(Overlay):
 
     def hole_claims(self) -> QRegion:
         """Over the PiP, the clicks this keeps (host coordinates): its buttons and its bar, and
-        on live TV the channel's name and star. Over the multiview's grid (the whole picture)
-        also what it only says (LIVE, the times, the subtitle, the clock), so it shows whole."""
+        on live TV the channel's name and star; while the card over the bar shows, the band it
+        reaches (`_card_reach`), so the PiP does not cut it. Over the multiview's grid (the
+        whole picture) also what it only says (LIVE, the times, the subtitle, the clock), so it
+        shows whole."""
         region = QRegion()
         layout = self._layout()
         for name, rect in self._hits(layout).items():
@@ -1247,6 +1256,8 @@ class Transport(Overlay):
             region = region.united(QRegion(rect.toAlignedRect()))
         for rect in self.title_rects().values():
             region = region.united(QRegion(rect.toAlignedRect()))
+        if self._lifted:  # the card over the bar, wherever it is on it (told as it comes and goes)
+            region = region.united(QRegion(self._card_reach()))
         if self._grid_shown:  # over the multiview's grid what it says shows whole too
             row = self._title_row()
             region = region.united(QRegion(row.clock_rect.toAlignedRect()))
@@ -2741,10 +2752,11 @@ class Transport(Overlay):
         and its lines. A moment's: its picture when the source has one at hand, the time in
         bold and where it comes from after it (under it where both do not fit), then the
         programme. A block's: its name in bold, its times, then a click's way. With a picture
-        the card is as wide as it, wider only where QiTV's own words (the time, where it comes
-        from) would not fit it, in a long language or a small window's font floor (the picture
-        as wide, 16:9); with none, as wide as its text; `_CARD_TEXT_MAX_U` at most either way,
-        the programme's name cut short past it."""
+        the card is as wide as it; with none, as wide as its text, `_CARD_TEXT_MAX_U` at most
+        (the programme's name is cut short past it). QiTV's own words (the time, where it comes
+        from, a click's way) are never cut short: they widen the card as far as the bar (a long
+        language, a small window's font floor), the picture with them up to `_CARD_TEXT_MAX_U`
+        (16:9), centred past it."""
         un = ui_units(self.width())
         seek = self.seek_rect()
         pad, gap = float(un.px(_CARD_PAD_U)), float(un.px(_CARD_GAP_U))
@@ -2771,19 +2783,24 @@ class Transport(Overlay):
         def widest() -> float:
             return max(row_width(row) for row in rows)
 
-        cap = min(float(un.px(_CARD_TEXT_MAX_U)), max(1.0, seek.width() - 2 * pad))
-        if image is not None:
-            own = max(fb.horizontalAdvance(card.time), fp.horizontalAdvance(card.where))
-            inner = min(max(float(un.px(_CARD_PICTURE_U[0])), own), cap)
-        else:
-            inner = min(widest(), cap)
+        room = max(1.0, seek.width() - 2 * pad)
+        cap = min(float(un.px(_CARD_TEXT_MAX_U)), room)
+        # QiTV's own words, each whole on its line (a block's name is the guide's)
+        timed = fb if span is None else fp  # (a moment's time is bold, a block's times not)
+        own = max(timed.horizontalAdvance(card.time), fp.horizontalAdvance(card.where))
+
+        def fit() -> float:
+            base = float(un.px(_CARD_PICTURE_U[0])) if image is not None else min(widest(), cap)
+            return min(max(base, own), room)
+
+        inner = fit()
         first = rows[0]
         if len(first) == 2 and row_width(first) > inner + 0.5:
             rows = [[first[0]], [first[1]], *rows[1:]]  # where it comes from under the time
-            if image is None:
-                inner = min(widest(), cap)
+            inner = fit()
         ratio = _CARD_PICTURE_U[1] / _CARD_PICTURE_U[0]
-        pic_h = float(round(inner * ratio)) if image is not None else 0.0
+        pic_w = min(inner, cap) if image is not None else 0.0
+        pic_h = float(round(pic_w * ratio))
         pic_gap = float(un.px(_CARD_PICTURE_GAP_U)) if image is not None else 0.0
         heights = [max((fb if heavy else fp).height() for _t, heavy, _m in row) for row in rows]
         w, h = inner + 2 * pad, 2 * pad + pic_h + pic_gap + sum(heights)
@@ -2791,7 +2808,8 @@ class Transport(Overlay):
         pin = QRectF(x - _CARD_PIN_PX / 2, self._pin_bottom(un, seek) - pin_h, _CARD_PIN_PX, pin_h)
         left = min(max(x - w / 2, seek.x()), seek.right() - w)
         box = QRectF(left, pin.top() - un.px(_CARD_PIN_GAP_U) - h, w, h)
-        picture = QRectF(left + pad, box.top() + pad, inner, pic_h) if pic_h else QRectF()
+        pic_x = left + pad + (inner - pic_w) / 2  # (centred where the words widen the card)
+        picture = QRectF(pic_x, box.top() + pad, pic_w, pic_h) if pic_h else QRectF()
         lines: list[tuple[str, bool, bool, QRectF]] = []
         y = box.top() + pad + pic_h + pic_gap
         right = left + pad + inner
@@ -2811,8 +2829,9 @@ class Transport(Overlay):
         return _Card(card, span, box, pin, picture, image, tuple(lines))
 
     def _card_reach(self) -> QRect:
-        """Over the bottom shade, what the tallest card reaches (the widest picture and three
-        lines), wherever it is on the bar: the host's mask takes it in while a card shows."""
+        """What the tallest card reaches (the widest picture and three lines), from its top down
+        to the bar, the window's width: wherever the card is on the bar, the host's mask takes
+        it in while a card shows, and over a picture in picture it keeps its clicks."""
         seek = self._layout().get("seek")
         if seek is None or self._audio:
             return QRect()
@@ -2828,11 +2847,9 @@ class Transport(Overlay):
             + QFontMetricsF(bold).height()
             + 2 * QFontMetricsF(plain).height()
         )
-        top = max(0, math.floor(self._pin_bottom(un, seek) - tallest) - 2)
-        shade = self.height() - round(self.height() * BOTTOM_FRACTION)
-        if top >= shade:
-            return QRect()
-        return QRect(0, top, self.width(), shade - top)
+        foot = self._pin_bottom(un, seek)
+        top = max(0, math.floor(foot - tallest) - 2)
+        return QRect(0, top, self.width(), max(0, math.ceil(foot) + 2 - top))
 
     @staticmethod
     def _card_look(card: Optional[_Card]) -> Optional[tuple]:
@@ -2842,6 +2859,7 @@ class Transport(Overlay):
         """The pointer moved to `pos` (None: away, or a press off the bar): the card follows,
         and the wait before its picture is asked for starts again."""
         self._hover_pos = QPointF(pos) if pos is not None else None
+        self._fetched = None  # (a move: no longer resting)
         card = self._hover_changed()
         if card is not None and card.span is None and self._source is not None:
             self._rest.start()
@@ -2852,11 +2870,15 @@ class Transport(Overlay):
         """The card may have moved, changed or gone (the pointer, a press, the bar, a picture
         at hand): it is repainted with the bottom band, where it was and where it is, never
         the whole overlay (nothing is laid out again); the host's mask reaches over it while
-        it shows. Returns it."""
+        it shows. Once the pointer rested, a moment that changed under it (the bar slid, the
+        scale changed) has its picture asked for too. Returns it."""
         card = self._card()
         if self.isVisible() and self._card_look(card) != self._card_seen:
             self._repaint_band(card)
         self._lift(card is not None)
+        if self._fetched is not None and self._drag is None and card is not None:
+            if card.span is None and math.floor(card.card.t) != self._fetched:
+                self._fetch(card.card.t)
         return card
 
     def _lift(self, on: bool) -> None:
@@ -2870,11 +2892,17 @@ class Transport(Overlay):
             host.overlay_changed()
 
     def _rested(self) -> None:
-        """The pointer rested on the bar: the source may make the picture of its second (once:
-        the next move waits again)."""
+        """The pointer rested on the bar: the source may make the picture of its second (once;
+        resting on, each new second the bar slides under it; the next move waits again)."""
         what = self._card_what()
-        if what is not None and what[1] is None and self._source is not None:
-            self._source(what[0].t, True)
+        if what is not None and what[1] is None:
+            self._fetch(what[0].t)
+
+    def _fetch(self, t: float) -> None:
+        """Ask the source to make the picture of second `t` (it keeps one per segment)."""
+        if self._source is not None:
+            self._fetched = math.floor(t)
+            self._source(t, True)
 
     # ---- painting -----------------------------------------------------------------------------
 
@@ -3831,6 +3859,7 @@ class Transport(Overlay):
         # The card goes with it (shown again, it comes back at the pointer's next move).
         self._hover_pos = None
         self._rest.stop()
+        self._fetched = None
         self._lifted = False
         self._card_seen = None
         # Hidden mid-drag (the host hides with a minimized window): no release will come.
@@ -4055,6 +4084,8 @@ class Transport(Overlay):
         self._scale.step(offered)
         self.update()
         self._controls_changed()  # (All's strip is taller than the line)
+        if self._hover_pos is not None:
+            self._hover_changed()  # (another moment under a resting pointer)
         return True
 
     def _set_mode(
@@ -4091,6 +4122,7 @@ class Transport(Overlay):
         self._timeline = None
         self._hover_pos = None  # another channel's bar: its card waits for a move
         self._rest.stop()
+        self._fetched = None
         self._ticks = []
         self._spans = ()
         self._scale.reset()  # another channel starts at the default scale
