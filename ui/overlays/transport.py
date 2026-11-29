@@ -823,6 +823,7 @@ class Transport(Overlay):
         self._scale = ScaleState()  # what the bar spans: its own, a mirror's is the mirror's
         self._framed_at: Optional[float] = None  # the position the bar was last drawn for
         self._asked: Optional[float] = None  # the point a seek was asked for (`note_seek_target`)
+        self._asked_seen = False  # a state's position was up to _ASKED_REACH_S short of it
         self._edge_lag: float | None = None
         self._catching_up = False
         self._stalled = False  # the source stalled at the live edge: `WAITING` ...
@@ -1007,8 +1008,12 @@ class Transport(Overlay):
         tl = _Timeline.from_state(state)
         self._timeline = tl
         asked = self._asked
-        if asked is not None and not 0.0 <= asked - tl.position <= _ASKED_REACH_S:
-            self._asked = None  # reached (or it landed elsewhere): the position's own again
+        if asked is not None:
+            short = asked - tl.position
+            if 0.0 <= short <= _ASKED_REACH_S:
+                self._asked_seen = True  # it landed short of the point (or waits at it)
+            elif short > _ASKED_REACH_S or self._asked_seen:
+                self._asked = None  # landed elsewhere, or reached: the position's own again
         self._ticks = [(float(t), str(label)) for t, label in ticks]
         self._spans = tuple(spans)
         live = tl.mode is Mode.LIVE
@@ -1034,8 +1039,10 @@ class Transport(Overlay):
         strip clicked; None: a seek or a step elsewhere), told before it is: it opens up to
         `_ASKED_REACH_S` before `t`, in the programme before, and until the position reaches
         `t` the bar's programme is the one at `t` (paused there, it stays so). Forgotten once
-        a state's position is past `t` or further back than that, and with the channel."""
+        a state's position is further back than that, or past `t` after one was short of it
+        (a state from before the seek, past `t`, keeps it), and with the channel."""
         self._asked = None if t is None else float(t)
+        self._asked_seen = False
 
     @_mirrored
     def update_position(self, position_ms: int, length_ms: int) -> None:
@@ -4205,6 +4212,7 @@ class Transport(Overlay):
         self._scale.reset()  # another channel starts at the default scale
         self._framed_at = None
         self._asked = None
+        self._asked_seen = False
         self._edge_lag = None
         self._auto = None
         self._catching_up = False

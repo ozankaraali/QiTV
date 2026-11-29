@@ -417,6 +417,8 @@ class ScaleTests(unittest.TestCase):
         t.show_timeshift("Harbour TV", "The Long Harbour")
         t.update_timeline(states[0], [], GUIDE)
         t.note_seek_target(FILM.start)  # (told before the seek, as LiveControls does)
+        t.update_timeline(states[0], [], GUIDE)  # a state from before the seek: kept
+        self.assertEqual(t._asked, FILM.start)
         for tick in ("the seek's state", "paused on"):
             t.update_timeline(states[1], [], GUIDE)
             for each in (t, mirror):
