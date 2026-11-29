@@ -72,8 +72,9 @@ Where it offers two or more, a chip in the times row under the bar, centred on i
 (before the bar, whose press area reaches over it), and Z (`step_scale`) the next. On a channel
 with a guide Programme keeps its segment, dim and doing nothing, while the guide knows nothing
 at the position. The texts under the bar end 1u short of the chip, cut short where they would
-not; the chip is left out only on a bar narrower than it with 14u either side, and the bar then
-shows the default scale (the choice waits). The programme's part past live is drawn faint, and
+not; the small windows have none (the mini window mode: the mini player, the desktop picture
+in picture's controls; and a bar under 560 px), and their bar shows the default scale (the
+choice waits). The programme's part past live is drawn faint, and
 a click or a drag there goes no further than live; under the bar its left end reads the
 programme's start and name, the 3 h's its start, All's as before. Its ticks are the programmes
 starting inside what it spans, else round times of the clock ("17:30"). A drag keeps what the
@@ -282,7 +283,7 @@ SCALE_LABELS = {
     Scale.ALL: N_("All", ctx="seek bar scale"),
 }
 _SCALE = "scale:"  # the chip's segments' names: "scale:programme", "scale:hours", "scale:all"
-_SCALE_SIDE_U = 14.0  # the bar's room the chip leaves either side, or it is left out
+_SCALE_MIN_BAR_PX = 560.0  # a narrower seek bar has no scale chip (nor the mini window's)
 
 
 def _scale_label(scale: Scale) -> str:
@@ -955,6 +956,7 @@ class Transport(Overlay):
         if (mini, fullscreen) != (self._mini, self._fullscreen):
             self._mini, self._fullscreen = mini, fullscreen
             self.update()
+            self._controls_changed()  # (the mini window has no scale chip)
 
     def icon(self, name: str) -> str:
         """The icon a button paints now (ui.overlays.painting.draw_icon's name)."""
@@ -1665,6 +1667,7 @@ class Transport(Overlay):
             self._grid_restorable,
             self._offered(),  # the scale chip's segments
             bool(self._spans),  # (and the room it keeps)
+            self._mini,  # (none in the mini window)
         )
 
     def _tick_look(self) -> tuple:
@@ -1993,17 +1996,16 @@ class Transport(Overlay):
         segment per offered scale ("scale:programme" …), each as wide as its label, when the
         timeline offers two or more. On a channel with a guide Programme keeps its segment
         while it is not offered (drawn dim, it does nothing), so the chip holds still as
-        playback crosses what the guide does not know. None on a bar narrower than the chip
-        with `_SCALE_SIDE_U` either side (a very small window)."""
+        playback crosses what the guide does not know. None in the small windows: the mini
+        window mode (the mini player, the desktop picture in picture's controls) and a bar
+        narrower than `_SCALE_MIN_BAR_PX`."""
         offered = self._offered()
-        if len(offered) < 2:
+        if len(offered) < 2 or self._mini or seek.width() < _SCALE_MIN_BAR_PX:
             return {}
         shown = [s for s in Scale if s in offered or (s is Scale.PROGRAMME and self._spans)]
         fm = QFontMetricsF(self._scale_font(un))
         pad = un.px(1.0)
         widths = [2 * pad + fm.horizontalAdvance(_scale_label(s)) for s in shown]
-        if seek.width() < sum(widths) + 2 * un.px(_SCALE_SIDE_U):
-            return {}
         h = self._chip_h(un)
         x, top = seek.center().x() - sum(widths) / 2, times.center().y() - h / 2
         rects: dict[str, QRectF] = {}

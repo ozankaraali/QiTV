@@ -228,7 +228,7 @@ class ScaleTests(unittest.TestCase):
 
     def test_the_labels_under_the_bar_leave_the_chip_its_room(self):
         long_title = "The Long Harbour and the Lighthouse Keepers of the Northern Isles at Dawn"
-        for width, height in ((1280, 720), (480, 270)):
+        for width, height in ((1280, 720), (640, 360)):
             t = self.make(width, height)
             t.show_timeshift("Harbour TV", long_title)
             t.update_timeline(day(), [], [Span(FILM.start, FILM.end, long_title)])
@@ -300,11 +300,31 @@ class ScaleTests(unittest.TestCase):
             self.assertIn(f"seek bar scale|{text}", template)
         self.assertNotIn("seek bar", template["@context"].get("All", ""))
 
+    def test_the_mini_window_has_no_chip_and_z_does_nothing(self):
+        # The desktop picture in picture's controls (a mirror in the mini window mode) and the
+        # mini player: the default scale, whatever their width.
+        t = self.guided()
+        self.assertEqual(t.scales(), ALL_THREE)  # the main window's, at 1280
+        mirror = self.make(480, 270)
+        t.add_mirror(mirror)
+        mirror.set_window_mode(mini=True, fullscreen=False)
+        self.assertEqual([n for n in mirror._layout() if n.startswith("scale:")], [])
+        self.assertFalse(mirror.step_scale())
+        self.assertIs(mirror.scale(), Scale.PROGRAMME)
+        self.click(t, "scale:all")
+        t.set_window_mode(mini=True, fullscreen=False)  # a mini player as wide as this
+        self.assertEqual(t.scales(), ())
+        self.assertFalse(t.step_scale())
+        self.assertIs(t.scale(), Scale.PROGRAMME)
+        t.set_window_mode(mini=False, fullscreen=False)
+        self.assertEqual(t.scales(), ALL_THREE)
+        self.assertIs(t.scale(), Scale.ALL)  # the choice was kept
+
     def test_narrow_bar_has_no_chip_and_z_does_nothing(self):
-        # Narrower than the chip with 14 u either side: none (nor in the times row's way).
+        # A seek bar under 560 px: none (nor in the way of the texts under it).
         t = self.guided()
         self.click(t, "scale:all")
-        t.setGeometry(0, 0, 160, 90)
+        t.setGeometry(0, 0, 480, 270)
         self.assertEqual([n for n in t._layout() if n.startswith("scale:")], [])
         self.assertEqual(t.scales(), ())
         self.assertFalse(t.step_scale())
