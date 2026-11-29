@@ -76,21 +76,23 @@ Scales: the time-shift bar spans the programme watched (the guide's, `spans`), t
 or all it reaches (ui/overlays/seek_scale.py says which a timeline offers and what each spans).
 Where it offers two or more, a chip in the times row under the bar, centred on it, names them
 ("Programme | 3 h | All"), the one shown filled with the accent; a click on a segment picks it
-(before the bar, whose press area reaches over it), and Z (`step_scale`) the next. On a channel
-with a guide Programme keeps its segment, dim and doing nothing, while the guide knows nothing
-at the position. The texts under the bar end 1u short of the chip, cut short where they would
-not; the small windows have none (the mini window mode: the mini player, the desktop picture
+(before the bar, whose press area reaches over its top above the line; All's strip keeps clear
+of it), and Z (`step_scale`) the next. On a channel with a guide Programme keeps its segment,
+dim and doing nothing, while the guide knows nothing at the position. The texts under the bar
+end 1u short of the chip, cut short where they would not; the small windows have none (the
+mini window mode: the mini player, the desktop picture
 in picture's controls; and a bar under 560 px), and their bar shows the default scale (the
 choice waits). The programme's part past live is drawn faint, and
 a click or a drag there goes no further than live; under the bar its left end reads the
 programme's start and name, the 3 h's its start, All's as before. Its ticks are the programmes
 starting inside what it spans, else round times of the clock ("17:30"). All chosen on the
 chip with a guide (the approved mockup's Day frame; All alone, a short timeline, and the small
-windows without the chip keep the line) is a taller strip of the guide's programmes as blocks
-(`blocks`), named inside where they fit, the one playing in the accent and outlined, the plain
-line where the guide has none, QiTV's own buffer a band under them, the knob an upright bar,
-the clock's round times above it; a click on a block plays it from its start (from what the
-bar reaches of it), a drag goes to the point, a press on the knob holds it. A drag keeps what the
+windows without the chip keep the line and those ticks) is a taller strip of the guide's
+programmes as blocks (`blocks`), named inside where they fit, the one playing in the accent
+and outlined, the plain line where the guide has none, QiTV's own buffer a band under them,
+the knob an upright bar, the clock's round times above it; a click on a block plays it from
+its start (from what the bar reaches of it), a drag goes to the point (in a kept buffer's
+break, the next part's start), a press on the knob holds it. A drag keeps what the
 bar spans, and so does a pause while the position stays (a seek or a step while paused moves
 it); another channel starts at the default scale.
 Audio (Plan 4, `show_audio`): over the audio screen (ui/overlays/audio_screen.py) it is the
@@ -498,6 +500,24 @@ class _BarMap:
             used += self.gap
             previous = cut
         return min(self.end, previous + max(0.0, frac - used) / self.scale)
+
+
+def _pieces(rect: QRectF, breaks: Sequence[QRectF]) -> list[QRectF]:
+    """`rect` without the x ranges of `breaks` (All's strip: a block either side of a kept
+    buffer's break)."""
+    pieces = [rect]
+    for gap in breaks:
+        cut: list[QRectF] = []
+        for r in pieces:
+            if gap.right() <= r.left() or gap.left() >= r.right():
+                cut.append(r)
+                continue
+            if gap.left() > r.left():
+                cut.append(QRectF(r.left(), r.top(), gap.left() - r.left(), r.height()))
+            if gap.right() < r.right():
+                cut.append(QRectF(gap.right(), r.top(), r.right() - gap.right(), r.height()))
+        pieces = cut
+    return pieces
 
 
 @dataclass(frozen=True)
@@ -1842,19 +1862,47 @@ class Transport(Overlay):
         return QRectF(line.x(), bottom - h, line.width(), h)
 
     def _guide_on_bar(self) -> bool:
-        """The guide has a programme over the timeline (All draws the strip of them)."""
+        """The guide has a programme over the timeline wide enough to be a block of All's strip
+        at this width (`_guide_extents`, as All's bar maps it). Pure: the layout asks it."""
         tl = self._timeline
-        return tl is not None and any(
-            s.start < s.end and s.end > tl.start and s.start < tl.end for s in self._spans
-        )
+        if tl is None or tl.end <= tl.start or not self._spans:
+            return False
+        un = ui_units(self.width())
+        x, width = float(un.px(3)), float(self.width() - 2 * un.px(3))  # the bar's (`_layout_at`)
+        if width <= 0:
+            return False
+        gap = GAP_PX / width if len(tl.parts) > 1 else 0.0
+        bar = _BarMap(tl.start, tl.end, junctions(tl.parts), gap)
+        return bool(self._guide_extents(bar, x, width, tl.start, tl.end))
+
+    def _guide_extents(
+        self, bar: _BarMap, x: float, width: float, start: float, end: float
+    ) -> list[tuple[float, float, Span]]:
+        """The guide's programmes over [`start`, `end`] as the strip draws them, in time order:
+        (left, right, programme), the bar `width` wide from `x`. Where two entries overlap the
+        earlier keeps its part; one under 2 px wide is not drawn (the line shows there)."""
+        extents: list[tuple[float, float, Span]] = []
+        taken = x
+        for span in sorted(self._spans, key=lambda s: (s.start, s.end)):
+            if span.end <= span.start or span.end <= start or span.start >= end:
+                continue
+            left = max(taken, x + width * bar.frac(span.start))
+            right = x + width * bar.frac(span.end)
+            if right - left < 2.0:
+                continue
+            taken = right
+            extents.append((left, right, span))
+        return extents
 
     def _strip_for(self, chip: bool) -> bool:
         """The bar is All's strip of the guide's programmes (`blocks`): All chosen on the chip
         (`chip`: it shows) as the zoom-out, on a time-shifted channel's timeline with a guide
-        over it. All alone (no chip: a short timeline) and the small windows without the chip
-        (a mirror, the mini player, a narrow bar) keep the line: a click there goes to the
-        point. Pure: the layout asks it before the bar's frame (which reads the layout) can be
-        taken."""
+        over it (a block of it drawable: `_guide_on_bar`). All alone (no chip: a short
+        timeline) and the small windows without the chip (a mirror, the mini player, a narrow
+        bar) keep the line as without a strip: its ticks the programmes starting inside what it
+        spans, labelled with their names, else the clock's round times; a click there goes to
+        the point. Pure: the layout asks it before the bar's frame (which reads the layout)
+        can be taken."""
         tl = self._timeline
         if not chip or not self._timeshift or self._audio or tl is None or tl.end <= tl.start:
             return False
@@ -2154,7 +2202,7 @@ class Transport(Overlay):
 
     def _chip_at(self, rects: dict[str, QRectF], pos: QPointF) -> Optional[str]:
         """The scale chip's segment under `pos`: it comes before the bar, whose press area
-        reaches down over it."""
+        reaches down over its top above the line (All's strip keeps clear of it)."""
         for name, rect in rects.items():
             if name.startswith(_SCALE) and rect.contains(pos):
                 return name
@@ -2302,24 +2350,16 @@ class Transport(Overlay):
         return self._watched(self.blocks())
 
     def _blocks(self, un: Units, seek: QRectF) -> list[tuple[QRectF, Span]]:
-        """The guide's programmes over the strip in time order, 1 px apart, over its height
-        but the band under them (QiTV's own buffer). Where two entries overlap the earlier
-        keeps its part; one under a pixel wide is not drawn (the line shows there)."""
+        """The guide's programmes over the strip in time order (`_guide_extents`), 1 px apart,
+        over its height but the band under them (QiTV's own buffer). A block across a kept
+        buffer's break is one rect here, drawn as its pieces either side (`_paint_strip`)."""
         view = self._frame().view
-        bar = self._bar()
         h = seek.height() - _BAND_PX - un.px(0.15)
-        blocks: list[tuple[QRectF, Span]] = []
-        taken = seek.left()
-        for span in sorted(self._spans, key=lambda s: (s.start, s.end)):
-            if span.end <= span.start or span.end <= view.start or span.start >= view.end:
-                continue
-            left = max(taken, seek.x() + seek.width() * bar.frac(span.start))
-            right = seek.x() + seek.width() * bar.frac(span.end)
-            if right - left < 2.0:
-                continue
-            taken = right
-            blocks.append((QRectF(left + 0.5, seek.top(), right - left - 1.0, h), span))
-        return blocks
+        extents = self._guide_extents(self._bar(), seek.x(), seek.width(), view.start, view.end)
+        return [
+            (QRectF(left + 0.5, seek.top(), right - left - 1.0, h), span)
+            for left, right, span in extents
+        ]
 
     def _watched(self, blocks: list[tuple[QRectF, Span]]) -> Optional[Span]:
         """Of `blocks`, the programme playing (at the position: at the live edge too, where
@@ -2331,9 +2371,12 @@ class Transport(Overlay):
 
     def _block_at(self, pos: QPointF) -> Optional[Span]:
         """The strip's block under `pos` (its band too, and the pixel between two blocks);
-        None off the strip (the press area above it seeks to the point), or without one."""
+        None off the strip (the press area above it seeks to the point), in a kept buffer's
+        break (the next part's start, as on the line), or without one."""
         seek = self.seek_rect()
         if not seek.top() <= pos.y() <= seek.bottom():
+            return None
+        if any(gap.left() <= pos.x() < gap.right() for gap in self._breaks(seek)):
             return None
         for rect, span in self.blocks():
             if rect.left() - 0.5 <= pos.x() <= rect.right() + 0.5:
@@ -3000,7 +3043,8 @@ class Transport(Overlay):
         none (played in the accent, the archive's part dashed, as ever); QiTV's own buffer a
         band under the blocks, from where it starts (none while the archive plays); where
         nothing was kept between two parts (2.6) the strip breaks, a stroke closing each side.
-        Returns where the knob goes."""
+        Returns where the knob goes. A block across a break is drawn as its pieces either side,
+        named in the wider one."""
         breaks = self._breaks(seek)
         keep = QPainterPath()
         keep.addRect(seek.adjusted(-2, -2, 2, 2))
@@ -3026,17 +3070,25 @@ class Transport(Overlay):
         pad = un.px(0.4)
         for rect, span in blocks:
             on = span is watched
-            fill_round(
-                p, rect, qcolor(PALETTE.accent, 0.38) if on else qcolor("#ffffff", 0.16), radius
-            )
-            if on:  # its outline inside it
-                inner = max(0.0, radius - 1.0)
-                p.setPen(QPen(qcolor(PALETTE.accent), 2.0))
-                p.setBrush(Qt.NoBrush)
-                p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), inner, inner)
-            if rect.width() < un.px(_BLOCK_NAME_U) or fm.height() > rect.height():
+            pieces = _pieces(rect, breaks)  # either side of a kept buffer's break
+            for piece in pieces:
+                fill_round(
+                    p,
+                    piece,
+                    qcolor(PALETTE.accent, 0.38) if on else qcolor("#ffffff", 0.16),
+                    radius,
+                )
+                if on:  # its outline inside it
+                    inner = max(0.0, radius - 1.0)
+                    p.setPen(QPen(qcolor(PALETTE.accent), 2.0))
+                    p.setBrush(Qt.NoBrush)
+                    p.drawRoundedRect(piece.adjusted(1, 1, -1, -1), inner, inner)
+            widest = max(pieces, key=lambda r: r.width(), default=None)
+            if widest is None or widest.width() < un.px(_BLOCK_NAME_U):
                 continue
-            room = rect.adjusted(pad, 0, -pad, 0)
+            if fm.height() > widest.height():
+                continue
+            room = widest.adjusted(pad, 0, -pad, 0)
             name = fm.elidedText(span.title, Qt.ElideRight, room.width())
             if name:
                 p.setPen(qcolor(PALETTE.text, 0.92))
@@ -3394,7 +3446,7 @@ class Transport(Overlay):
                 title_signals[name].emit()
                 return
         chip = self._chip_at(rects, pos)
-        if chip is not None:  # (the bar's rect reaches over its top)
+        if chip is not None:  # (above the line the bar's press area reaches over its top)
             scale = Scale(chip[len(_SCALE) :])
             if scale in self._offered():  # a dim one does nothing
                 self._scale.choose(scale)

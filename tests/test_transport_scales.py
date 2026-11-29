@@ -17,7 +17,7 @@ from test_transport_timeshift import NOW, timeline
 
 from ui.overlays.painting import ui_units
 from ui.overlays.seek_scale import Scale, Span
-from ui.overlays.transport import Transport
+from ui.overlays.transport import GAP_PX, Transport
 from ui.theme import PALETTE
 
 DAY = 86_400.0  # a channel's 24 h server window, its live edge at DAY (19:42)
@@ -541,14 +541,20 @@ class ScaleTests(unittest.TestCase):
         for _x, _label, box in marks:
             self.assertLessEqual(box.bottom(), seek.top())
         # Where the guide has nothing (before 15:12) the plain line shows, played in the
-        # accent; under a block it does not.
+        # accent; under a block it does not: there the line's middle is as the block a few
+        # pixels above it (but for the shade's gradient over those pixels).
         image = t.grab().toImage()
         ratio = image.devicePixelRatio()
         y = round(seek.center().y() * ratio)
         gap_x = round((seek.x() + seek.width() * 0.4) * ratio)
         self.assertEqual(image.pixelColor(gap_x, y).name(), PALETTE.accent.lower())
         quiz_x = round((self.block(t, QUIZ).right() - 3) * ratio)
-        self.assertNotEqual(image.pixelColor(quiz_x, y).name(), PALETTE.accent.lower())
+        off = round((seek.center().y() - un.px(0.55) / 2 - 3) * ratio)  # above the line
+        self.assertGreater(off, round(seek.top() * ratio))  # (still in the block)
+        under, beside = image.pixelColor(quiz_x, y), image.pixelColor(quiz_x, off)
+        channels = ("red", "green", "blue", "alpha")
+        diff = max(abs(getattr(under, c)() - getattr(beside, c)()) for c in channels)
+        self.assertLessEqual(diff, 8, (under.name(), beside.name()))
 
     def test_click_on_a_block_plays_it_from_its_start(self):
         early = Span(-1_800.0, 3_600.0, "Night Owls")  # began before the bar reaches
@@ -678,7 +684,8 @@ class ScaleTests(unittest.TestCase):
 
     def test_all_alone_keeps_the_line_and_a_click_goes_to_the_point(self):
         # A short timeline with a guide, one programme spanning it: All is the only scale and
-        # no chip shows, so no zoom-out was chosen: the line with the clock's round times.
+        # no chip shows, so no zoom-out was chosen: the line (no programme starts given here:
+        # the clock's round times).
         t = self.make()
         t.show_timeshift("Harbour TV", "Tides")
         t.update_timeline(timeline(), [], [Span(-600.0, 5_000.0, "Tides")])  # 58 min
@@ -697,6 +704,89 @@ class ScaleTests(unittest.TestCase):
         )
         self.assertEqual(to.count(), 1)  # the point, not the programme's start
         self.assertAlmostEqual(to.at(0)[0], 3_480.0 * 2 / 3, delta=2 * 3_480.0 / seek.width())
+
+    def test_all_alone_ticks_the_programmes_starting_in_it(self):
+        # All alone keeps the line as before the strip: a programme starting inside what it
+        # spans is a tick labelled with its name.
+        t = self.make()
+        t.show_timeshift("Harbour TV", "Tides")
+        t.update_timeline(timeline(), [(300.0, "Tides")], [Span(300.0, 6_000.0, "Tides")])
+        self.assertEqual(t.scales(), ())
+        self.assertIs(t.scale(), Scale.ALL)
+        self.assertEqual(t.blocks(), [])
+        self.assertIn("Tides", [label for _x, label, _box in t.tick_marks()])
+
+    def test_a_guide_too_fine_for_the_strip_keeps_the_line(self):
+        # Over a day each of these entries is under 2 px wide: no block to draw, so All keeps
+        # the line (never a strip with nothing on it).
+        t = self.make()
+        t.show_timeshift("Harbour TV", "")
+        bumpers = [
+            Span(DAY - 7_200.0 + i * 600.0, DAY - 7_080.0 + i * 600.0, f"Bumper {i}")
+            for i in range(4)
+        ]
+        t.update_timeline(day(), [], bumpers)
+        line = t.seek_rect()
+        self.click(t, "scale:all")
+        self.assertIs(t.scale(), Scale.ALL)
+        self.assertEqual(t.blocks(), [])
+        self.assertEqual(t.seek_rect(), line)
+        self.assertFalse(t.grab().isNull())
+        weather = Span(DAY - 1_800.0, DAY - 1_200.0, "Weather")  # 10 min: 8 px, a block
+        t.update_timeline(day(), [], [*bumpers, weather])
+        self.assertEqual([s for _r, s in t.blocks()], [weather])
+        self.assertEqual(t.seek_rect().height(), ui_units(1280).px(2.6))
+
+    def test_a_click_in_a_kept_buffers_break_goes_to_the_next_part(self):
+        # A kept buffer: 20 000 s kept two days ago, then 10 000 s up to now, and a programme
+        # the guide has across the break (17 000 to 22 000 s).
+        t = self.make()
+        t.show_timeshift("Quay TV", "")
+        harbour = Span(17_000.0, 22_000.0, "Harbour Lights")
+        t.update_timeline(
+            timeline(
+                start=0.0,
+                end=30_000.0,
+                live_edge=30_000.0,
+                position=29_000.0,
+                lag=1_000.0,
+                parts=[[0, 0.0, NOW.timestamp() - 2 * DAY], [500, 20_000.0, NOW.timestamp() - 1e4]],
+                behind=1_000.0,
+            ),
+            [],
+            [harbour],
+        )
+        self.click(t, "scale:all")
+        self.assertIs(t.scale(), Scale.ALL)
+        self.assertEqual([s for _r, s in t.blocks()], [harbour])
+        seek = t.seek_rect()
+        y = round(seek.center().y())
+        right = seek.x() + seek.width() * t.fraction_of(20_000.0)  # the break's right end
+        to = QSignalSpy(t.seekToRequested)
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, QPoint(round(right - GAP_PX / 2), y))
+        self.assertEqual(to.count(), 1)
+        self.assertEqual(to.at(0)[0], 20_000.0)  # the next part's start, as on the line
+        before = seek.x() + seek.width() * t.fraction_of(19_000.0)
+        QTest.mouseClick(t, Qt.LeftButton, Qt.NoModifier, QPoint(round(before), y))
+        self.assertEqual(to.count(), 2)
+        self.assertEqual(to.at(1)[0], harbour.start)  # the block either side of it
+        # Its name is drawn in its wider piece (before the break), never across it.
+        drawn: list = []
+        original = QPainter.drawText
+
+        def record(painter, *args, _drawn=drawn, _original=original):
+            if isinstance(args[0], QRectF) and isinstance(args[-1], str):
+                _drawn.append((QRectF(args[0]), args[-1]))
+            return _original(painter, *args)
+
+        QPainter.drawText = record
+        try:
+            t.grab()
+        finally:
+            QPainter.drawText = original
+        names = [r for r, text in drawn if text.startswith("Harbour")]
+        self.assertEqual(len(names), 1, drawn)
+        self.assertLessEqual(names[0].right(), right - GAP_PX + 0.5)
 
     def test_the_small_windows_keep_the_line(self):
         # The mirror in the mini window mode has no chip: the line, whether the main window
