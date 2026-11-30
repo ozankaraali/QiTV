@@ -43,15 +43,18 @@ def gui_session() -> bool:
 class FakeObjC:
     """Records the Objective-C messages attach_child_window sends."""
 
-    def __init__(self):
+    def __init__(self, level=NORMAL_LEVEL):
         self.sent = []
+        self.level = level
 
     def __call__(self, receiver, selector, restype=ctypes.c_void_p, *args):
         self.sent.append((receiver, selector, tuple(value for _type, value in args)))
         if selector == b"window":
             return {PARENT_VIEW: PARENT_WINDOW, CHILD_VIEW: CHILD_WINDOW}[receiver]
         if selector == b"level":
-            return NORMAL_LEVEL
+            return self.level
+        if selector in (b"styleMask", b"collectionBehavior"):
+            return 0
         return None
 
 
@@ -96,6 +99,33 @@ class AttachChildWindowTests(unittest.TestCase):
         with mock.patch.object(macos_window, "_send", fake):
             self.assertFalse(macos_window.attach_child_window(View(1), View(2)))
         self.assertEqual(fake.sent, [])
+
+    def test_an_all_spaces_parent_stacks_overlay_a_level_higher_without_addChildWindow(self):
+        # 2.16.2: addChildWindow:ordered: on a floating all-spaces panel while QiTV is inactive
+        # activates NSApp on macOS and swipes straight back to a fullscreen TVWindow's Space.
+        floating_level = 8
+        fake = FakeObjC(level=floating_level)
+        self.addCleanup(macos_window._BEFORE_JOINING.pop, PARENT_WINDOW, None)
+        with (
+            mock.patch.object(macos_window, "_send", fake),
+            mock.patch.object(macos_window.QGuiApplication, "platformName", return_value="cocoa"),
+        ):
+            self.assertTrue(macos_window.join_all_spaces(View(PARENT_VIEW)))
+            fake.sent.clear()
+            attached = macos_window.attach_child_window(View(PARENT_VIEW), View(CHILD_VIEW))
+            self.assertTrue(attached)
+            self.assertNotIn(
+                (PARENT_WINDOW, b"addChildWindow:ordered:", (CHILD_WINDOW, 1)), fake.sent
+            )
+            self.assertIn((CHILD_WINDOW, b"setHidesOnDeactivate:", (False,)), fake.sent)
+            self.assertIn((CHILD_WINDOW, b"setLevel:", (floating_level + 1,)), fake.sent)
+            # Leaving all spaces restores normal child-window attachment at the parent's level.
+            self.assertTrue(macos_window.leave_all_spaces(View(PARENT_VIEW)))
+            fake.sent.clear()
+            attached_again = macos_window.attach_child_window(View(PARENT_VIEW), View(CHILD_VIEW))
+            self.assertTrue(attached_again)
+            self.assertIn((PARENT_WINDOW, b"addChildWindow:ordered:", (CHILD_WINDOW, 1)), fake.sent)
+            self.assertIn((CHILD_WINDOW, b"setLevel:", (floating_level,)), fake.sent)
 
 
 class FirstResponderTests(unittest.TestCase):

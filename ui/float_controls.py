@@ -102,8 +102,10 @@ class FloatHost(OverlayHost):
         join_all_spaces(self)
 
     def setVisible(self, visible: bool) -> None:  # show()/hide() route through here
-        super().setVisible(visible)
         join = getattr(self, "_join_all_spaces", None)  # (None while OverlayHost's init runs)
+        if visible and join is not None:
+            join(self)
+        super().setVisible(visible)
         if visible and join is not None:
             join(self)
 

@@ -107,20 +107,28 @@ def attach_child_window(parent, child) -> bool:
         child_window = _send(int(child.winId()), b"window")
         if not parent_window or not child_window:
             return False
-        _send(
-            parent_window,
-            b"addChildWindow:ordered:",
-            None,
-            (ctypes.c_void_p, child_window),
-            (ctypes.c_long, _NS_WINDOW_ABOVE),
-        )
+        # 2.16.2: for a window floating on every desktop (DesktopPip / MiniPlayer, joined via
+        # join_all_spaces), calling addChildWindow:ordered: while QiTV is inactive makes AppKit
+        # activate QiTV — which activates the fullscreen TVWindow on its Space and swipes back
+        # to fullscreen the moment you hover the floating picture (or a caption shows). Placing
+        # the overlay one window level above the floating panel keeps it strictly on top with
+        # no activation or Space switch; OverlayHost already follows every move and resize.
+        floating = parent_window in _BEFORE_JOINING
+        if not floating:
+            _send(
+                parent_window,
+                b"addChildWindow:ordered:",
+                None,
+                (ctypes.c_void_p, child_window),
+                (ctypes.c_long, _NS_WINDOW_ABOVE),
+            )
         # Qt makes a Qt::Tool panel hide whenever QiTV is not the active app, at the
         # floating level. Overlays must show over the inactive window too (a wheel zap
         # shows the banner), and a child at the window's own level never floats over other
         # apps. AppKit's addChildWindow did both on macOS 13, but says nothing of it.
         _send(child_window, b"setHidesOnDeactivate:", None, (ctypes.c_bool, False))
         level = _send(parent_window, b"level", ctypes.c_long)
-        _send(child_window, b"setLevel:", None, (ctypes.c_long, level))
+        _send(child_window, b"setLevel:", None, (ctypes.c_long, level + (1 if floating else 0)))
         return True
     except Exception as e:  # never let a Cocoa detail break the player
         logger.debug("Could not attach the overlay as a child window: %s", e)
