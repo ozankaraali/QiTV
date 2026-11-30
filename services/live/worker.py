@@ -1604,15 +1604,18 @@ class _Session:
         if ring is not None:  # what the player reads and what lies ahead stay
             ring.protect_from(reading if reading is not None else spans[0].seq)
         start = spans[0].start
+        fetching_edge = False
         if reading is not None:
             found = next((span.start for span in spans if span.seq == reading), None)
             if found is None:  # the open segment (at the edge) or one evicted: fetch on
-                return False
-            start = found
+                fetching_edge = True
+                start = timeline.end if reading > spans[-1].seq else spans[0].start
+            else:
+                start = found
         if ring is not None:  # from the segment holding the point that far back
             kept = [span.seq for span in spans if span.start <= start - KEEP_BEHIND_S]
             ring.keep_from(kept[-1] if kept else spans[0].seq)
-        return timeline.end - start > float(ahead)
+        return False if fetching_edge else timeline.end - start > float(ahead)
 
     def _follow(self, source: Source) -> None:
         """HLS: note the live edge where each segment's first bytes begin (`_backlog`), and

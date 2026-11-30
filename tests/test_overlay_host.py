@@ -16,6 +16,7 @@ from timer_fixtures import elapse, pause, wait_until
 from ui.overlay_host import RESTORE_REPORT_MS, OverlayHost
 from ui.overlays import popup_menu
 from ui.overlays.base import Overlay, TooltipWidget
+from ui.overlays.captions import CaptionsOverlay
 from ui.overlays.popup_menu import Menu
 from ui.video_surface import VideoSurface
 
@@ -286,6 +287,53 @@ class OverlayHostTests(HostCase):
 
     def test_video_surface_is_native(self):
         self.assertGreater(self.surface.native_handle(), 0)
+
+    def test_a_platform_shrink_during_show_snaps_back_and_lays_out_captions_full_size(self):
+        # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space synchronously
+        # shrank OverlayHost back to its creation frame (100×30 centred on screen), leaving AI
+        # captions tiny (11 px) in the middle until another overlay synced geometry.
+        captions = CaptionsOverlay(self.host)
+        self.host.add_overlay(captions)
+        self.host.sync_geometry()
+        expected = surface_rect(self.surface)
+        real_show = OverlayHost.show
+
+        def shrinking_show(widget):
+            real_show(widget)
+            widget.setGeometry(QRect(910, 510, 100, 30))
+
+        with mock.patch.object(OverlayHost, "show", shrinking_show):
+            captions.show_text("Short sample caption.")
+        self.assertEqual(self.host.geometry(), expected)
+        self.assertGreater(captions.font_px(), 11)
+        self.assertEqual(captions.pages("Short sample caption."), ["Short sample caption."])
+        self.assertEqual(self.host.mask().boundingRect(), captions.geometry())
+
+    def test_an_async_platform_resize_snaps_back_without_looping_when_clamped(self):
+        self.panel.show()
+        pause(20)
+        expected = surface_rect(self.surface)
+        self.assertEqual(self.host.geometry(), expected)
+        # An unrequested platform resize/move while visible snaps back asynchronously.
+        self.host.setGeometry(QRect(910, 510, 100, 30))
+        self.assertTrue(wait_until(lambda: self.host.geometry() == expected))
+        # If a WM clamps setGeometry to another rect, resync tries once per target rect.
+        syncs = 0
+        real_set = OverlayHost.setGeometry
+
+        def clamped_set(widget, rect):
+            nonlocal syncs
+            syncs += 1
+            real_set(widget, QRect(rect.x(), rect.y(), 600, 300))
+
+        with mock.patch.object(OverlayHost, "setGeometry", clamped_set):
+            real_set(self.host, QRect(910, 510, 100, 30))
+            pause(50)
+        self.assertEqual(syncs, 1)
+        # Once the window itself resizes to a new target, drift recovery is armed again.
+        self.window.resize(900, 500)
+        pause(30)
+        self.assertEqual(self.host.geometry(), surface_rect(self.surface))
 
 
 class PlatformReports(QObject):

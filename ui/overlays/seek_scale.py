@@ -226,20 +226,20 @@ class ScaleState:
 
     def _hours_view(self, start: float, end: float, position: float, frozen: bool) -> View:
         live_from = end - HOURS_S
-        if position >= live_from:
+        if not frozen and position >= live_from:
             self._anchor = None  # following live: the window trails the edge
             self._trailing = max(start, live_from)
             return View(max(start, live_from), end, end)
         a = self._anchor
         if a is None and frozen and self._trailing is not None:
-            # Paused while it trailed live, live moved on past the position: the window stays
-            # where it was drawn (a pause alone never moves the view).
+            # Paused or dragging while it trailed live: the window stays where it was drawn
+            # (a pause or drag alone never moves the view).
             a = self._anchor = self._trailing
         if a is not None and (a + HOURS_S <= start or a >= end):
             a = self._anchor = None  # the timeline slid past it: placed anew, as if not frozen
             frozen = False
-        if a is not None and a <= position <= a + HOURS_S:
-            pass  # still inside the placed window
+        if a is not None and (frozen or a <= position <= a + HOURS_S):
+            pass  # still inside the placed window (or held by a drag/pause)
         elif not frozen:
             a = min(position - HOURS_S / 2, end - HOURS_S)
             a = max(a, start)

@@ -3715,6 +3715,11 @@ class TVWindow(QMainWindow):
             self._quit_asked = by or quit_reason.asked_by_menu(active)
         self.close()
 
+    def _finish_quit(self, asked: Optional[str]) -> None:
+        if self._quit_asked is None:
+            self._quit_asked = asked
+        self.close()
+
     def closeEvent(self, event: QCloseEvent) -> None:
         """Close in steps, each after the event loop ran again (`close_retry`).
 
@@ -3736,10 +3741,13 @@ class TVWindow(QMainWindow):
         if self._closing and not self._stepping:
             event.ignore()
             return
-        if not self._closing and self.controller.asks_before_quit(self.close):
-            event.ignore()  # 2.6: channels record: Quit stops them and closes again
-            self._come_forward()  # the question shows where it can be answered
-            return
+        if not self._closing:
+            asked_then = self._quit_asked
+            if self.controller.asks_before_quit(lambda: self._finish_quit(asked_then)):
+                self._quit_asked = None  # Keep recording: a later close is not this Quit
+                event.ignore()  # 2.6: channels record: Quit stops them and closes again
+                self._come_forward()  # the question shows where it can be answered
+                return
         if not self._closing:
             # Why QiTV ends (its log is kept in a file since 2.7.2; 2.8 tells a request from
             # outside, which macOS sends the way QiTV's own Quit closes, apart from the Quit).

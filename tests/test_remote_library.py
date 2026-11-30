@@ -631,6 +631,16 @@ class FailedListTests(unittest.TestCase):
         self.assertNotIn("example.invalid", self.last()["why"])
         self.assertNotIn("pw", self.last()["why"])
 
+    def test_a_later_load_clears_a_stale_failure_flag(self):
+        self.library.genres("movies", 0, "")
+        self.catalog.sectionFailed.emit("movies", "Couldn't reach the provider")
+        self.assertTrue(wait_until(lambda: self.last().get("failed")))
+        self.catalog.group_list["movies"] = [("1", "Drama", 1)]
+        self.catalog.sectionReady.emit("movies")
+        self.assertTrue(wait_until(lambda: not self.last().get("failed")))
+        self.assertFalse(self.library._failed)
+        self.assertEqual(self.library._failure, "")
+
 
 class UnreachableProviderTests(unittest.TestCase):
     """2.16, the owner's: the provider the TV's Library shows can't be reached (its setup and

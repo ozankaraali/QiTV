@@ -1910,6 +1910,29 @@ class ServerPartProtectionTests(unittest.TestCase):
         self.assertTrue(wait_until(lambda: ring._protected == 3 and ring._keep == 1, 5000))
         self.assertEqual(ring.oldest_seq, 0)  # (its own cap takes none)
 
+    def test_a_server_part_reading_the_open_segment_still_sets_keep_from(self):
+        # Reading the open segment (past the last closed span) must still update keep_from so
+        # DiskBudget keeps KEEP_BEHIND_S behind the player instead of evicting all history.
+        session = worker._Session.__new__(worker._Session)
+        session.sid = "p"
+        session._start = {"window": {"ahead_s": 60.0}}
+        spans = [
+            SimpleNamespace(seq=i, start=float(i * 100), end=float((i + 1) * 100)) for i in range(6)
+        ]
+        session._timeline = SimpleNamespace(spans=lambda: spans, end=600.0)
+        ring = SimpleNamespace(
+            protected=None,
+            kept=None,
+            protect_from=lambda seq: setattr(ring, "protected", seq),
+            keep_from=lambda seq: setattr(ring, "kept", seq),
+        )
+        session._ring = ring
+        session._helper = SimpleNamespace(server=SimpleNamespace(reading=lambda _sid: 6))
+        with patch.object(worker, "KEEP_BEHIND_S", 250.0):
+            self.assertFalse(session._hold())
+        self.assertEqual(ring.protected, 6)
+        self.assertEqual(ring.kept, 3)  # span 3 starts at 300.0 <= 600.0 - 250.0
+
 
 class ServerPartFullDiskTests(unittest.TestCase):
     def test_a_parts_ring_is_protected_before_its_first_segment(self):

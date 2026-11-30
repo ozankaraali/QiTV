@@ -151,6 +151,19 @@ class SeekScaleTests(unittest.TestCase):
         later = s.frame(-86_400.0 + 1_800.0, 1_800.0, -10_020.0, [], frozen=True).view
         self.assertEqual(later, drawn)
 
+    def test_a_pause_or_drag_near_live_still_keeps_the_trailing_three_hours_fixed(self):
+        # 10 min behind live: live moves on 30 min while paused/dragging (position is still
+        # within 3 h of the new live edge), yet the frozen view must stay where it was drawn.
+        s = ScaleState()
+        s.choose(Scale.HOURS)
+        drawn = s.frame(*DAY, -600.0, [], frozen=False).view
+        self.assertEqual(drawn, View(-10_800.0, 0.0, 0.0))
+        later = s.frame(-86_400.0 + 1_800.0, 1_800.0, -600.0, [], frozen=True).view
+        self.assertEqual(later, drawn)
+        # Once unpaused/released, it resumes trailing live.
+        resumed = s.frame(-86_400.0 + 1_800.0, 1_800.0, -600.0, [], frozen=False).view
+        self.assertEqual(resumed, View(-9_000.0, 1_800.0, 1_800.0))
+
     def test_the_default_frame_keeps_the_choice(self):
         s = ScaleState()
         s.choose(Scale.ALL)

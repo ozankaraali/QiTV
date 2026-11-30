@@ -116,7 +116,7 @@ class PhoneLibrary(QObject):
         self._settle.setSingleShot(True)
         self._settle.setInterval(SETTLE_MS)
         self._settle.timeout.connect(self._push)
-        self.model.changed.connect(self._changed)
+        self.model.changed.connect(self._on_model_changed)
         self.model.failed.connect(self._on_failed)
         self._hear(catalog)
 
@@ -242,7 +242,7 @@ class PhoneLibrary(QObject):
         """From now on through `catalog`, the phone's own: a model of its own over it (on the
         same shared cache); the section shown is asked for again."""
         old = self.model
-        old.changed.disconnect(self._changed)
+        old.changed.disconnect(self._on_model_changed)
         old.failed.disconnect(self._on_failed)
         failed = getattr(self._catalog, "providerFailed", None)
         if failed is not None:
@@ -250,7 +250,7 @@ class PhoneLibrary(QObject):
         self.model = LibraryModel(
             catalog, self._config, self._watch, self, cache=old.cache, recordings=self._recordings
         )
-        self.model.changed.connect(self._changed)
+        self.model.changed.connect(self._on_model_changed)
         self.model.failed.connect(self._on_failed)
         old.deleteLater()
         self._catalog, self.mine = catalog, True
@@ -365,6 +365,7 @@ class PhoneLibrary(QObject):
             loading,
             searching,
             self._failed,
+            self._failure,
             source,
         )
         return message, signature
@@ -461,6 +462,7 @@ class PhoneLibrary(QObject):
             message["loading"],
             searching,
             self._failed,
+            self._failure,
             tuple(title_of(i) for i in shown),
         )
         return message, signature
@@ -715,6 +717,14 @@ class PhoneLibrary(QObject):
         return hits, bool(searcher.searching)
 
     # ---- loads landing later ---------------------------------------------------------------
+
+    def _on_model_changed(self) -> None:
+        if self._failed:
+            titles_view = self._view is not None and self._view[0] == "titles"
+            recovered = self.model.items() is not None if titles_view else bool(self.model.ready)
+            if recovered:
+                self._failed, self._failure = False, ""
+        self._changed()
 
     def _changed(self) -> None:
         if self._asked:

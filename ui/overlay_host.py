@@ -70,6 +70,16 @@ class OverlayHost(QWidget):
         self._settle_check.setSingleShot(True)
         self._settle_check.setInterval(SETTLE_CHECK_MS)
         self._settle_check.timeout.connect(self._settled)
+        # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can reset its
+        # NSWindow back to its creation frame (e.g. Qt's initial 100×30 centred on the screen).
+        # _syncing distinguishes our own setGeometry from platform drift; _resync snaps back on
+        # async platform resize/move events (capped per target rect so a clamping WM never loops).
+        self._syncing = False
+        self._drift_target: QRect | None = None
+        self._resync = QTimer(self)
+        self._resync.setSingleShot(True)
+        self._resync.setInterval(0)
+        self._resync.timeout.connect(self._resync_geometry)
         self._pointer = PointerInput(self)
         self._pointer.clicked.connect(self.clicked)
         self._pointer.doubleClicked.connect(self.doubleClicked)
@@ -202,16 +212,28 @@ class OverlayHost(QWidget):
         window.installEventFilter(self)
         self._watch_platform()
         self._report_wait.stop()
+        self._resync.stop()
+        self._drift_target = None
         self._in_dock = False
         if self.isVisible():
             self.hide()  # macOS drops it from its old parent window; shown again on the new one
         self._update_visibility()
 
+    def _surface_rect(self) -> QRect:
+        return QRect(self._surface.mapToGlobal(QPoint(0, 0)), self._surface.size())
+
     def sync_geometry(self) -> None:
-        rect = QRect(self._surface.mapToGlobal(QPoint(0, 0)), self._surface.size())
+        self._resync.stop()
+        rect = self._surface_rect()
         resized = rect.size() != self.size()
         if rect != self.geometry():
-            self.setGeometry(rect)
+            self._syncing = True
+            try:
+                self.setGeometry(rect)
+            finally:
+                self._syncing = False
+        if self.geometry() == rect:
+            self._drift_target = None
         self._update_mask(repaint=resized)
 
     def _update_mask(self, repaint: bool = False) -> None:
@@ -297,13 +319,21 @@ class OverlayHost(QWidget):
             self.sync_geometry()
             if not self.isVisible():
                 self.show()
+                # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can
+                # synchronously shrink/move its NSWindow back to its creation frame (100×30
+                # centred on the screen). Snap back before attaching and before painting.
+                if self.geometry() != self._surface_rect():
+                    self.sync_geometry()
                 # On every show: macOS drops a child window from its parent when the child
                 # is ordered out. A child is ordered above its parent: no raise there, since
                 # on macOS raise_() activates QiTV, and an overlay shown over the inactive
                 # window (a wheel zap's banner) must not take the focus from another app.
                 if not attach_child_window(self._window, self):
                     self.raise_()
+                if self.geometry() != self._surface_rect():
+                    self.sync_geometry()
         elif self.isVisible():
+            self._resync.stop()
             self.hide()
 
     def eventFilter(self, obj, event):
@@ -322,6 +352,7 @@ class OverlayHost(QWidget):
             # Hidden too while the player shows (2.9: the channel list opened as a small
             # square, a caption tiny, once the window had changed size with no overlay up: an
             # overlay lays itself out against the host as it opens, before the host shows).
+            self._drift_target = None
             if self.isVisible() or (self._window_shown() and self._surface_shown()):
                 self.sync_geometry()
             self._update_visibility()
@@ -343,6 +374,44 @@ class OverlayHost(QWidget):
 
     def _not_shown_now(self, widget: QWidget) -> bool:
         return self._only is not None and widget is not self._only and widget not in self._also
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._check_drift()
+
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        self._check_drift()
+
+    def _check_drift(self) -> None:
+        """Snap back if the platform resized or moved the host away from the video surface."""
+        if (
+            self._syncing
+            or not self.isVisible()
+            or not (isValid(self._window) and isValid(self._surface))
+            or not (self._window_shown() and self._surface_shown())
+        ):
+            return
+        target = self._surface_rect()
+        if self.geometry() == target:
+            self._drift_target = None
+            return
+        if target == self._drift_target:
+            return  # already tried to restore this exact rect (e.g. WM clamped it)
+        self._drift_target = QRect(target)
+        if not self._resync.isActive():
+            self._resync.start()
+
+    def _resync_geometry(self) -> None:
+        if (
+            isValid(self)
+            and isValid(self._window)
+            and isValid(self._surface)
+            and self.isVisible()
+            and self._window_shown()
+            and self._surface_shown()
+        ):
+            self.sync_geometry()
 
     # Clicks that reach the host itself (on transparent parts of overlays that let them through,
     # and the Back/Forward buttons, which the overlays pass on).

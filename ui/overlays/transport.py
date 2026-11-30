@@ -3824,7 +3824,7 @@ class Transport(Overlay):
 
     def _frac_at(self, x: float) -> float:
         seek = self.seek_rect()
-        return min(1.0, max(0.0, (x - seek.x()) / seek.width()))
+        return min(1.0, max(0.0, (x - seek.x()) / max(1.0, seek.width())))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() in NAV_BUTTONS:

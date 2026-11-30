@@ -494,6 +494,26 @@ class TVWindowTests(WindowCase):
         self.assertFalse(window.isMinimized())  # the question shows where it can be answered
         self.assertFalse(window._closing)
 
+    def test_cancelling_quit_while_recording_clears_the_quit_reason(self):
+        from ui import quit_reason
+
+        window = self.window
+        self.show()
+        saved = []
+        with mock.patch.object(
+            window.controller,
+            "asks_before_quit",
+            side_effect=lambda then: (saved.append(then), True)[1],
+        ):
+            window.quit_chosen(quit_reason.PHONE)
+        self.assertIsNone(window._quit_asked)  # Keep recording: later closes are not this Quit
+        # Confirming the question restores the original quit reason before closing.
+        with mock.patch.object(window, "close") as close:
+            saved[0]()
+        self.assertEqual(window._quit_asked, quit_reason.PHONE)
+        close.assert_called_once_with()
+        window._quit_asked = None
+
     def test_close_saves_the_window_geometry(self):
         self.show()
         self.window.setGeometry(150, 120, 960, 540)
