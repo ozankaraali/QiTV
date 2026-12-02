@@ -8,7 +8,8 @@ found to be shows under it (services.provider_link), and only the fields its kin
 - a portal's: its address, the MAC its link names, a serial and a device ID;
 - a playlist's: a web address, or a file on this computer ("M3U file…" picks one);
 - an address that is no link: an Xtream server once a login is typed, a playlist without one,
-  or the kind picked below it (STB portal, Jellyfin, Emby; picked again, the guess again). An
+  or the kind picked below it (Xtream, STB portal, Jellyfin, Emby; picked again, the guess
+  again: Xtream first, so its login's fields are found before an address is typed). An
   Xtream server keeps no file's path from it (the same host's film or page pasted in: only
   its server, or its panel's path, is kept; services.provider_link.xtream_address).
 
@@ -106,9 +107,9 @@ URL, USERNAME, PASSWORD, MAC, SERIAL, DEVICE, NAME = (
     "name",
 )
 CHECK, ANYWAY = "check", "anyway"  # the buttons (and CANCEL)
-# The other ways; a kind's is its type (STB, JELLYFIN, EMBY; PLEX, its sign-in's).
+# The other ways; a kind's is its type (XTREAM, STB, JELLYFIN, EMBY; PLEX, its sign-in's).
 FILE, FREE, RADIO = "file", "free", "radio"
-KINDS = (STB, JELLYFIN, EMBY)
+KINDS = (XTREAM, STB, JELLYFIN, EMBY)
 ADD_NEW, REPLACE = "new", "replace"  # the guard's answers (and CANCEL)
 _ADD, _UPDATE = "add", "update"  # what an answered check is for
 _PLAYLISTS = (M3U, "M3USTREAM")
@@ -560,9 +561,9 @@ class ProviderCards(QObject):
         file = Button(FILE, translate(M3U_FILE_TEXT))
         if self._editing:
             return [file] if self._stored_kind() in _PLAYLISTS else []
-        kinds = [Button(kind, kind_text(kind)) for kind in (*KINDS, PLEX)]
+        xtream, *kinds = [Button(kind, kind_text(kind)) for kind in (*KINDS, PLEX)]
         free = [Button(FREE, translate(FREE_TEXT)), Button(RADIO, translate(RADIO_TEXT))]
-        return [file, *kinds, *free]
+        return [xtream, file, *kinds, *free]
 
     def _focus_first_empty(self) -> None:
         """The keys on the first field the card still needs (the optional ones not)."""

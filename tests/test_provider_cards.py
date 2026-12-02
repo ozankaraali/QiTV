@@ -181,8 +181,21 @@ class CardsTests(unittest.TestCase):
         self.assertEqual(self.form.found(), ("", True))
         self.assertEqual(
             [b.key for b in self.form._alternates],
-            [pc.FILE, "STB", "JELLYFIN", "EMBY", "PLEX", pc.FREE, pc.RADIO],
+            ["XTREAM", pc.FILE, "STB", "JELLYFIN", "EMBY", "PLEX", pc.FREE, pc.RADIO],
         )
+        self.assertEqual(self.form._alternates[0].text, "Xtream")
+        # Xtream picked before anything is typed: its login's fields, the keys on its server's;
+        # picked again, the card asks only for the address again.
+        self.press("XTREAM", zone="alt")
+        self.assertEqual(list(self.form.values()), [pc.URL, pc.USERNAME, pc.PASSWORD, pc.NAME])
+        self.assertEqual(self.form.focus(), ("field", pc.URL))
+        self.type_text(pc.URL, "http://bare.test:8000", at_once=True)
+        self.assertEqual(self.form.found(), ("✓ Xtream at bare.test:8000", True))
+        self.press("XTREAM", zone="alt")
+        guess = translate(pc.GUESS_TEXT, kind="M3U playlist", host="bare.test:8000")
+        self.assertEqual(self.form.found(), (guess, True))
+        self.type_text(pc.URL, "")
+        self.assertEqual(list(self.form.values()), [pc.URL, pc.NAME])
         # An Xtream link: its login goes to its own fields, out of the link's (not secret).
         self.paste(XTREAM_LINK)
         values = self.form.values()

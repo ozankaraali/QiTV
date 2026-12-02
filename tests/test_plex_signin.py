@@ -174,8 +174,8 @@ class PlexSignInTests(unittest.TestCase):
     def test_plex_on_the_add_card_shows_a_code_and_looks_until_it_is_entered(self):
         self.cards.add()
         alternates = [b.key for b in self.cards.form._alternates]
-        self.assertEqual(alternates[1:5], ["STB", "JELLYFIN", "EMBY", "PLEX"])
-        self.assertEqual(self.cards.form._alternates[4].text, "Plex")
+        self.assertEqual(alternates[2:6], ["STB", "JELLYFIN", "EMBY", "PLEX"])
+        self.assertEqual(self.cards.form._alternates[5].text, "Plex")
         self.press_on_add_card("PLEX")
         self.assertTrue(self.cards.form.isHidden())  # the Add card gave way
         self.assertTrue(self.settings.card_shown())
