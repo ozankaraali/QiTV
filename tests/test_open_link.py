@@ -230,7 +230,10 @@ class CardTests(CardCase):
         for text, page in (
             ("https://m.twitch.tv/videos/123456?t=1h", "https://www.twitch.tv/videos/123456"),
             ("twitch.tv/examplechannel/clip/Slug-1", "https://clips.twitch.tv/Slug-1"),
-            (f"kick.com/examplechannel/videos/{uuid}", f"https://kick.com/video/{uuid}"),
+            (  # a Kick video by its channel, which is how Kick finds it (2026-12)
+                f"kick.com/ExampleChannel/videos/{uuid}",
+                f"https://kick.com/examplechannel/videos/{uuid}",
+            ),
             (
                 "kick.com/ExampleChannel?clip=clip_01KA",
                 "https://kick.com/examplechannel/clips/clip_01KA",

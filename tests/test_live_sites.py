@@ -3,6 +3,7 @@ import logging
 import os
 import threading
 import unittest
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -475,7 +476,9 @@ class SiteMediaTests(unittest.TestCase):
         ]
         self.assertEqual(media_key(clip[0]), media_key(clip[1]))
         self.assertEqual(media_address(clip[0]), "https://kick.com/examplechannel/clips/clip_1")
-        self.assertEqual(media_address(kick[0]), f"https://kick.com/video/{UUID}")
+        # A Kick video's address keeps its channel: Kick finds it only so (2026-12).
+        self.assertEqual(media_address(kick[0]), f"https://kick.com/examplechannel/videos/{UUID}")
+        self.assertEqual(media_address(kick[1]), f"https://kick.com/video/{UUID}")
         self.assertEqual(
             media_address(site_media("twitch.tv/examplechannel/clip/Slug")),
             "https://clips.twitch.tv/Slug",
@@ -608,21 +611,22 @@ class TwitchMediaTests(unittest.TestCase):
         self.assertEqual(self.reason(source, ident="Slug", kind=CLIP), "unknown")
 
 
+def kick_channel():
+    """Kick's answer for examplechannel's page: the number its web API knows it by."""
+    return (200, JSON, json.dumps({"id": 7, "slug": "examplechannel"}).encode())
+
+
 class KickMediaTests(unittest.TestCase):
     def serve(self, video=None, clip=None):
         source = LocalSource(Routes({}))
         self.addCleanup(source.close)
         master = source.url + "/media/hls/master.m3u8"
+        answer = {"data": {"title": "Night", "status": "public", "recording_url": master}}
         source.routes.update(
             {
-                f"/api/v1/video/{UUID}": video
-                or (
-                    200,
-                    JSON,
-                    json.dumps(
-                        {"source": master, "livestream": {"session_title": "Night"}}
-                    ).encode(),
-                ),
+                "/api/v2/channels/examplechannel": kick_channel(),
+                f"/api/v1/channels/7/videos/{UUID}": video
+                or (200, JSON, json.dumps(answer).encode()),
                 "/api/v2/clips/clip_1": clip
                 or (
                     200,
@@ -636,17 +640,18 @@ class KickMediaTests(unittest.TestCase):
         )
         return source
 
-    def resolve(self, source, kind=VIDEO):
+    def resolve(self, source, kind=VIDEO, channel="examplechannel"):
         ident = UUID if kind == VIDEO else "clip_1"
         return resolve_media(
-            SiteMedia(KICK, kind, ident),
-            kick_video_api=source.url + "/api/v1/video",
+            SiteMedia(KICK, kind, ident, channel),
+            kick_api=source.url + "/api/v2/channels",
+            kick_videos_api=source.url + "/api/v1/channels",
             kick_clip_api=source.url + "/api/v2/clips",
         )
 
-    def reason(self, source, kind=VIDEO):
+    def reason(self, source, kind=VIDEO, channel="examplechannel"):
         with self.assertRaises(SiteError) as caught:
-            self.resolve(source, kind)
+            self.resolve(source, kind, channel)
         return caught.exception.reason
 
     def test_a_video_and_a_clip_play_their_source_variant(self):
@@ -660,15 +665,23 @@ class KickMediaTests(unittest.TestCase):
 
     def test_a_video_that_went_is_gone_and_a_private_one_says_so(self):
         for body, reason in (
-            ({"deleted_at": "2026-11-01", "source": "x"}, "unknown"),
-            ({"is_pruned": True, "source": "x"}, "unknown"),
-            ({"source": None}, "unknown"),
-            ({"is_private": True, "source": "x"}, "private"),
+            ({"data": {"status": "public", "recording_url": ""}}, "unknown"),
+            ({"data": {"recording_url": None}}, "unknown"),
+            ({"data": None}, "unknown"),
+            ({"data": {"status": "subscribers", "recording_url": ""}}, "private"),
         ):
             with self.subTest(body=body):
                 source = self.serve(video=(200, JSON, json.dumps(body).encode()))
                 self.assertEqual(self.reason(source), reason)
         self.assertEqual(self.reason(self.serve(video=(404, JSON, b"{}"))), "unknown")
+        # Named without its channel (kick.com/video/<uuid>): Kick no longer finds it so, and
+        # nothing is asked.
+        source = self.serve()
+        with mock.patch.object(live_sites, "_request", side_effect=AssertionError):
+            self.assertEqual(self.reason(source, channel=""), "unknown")
+        # A channel Kick doesn't know.
+        source.routes["/api/v2/channels/examplechannel"] = (404, JSON, b"{}")
+        self.assertEqual(self.reason(source), "unknown")
         clip = {"clip": {"privacy": "private", "clip_url": "x"}}
         self.assertEqual(
             self.reason(self.serve(clip=(200, JSON, json.dumps(clip).encode())), CLIP), "private"
@@ -728,31 +741,35 @@ class RecordingTests(unittest.TestCase):
         source = LocalSource(Routes({}))
         self.addCleanup(source.close)
         master = source.url + "/media/hls/master.m3u8"
-        rows = [{"is_live": True, "source": master, "start_time": "2026-11-25 09:58:38"}]
+        rows = [{"id": UUID, "is_live": True, "start_time": "2026-11-25T09:58:38Z"}]
+        one = {"data": {"id": UUID, "is_live": True, "recording_url": master}}
         source.routes.update(
             {
-                "/api/v2/channels/examplechannel/videos": (200, JSON, json.dumps(rows).encode()),
+                "/api/v2/channels/examplechannel": kick_channel(),
+                "/api/v1/channels/7/videos": (200, JSON, json.dumps({"data": rows}).encode()),
+                f"/api/v1/channels/7/videos/{UUID}": (200, JSON, json.dumps(one).encode()),
                 "/media/hls/master.m3u8": (200, {}, KICK_MASTER),
                 "/media/hls/1080p60/playlist.m3u8": (200, {}, KICK_RECORDING),
             }
         )
-        found = running_recording(
-            SitePage(KICK, "examplechannel"), kick_api=source.url + "/api/v2/channels"
-        )
+        apis = {
+            "kick_api": source.url + "/api/v2/channels",
+            "kick_videos_api": source.url + "/api/v1/channels",
+        }
+        found = running_recording(SitePage(KICK, "examplechannel"), **apis)
         self.assertEqual(found.url, source.url + "/media/hls/1080p60/playlist.m3u8")
         self.assertAlmostEqual(found.start, 1795600715.031, places=3)
         self.assertTrue(found.dated and found.steps)
+        one["data"]["recording_url"] = ""  # past broadcasts are off
+        source.routes[f"/api/v1/channels/7/videos/{UUID}"] = (200, JSON, json.dumps(one).encode())
+        self.assertIsNone(running_recording(SitePage(KICK, "examplechannel"), **apis))
         rows[0]["is_live"] = False  # the newest video is a past one: none runs
-        source.routes["/api/v2/channels/examplechannel/videos"] = (
+        source.routes["/api/v1/channels/7/videos"] = (
             200,
             JSON,
-            json.dumps(rows).encode(),
+            json.dumps({"data": rows}).encode(),
         )
-        self.assertIsNone(
-            running_recording(
-                SitePage(KICK, "examplechannel"), kick_api=source.url + "/api/v2/channels"
-            )
-        )
+        self.assertIsNone(running_recording(SitePage(KICK, "examplechannel"), **apis))
 
 
 class MediaPrivacyTests(unittest.TestCase):

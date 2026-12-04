@@ -14,9 +14,15 @@ VLC would play it as a live stream from its newest piece, unseekable, so its lis
 stands is kept as a local file that ends there (`keep_dir`): it plays as a film as far as it
 is listed. A Kick one says its end already (it plays as listed).
 
+A Kick video is asked of the site's web API by its channel's number (since 2026-12 its videos
+have new ids, and the older API's video address and its listing's playlists are gone), so one
+named without its channel (`kick.com/video/<uuid>`, which Kick's site no longer serves
+either) is "unknown"; its address is kept with its channel (`media_address`).
+
 The running broadcast's own recording (`running_recording`, 2.15: rewind past QiTV's buffer)
 is the Twitch stream's `archiveVideo` (an EVENT playlist that grows), or the Kick channel's
-newest video while it is live (its playlist says ENDLIST while it grows in steps): its source
+newest video while it is live (the web API's, asked by itself for its playlist, which says
+ENDLIST while it grows in steps): its source
 variant's address (no token), where it starts (Kick: its first piece's PROGRAM-DATE-TIME;
 Twitch: the video's start), and whether its pieces are dated.
 """
@@ -50,7 +56,8 @@ KICK, TWITCH = "kick", "twitch"
 SITE_NAMES = {KICK: "Kick", TWITCH: "Twitch"}
 
 KICK_API = "https://kick.com/api/v2/channels"
-KICK_VIDEO_API = "https://kick.com/api/v1/video"
+# A Kick channel's videos, by the channel's number (2026-12: the older API's are gone).
+KICK_VIDEOS_API = "https://web.kick.com/api/v1/channels"
 KICK_CLIP_API = "https://kick.com/api/v2/clips"
 TWITCH_GQL = "https://gql.twitch.tv/gql"
 TWITCH_USHER = "https://usher.ttvnw.net/api/channel/hls"
@@ -252,7 +259,9 @@ def media_address(media: SiteMedia) -> str:
         if media.kind == VIDEO:
             return f"https://www.twitch.tv/videos/{media.ident}"
         return f"https://clips.twitch.tv/{media.ident}"
-    if media.kind == VIDEO:
+    if media.kind == VIDEO:  # its channel is how Kick finds it (`_kick_video`)
+        if media.channel:
+            return f"https://kick.com/{media.channel}/videos/{media.ident}"
         return f"https://kick.com/video/{media.ident}"
     if media.channel:
         return f"https://kick.com/{media.channel}/clips/{media.ident}"
@@ -316,7 +325,8 @@ def resolve_media(
     session: requests_types.Session | None = None,
     *,
     keep_dir: str | None = None,
-    kick_video_api: str = KICK_VIDEO_API,
+    kick_api: str = KICK_API,
+    kick_videos_api: str = KICK_VIDEOS_API,
     kick_clip_api: str = KICK_CLIP_API,
     twitch_gql: str = TWITCH_GQL,
     twitch_vod: str = TWITCH_VOD,
@@ -332,7 +342,7 @@ def resolve_media(
         elif media.site == TWITCH:
             url, title = _twitch_clip(media.ident, http, stop, twitch_gql)
         elif media.kind == VIDEO:
-            url, title = _kick_video(media.ident, http, stop, kick_video_api)
+            url, title = _kick_video(media, http, stop, kick_api, kick_videos_api)
         else:
             url, title = _kick_clip(media.ident, http, stop, kick_clip_api)
     except SiteError as error:
@@ -351,6 +361,7 @@ def running_recording(
     session: requests_types.Session | None = None,
     *,
     kick_api: str = KICK_API,
+    kick_videos_api: str = KICK_VIDEOS_API,
     twitch_gql: str = TWITCH_GQL,
     twitch_vod: str = TWITCH_VOD,
 ) -> Recording | None:
@@ -363,7 +374,7 @@ def running_recording(
         if page.site == TWITCH:
             found = _twitch_recording(page.channel, http, stop, twitch_gql, twitch_vod)
         else:
-            found = _kick_recording(page.channel, http, stop, kick_api)
+            found = _kick_recording(page.channel, http, stop, kick_api, kick_videos_api)
     except SiteError as error:
         log.info("%s: %s's recording: %s.", site, page.channel, error.reason)
         raise
@@ -755,20 +766,42 @@ def _kick_json(url: str, http: requests_types.Session, stop: threading.Event | N
     return data
 
 
+def _kick_channel_number(
+    channel: str, http: requests_types.Session, stop: threading.Event | None, api: str
+) -> int:
+    """The number Kick's web API knows a channel by (its channel page's answer's `id`)."""
+    number = _kick_json(f"{api}/{quote(channel, safe='')}", http, stop).get("id")
+    if not isinstance(number, int) or isinstance(number, bool):
+        raise SiteError("refused")  # a changed answer
+    return number
+
+
+def _kick_web_video(
+    number: int, ident: str, http: requests_types.Session, stop: threading.Event | None, api: str
+) -> dict:
+    """A video's own answer from Kick's web API (its `data`)."""
+    data = _kick_json(f"{api}/{number}/videos/{quote(ident, safe='')}", http, stop).get("data")
+    if not isinstance(data, dict):
+        raise SiteError("unknown")
+    return data
+
+
 def _kick_video(
-    uuid: str, http: requests_types.Session, stop: threading.Event | None, api: str
+    media: SiteMedia,
+    http: requests_types.Session,
+    stop: threading.Event | None,
+    api: str,
+    videos_api: str,
 ) -> tuple[str, str]:
-    data = _kick_json(f"{api}/{quote(uuid, safe='')}", http, stop)
-    if data.get("deleted_at") or data.get("is_pruned"):
-        raise SiteError("unknown")
-    if data.get("is_private"):
-        raise SiteError("private")
-    source = data.get("source")
+    if not media.channel:
+        raise SiteError("unknown")  # Kick finds a video only by its channel (2026-12)
+    number = _kick_channel_number(media.channel, http, stop, api)
+    data = _kick_web_video(number, media.ident, http, stop, videos_api)
+    source = data.get("recording_url")
     if not isinstance(source, str) or not source:
-        raise SiteError("unknown")
-    live = data.get("livestream")
-    title = _title(live.get("session_title")) if isinstance(live, dict) else ""
-    return _variant_of(source, http, stop), title
+        status = data.get("status")
+        raise SiteError("private" if status and status != "public" else "unknown")
+    return _variant_of(source, http, stop), _title(data.get("title"))
 
 
 def _kick_clip(
@@ -827,13 +860,21 @@ def _twitch_recording(
 
 
 def _kick_recording(
-    channel: str, http: requests_types.Session, stop: threading.Event | None, api: str
+    channel: str,
+    http: requests_types.Session,
+    stop: threading.Event | None,
+    api: str,
+    videos_api: str,
 ) -> Recording | None:
-    data = _kick_json_list(f"{api}/{quote(channel, safe='')}/videos", http, stop)
+    number = _kick_channel_number(channel, http, stop, api)
+    data = _kick_json_list(f"{videos_api}/{number}/videos", http, stop)
     row = data[0] if data else None
     if not isinstance(row, dict) or row.get("is_live") is not True:
         return None
-    source = row.get("source")
+    ident = row.get("id")
+    if not isinstance(ident, str) or not _KICK_VIDEO.fullmatch(ident):
+        return None
+    source = _kick_web_video(number, ident, http, stop, videos_api).get("recording_url")
     if not isinstance(source, str) or not source:
         return None  # past broadcasts are off
     variant = _variant_of(source, http, stop)
