@@ -441,6 +441,52 @@ class TVWindowTests(WindowCase):
             elapse(20)
         self.assertEqual(load.call_args_list, [mock.call("a"), mock.call("b")])
 
+    def test_the_deferred_libraries_wait_for_the_starts_tune(self):
+        # 2026-12-06: loaded at the first frame, their imports held the start's tune back on
+        # the GUI thread (0.13 s on a 4-core ARM box). They load once its channel has gone
+        # to the player.
+        with (
+            mock.patch("ui.tv_window.deferred_modules", return_value=["a", "b"]),
+            mock.patch("ui.tv_window.load_module") as load,
+            mock.patch.object(TVWindow, "_tunes_at_start", return_value=True, create=True),
+        ):
+            self.show()
+            self.window.player_page.repaint()
+            elapse(50)
+            load.assert_not_called()  # the first frame is shown: the tune has not gone yet
+            self.window.session.stateChanged.emit("idle")
+            elapse(20)
+            load.assert_not_called()  # nothing went to the player
+            self.window.session.stateChanged.emit("opening")
+            self.assertTrue(wait_until(lambda: load.call_count == 2))
+            self.window.session.stateChanged.emit("playing")
+            elapse(20)
+        self.assertEqual(load.call_args_list, [mock.call("a"), mock.call("b")])
+
+    def test_the_deferred_libraries_load_when_the_starts_tune_does_not_go(self):
+        # a hidden channel, a provider that fails: no state comes from the player
+        with (
+            mock.patch("ui.tv_window.deferred_modules", return_value=["a"]),
+            mock.patch("ui.tv_window.load_module") as load,
+            mock.patch("ui.tv_window.DEFERRED_WAIT_MS", 60, create=True),
+            mock.patch.object(TVWindow, "_tunes_at_start", return_value=True, create=True),
+        ):
+            self.show()
+            self.window.player_page.repaint()
+            self.assertTrue(wait_until(lambda: load.call_count == 1))
+            elapse(20)
+        self.assertEqual(load.call_args_list, [mock.call("a")])
+
+    def test_a_start_tunes_with_the_setting_on_and_a_last_channel_kept(self):
+        window, config = self.window, self.config
+        config.start_with_last_channel = True
+        config.last_live_channel = None
+        self.assertFalse(window._tunes_at_start())
+        config.last_live_channel = {"provider_name": "Demo", "item": {"name": "One"}}
+        self.assertTrue(window._tunes_at_start())
+        config.start_with_last_channel = False
+        self.assertFalse(window._tunes_at_start())
+
     def test_the_player_page_paints_the_black_behind_the_video(self):
         # macOS never repaints under an opaque native view: after the Library page, its last
         # pixels stayed where the video goes (seen on screen with QScreen.grabWindow). The

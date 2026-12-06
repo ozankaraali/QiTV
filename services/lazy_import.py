@@ -8,7 +8,8 @@ runs the first time one of its attributes is read, on whichever thread reads it 
 Once the window's first frame is on screen, it loads them on the GUI thread, one per pass of
 the event loop (`load_module`), before the provider's catalog jobs need them: a module a
 worker thread loads waits for the GIL at every file it opens, and a GUI thread that holds it
-(QTest.qWait in tests) made a missing-playlist error take seconds to arrive.
+(QTest.qWait in tests) made a missing-playlist error take seconds to arrive. A start that tunes
+the last channel sends that tune first (TVWindow._load_after_tune): the imports held it back.
 """
 
 from __future__ import annotations

@@ -257,6 +257,9 @@ FORWARD_WAIT_MS = 1000  # the longest wait for QiTV to come forward before a rem
 FORWARD_POLL_MS = 50
 # config.json could not be written (locked by antivirus, read-only, a full disk).
 SAVE_FAILED_TEXT = N_("Couldn't save the settings; changes will be lost when QiTV closes")
+# The start's channel not with the player this long after the first frame (a hidden channel,
+# a provider that fails): the deferred libraries load anyway (`_load_after_tune`)
+DEFERRED_WAIT_MS = 3000
 # i18n: a toast after a provider is removed in Settings: its scheduled recordings were
 # cancelled ({titles}: their programmes, comma-separated)
 DROPPED_RECORDINGS_TEXT = N_("Recordings of a removed provider were cancelled: {titles}")
@@ -687,6 +690,7 @@ class TVWindow(QMainWindow):
             surface.installEventFilter(self)  # before the PiP frame's: it sees them first
         # The first frame: then the libraries background jobs need load (services.lazy_import).
         self._first_frame = False
+        self._deferred_waiting: list[str] = []  # libraries waiting for the start's tune
         self.player_page.installEventFilter(self)
         self.logos = LogoCache(image_manager, config_manager, self)
         self.posters = PosterCache(image_manager, config_manager, self)
@@ -2659,7 +2663,7 @@ class TVWindow(QMainWindow):
         ):
             self._first_frame = True
             self.player_page.removeEventFilter(self)
-            self._load_deferred(deferred_modules())  # after this frame is shown
+            self._load_after_tune()  # the deferred libraries, after this frame is shown
             QTimer.singleShot(0, self, self.remote.apply_config)  # a phone remote, if it's on
         elif (
             self._mini_waiting
@@ -2671,6 +2675,35 @@ class TVWindow(QMainWindow):
             # The platform reports the end of the fullscreen exit (after its animation).
             QTimer.singleShot(0, self, self._enter_mini_after_fullscreen)
         return super().eventFilter(watched, event)
+
+    def _tunes_at_start(self) -> bool:
+        """The start tunes the last channel (the setting is on and one is kept): the provider
+        flow does it once the channel's provider is ready."""
+        config = self.config_manager
+        return bool(config.start_with_last_channel and config.last_live_channel)
+
+    def _load_after_tune(self) -> None:
+        """The deferred libraries load now that the first frame is shown; at a start that
+        tunes, once its channel has gone to the player (the session's first state), or
+        DEFERRED_WAIT_MS on when none has. 2026-12-06: loaded first, their imports held the
+        tune back on the GUI thread (0.13 s on a 4-core ARM box). A job that needs one
+        sooner loads it itself, on its own thread."""
+        names = deferred_modules()
+        if not self._tunes_at_start():
+            self._load_deferred(names)
+            return
+        self._deferred_waiting = names
+        self.session.stateChanged.connect(self._load_waiting)
+        QTimer.singleShot(DEFERRED_WAIT_MS, self, self._load_waiting)
+
+    def _load_waiting(self, state: str = "") -> None:
+        """The deferred libraries that waited for the start's tune load now, once: something
+        went to the player (any `state` but idle), or the wait ran out (no state)."""
+        if state == PlaybackState.IDLE.value or not self._deferred_waiting:
+            return
+        names, self._deferred_waiting = self._deferred_waiting, []
+        self.session.stateChanged.disconnect(self._load_waiting)
+        self._load_deferred(names)
 
     def _load_deferred(self, names: list[str]) -> None:
         """Load the deferred libraries one per pass of the event loop (services.lazy_import)."""
