@@ -10,6 +10,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication, QMainWindow
 
 from services.config_manager import ConfigManager
+from tests.test_parental import AFTER, BEFORE, playlist
 
 
 class WindowConfigMigrationTests(unittest.TestCase):
@@ -290,6 +291,86 @@ class WatchHistoryIdentityTests(unittest.TestCase):
                 self.assertEqual([h["link"] for h in history], ["d", "b", "a"])
                 self.assertEqual(history[1]["content_id"], "P:7:s1:e2")
                 self.assertEqual(history[0]["content_id"], "P:9")
+
+
+class PlaylistHistoryTests(unittest.TestCase):
+    """A playlist's channel has its place in the list for an id: the history tells its plays
+    by its address, so it stays when another channel is watched under its number."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        from services.watch_state import WatchState
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = str(Path(directory.name) / "config.json")
+        with patch.object(ConfigManager, "_get_config_path", return_value=path):
+            self.config = ConfigManager()
+        self.watch = WatchState(self.config)
+        self.before, self.after = playlist(*BEFORE), playlist(*AFTER)
+
+    def play(self, channel, link="a"):
+        self.watch.record_play("List", channel, item_type="channel", link=link)
+
+    def watched(self):
+        return [entry["name"] for entry in self.config.watch_history]
+
+    def test_it_stays_when_another_is_watched_under_its_number(self):
+        self.play(self.before["charlie"])  # the third
+        self.play(self.after["bravo"])  # the third, since the provider added a line
+        self.assertEqual(self.watched(), ["bravo", "charlie"])
+
+    def test_watched_again_under_another_number_it_is_kept_once(self):
+        self.play(self.before["charlie"], "a")
+        self.play(self.after["charlie"], "b")
+        self.assertEqual([entry["link"] for entry in self.config.watch_history], ["b"])
+
+    def test_watched_again_with_new_links_at_its_place_it_is_kept_once(self):
+        # A new account in every link of the playlist: the list itself is as it was.
+        self.play(self.before["charlie"])
+        self.play(playlist(*BEFORE, host="other.test")["charlie"])
+        self.assertEqual(self.watched(), ["charlie"])
+
+    def test_another_channel_with_new_links_at_its_place_is_another(self):
+        self.play(self.before["charlie"])
+        self.play(playlist(*AFTER, host="other.test")["bravo"])
+        self.assertEqual(self.watched(), ["bravo", "charlie"])
+
+    def test_the_same_address_at_another_provider_is_another_play(self):
+        self.play(self.before["charlie"])
+        self.watch.record_play("Other", self.before["charlie"], item_type="channel", link="a")
+        self.assertEqual(self.watched(), ["charlie", "charlie"])
+
+    def test_its_entry_is_written_as_older_builds_read_it(self):
+        self.play(self.before["charlie"])
+        (entry,) = self.config.watch_history
+        self.assertEqual(entry["content_id"], "List:3")
+        self.assertEqual(entry["item_data"], self.before["charlie"])
+
+    def test_an_entry_an_older_build_wrote_is_told_by_its_address_too(self):
+        self.config.watch_history = [
+            {
+                "content_id": "List:3",
+                "item_data": self.before["charlie"],
+                "item_type": "channel",
+                "link": "a",
+                "provider_name": "List",
+                "timestamp": "2026-10-26T20:00:00",
+                "name": "charlie",
+            }
+        ]
+        self.play(self.after["bravo"])
+        self.assertEqual(self.watched(), ["bravo", "charlie"])
+
+    def test_an_apis_channel_is_one_play_by_its_number_whatever_its_address(self):
+        news = {"id": 7, "name": "News", "cmd": "http://p.test/live/u/p/7.ts"}
+        self.watch.record_play("P", news, item_type="channel", link="a")
+        again = dict(news, cmd="http://q.test/live/v/w/7.m3u8")
+        self.watch.record_play("P", again, item_type="channel", link="b")
+        self.assertEqual([entry["link"] for entry in self.config.watch_history], ["b"])
 
 
 class NewConfigTests(unittest.TestCase):

@@ -18,6 +18,7 @@ from services.captions.streaming import translate_times
 from services.config_writer import ConfigWriter
 from services.free_channels import ALL_NAME, ALL_URL
 from services.multikeydict import MultiKeyDict
+from services.provider_ids import id_is_place
 from services.redact import safe_message
 from services.surrogates import mended
 
@@ -84,6 +85,24 @@ def _config_property(key: str, default, *, coerce=None, clamp=None):
         self.config[key] = value
 
     return property(getter, setter)
+
+
+def _same_play(a: dict, b: dict) -> bool:
+    """Whether two watch-history entries are plays of one title: by their content ids (the
+    provider and its number for the title). A playlist's channel has no such number: its id
+    is its place in a list that changes (`provider_ids.id_is_place`), so two of its plays are
+    one by its address at its provider, or by place and name together (the list's links all
+    changed: a new account in them). The entries themselves are written as they always were."""
+    same_id = a.get("content_id") == b.get("content_id")
+    ours, theirs = a.get("item_data"), b.get("item_data")
+    if not isinstance(ours, dict) or not isinstance(theirs, dict):
+        return same_id
+    here, there = str(ours.get("cmd") or "").strip(), str(theirs.get("cmd") or "").strip()
+    if not (here and there and id_is_place(ours) and id_is_place(theirs)):
+        return same_id
+    if here == there:
+        return a.get("provider_name") == b.get("provider_name")
+    return same_id and ours.get("name") == theirs.get("name")
 
 
 _APP_VERSION: str | None = None
@@ -985,7 +1004,7 @@ class ConfigManager:
 
         # Get current history and remove duplicate if exists
         history = self.watch_history or []
-        history = [h for h in history if h.get("content_id") != content_id]
+        history = [h for h in history if not _same_play(h, history_entry)]
 
         # Add to front
         history.insert(0, history_entry)

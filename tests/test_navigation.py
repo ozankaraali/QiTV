@@ -225,6 +225,33 @@ class NavModelTests(unittest.TestCase):
         self.assertFalse(self.nav.is_recent_row(row))
         self.assertEqual(self.nav.recent_count(), 0)
 
+    def watched_lines(self, *lines):
+        """The history with these channels of Home's playlist, newest first: (name, place)s,
+        each as the playlist reader made it when its list had it at that place."""
+        self.config.watch_history = [
+            {
+                "provider_name": "Home",
+                "item_type": "channel",
+                "item_data": {
+                    "id": place,
+                    "group": "News",
+                    "name": name,
+                    "cmd": f"http://list.test/{name}.ts",
+                },
+            }
+            for name, place in lines
+        ]
+
+    def test_recent_lists_two_playlist_channels_watched_under_one_number(self):
+        # A playlist's ids are places in its list: "bravo" has the number "charlie" was
+        # watched under, since the provider added a line above them.
+        self.watched_lines(("bravo", 3), ("charlie", 3))
+        self.assertEqual([item["name"] for item in self.nav.recent_items()], ["bravo", "charlie"])
+
+    def test_recent_lists_a_playlist_channel_once_that_was_watched_under_two_numbers(self):
+        self.watched_lines(("charlie", 4), ("charlie", 3))  # as an older build kept them
+        self.assertEqual([item["id"] for item in self.nav.recent_items()], [4])
+
     def test_a_favorite_without_a_name_is_found_by_its_title(self):
         self.catalog.live["10"].append({"id": 3, "title": "Three"})
         self.config.favorites = ["Three"]

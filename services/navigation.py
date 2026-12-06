@@ -36,6 +36,7 @@ from services.provider_ids import (
     ALL_PROVIDERS_TITLE,
     NETWORK_PROVIDER,
     NETWORK_TITLE,
+    id_is_place,
     mixed_group_id,
     provider_of,
     split_group_id,
@@ -851,7 +852,8 @@ class NavModel(QObject):
         # What was watched at any provider in the list, newest first (a removed provider's
         # entries can no longer play), and the live links of Network streams (plan 4): each
         # once by its id, stamped with whose stream it is now (final review C1), listed
-        # whoever it was kept under.
+        # whoever it was kept under. A playlist's channel once by its address: its id is its
+        # place in a list that changes, another channel's in an entry kept before or after.
         from services import parental
 
         guard = parental.installed()
@@ -871,6 +873,8 @@ class NavModel(QObject):
                 hidden_as = NETWORK_PROVIDER  # and hidden as Network streams', by its id
             elif provider not in known:
                 continue
+            elif id_is_place(item) and str(item.get("cmd") or "").strip():
+                once = (provider, None, str(item["cmd"]).strip())
             if guard is not None and guard.hides_item("live", with_provider(item, hidden_as)):
                 continue  # 2.8: hidden by parental controls while locked
             if once not in seen:
