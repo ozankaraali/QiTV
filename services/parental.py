@@ -56,12 +56,21 @@ def _hash(pin: str, salt: bytes) -> str:
 
 
 class Parental:
-    """`config` keeps the PIN and the hidden list (`parental`); `clock` measures the unlock."""
+    """`config` keeps the PIN and the hidden list (`parental`); `clock` measures the unlock,
+    which is over by the time of day (`wall`) too: `clock` stands still while the computer
+    sleeps, and a time of day set back extends nothing (`clock` still ends it)."""
 
-    def __init__(self, config: Any, clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(
+        self,
+        config: Any,
+        clock: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
         self._config = config
         self._clock = clock
-        self._unlocked_until = 0.0
+        self._wall = wall
+        self._unlocked_until = 0.0  # by `clock`
+        self._unlocked_until_wall = 0.0  # by `wall`: the same moment as a time of day
         self.version = 0  # changes whenever what is hidden now changes (lists rebuild)
         self._groups: set[str] = set()
         self._items: set[str] = set()
@@ -111,7 +120,7 @@ class Parental:
         salt = os.urandom(16)
         data = dict(self._data())
         data.update(salt=salt.hex(), pin=_hash(pin, salt))
-        self._unlocked_until = 0.0
+        self._unlocked_until = self._unlocked_until_wall = 0.0
         self._save(data)
 
     def check(self, pin: str) -> bool:
@@ -134,25 +143,31 @@ class Parental:
     # ---- locked or not ----------------------------------------------------------------------
 
     def locked(self) -> bool:
-        return self.has_pin() and self._clock() >= self._unlocked_until
+        return self.has_pin() and self._left() <= 0.0
 
     def unlock(self, pin: str, seconds: float = UNLOCK_S) -> bool:
         if not self.check(pin):
             return False
         self._unlocked_until = self._clock() + seconds
+        self._unlocked_until_wall = self._wall() + seconds
         self.version += 1
         return True
 
     def lock(self) -> None:
-        if self._unlocked_until:
-            self._unlocked_until = 0.0
+        if self._unlocked_until or self._unlocked_until_wall:
+            self._unlocked_until = self._unlocked_until_wall = 0.0
             self.version += 1
 
     def unlocked_for(self) -> float:
         """Seconds until the unlock runs out (0: locked, or no PIN)."""
         if not self.has_pin():
             return 0.0
-        return max(0.0, self._unlocked_until - self._clock())
+        return max(0.0, self._left())
+
+    def _left(self) -> float:
+        """What is left of the unlock by the nearer of its two ends: the measured one, and the
+        time of day it was due at (a sleep is not measured: the lid closed for hours)."""
+        return min(self._unlocked_until - self._clock(), self._unlocked_until_wall - self._wall())
 
     def active(self) -> bool:
         """Whether lists leave anything out now (a PIN, something hidden, locked)."""

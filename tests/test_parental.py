@@ -197,5 +197,49 @@ class ParentalTests(unittest.TestCase):
             self.assertTrue(looks_adult(title), title)
 
 
+class UnlockAcrossSleepTests(unittest.TestCase):
+    """An unlock's hour is over by the time of day too: the clock that measures it stands still
+    while the computer sleeps."""
+
+    def setUp(self):
+        self.config, self.clock, self.wall = FakeConfig(), FakeClock(), FakeClock()
+        self.wall.now = 1_800_000_000.0
+        self.guard = Parental(self.config, clock=self.clock, wall=self.wall)
+        self.guard.set_pin("1234")
+        self.guard.hide_group("live", "P", "66")
+        self.guard.unlock("1234")
+
+    def test_it_is_locked_after_a_sleep_longer_than_the_hour(self):
+        self.wall.now += 2 * 3600  # asleep: the measuring clock stood still
+        self.assertTrue(self.guard.locked())
+        self.assertTrue(self.guard.hides_item("live", ADULT))
+
+    def test_nothing_is_left_of_the_unlock_after_that_sleep(self):  # the window's timer asks
+        self.wall.now += 2 * 3600
+        self.assertEqual(self.guard.unlocked_for(), 0.0)
+
+    def test_a_time_of_day_set_back_never_extends_the_unlock(self):
+        self.wall.now -= 5 * 3600
+        self.clock.now += 3601  # the hour, awake
+        self.assertTrue(self.guard.locked())
+
+    def test_the_unlock_runs_out_at_the_nearer_of_the_two_ends(self):
+        self.clock.now += 600
+        self.wall.now += 1800  # twenty minutes of them asleep
+        self.assertFalse(self.guard.locked())
+        self.assertEqual(self.guard.unlocked_for(), 1800.0)
+
+    def test_locking_now_leaves_nothing_of_either(self):
+        self.guard.lock()
+        self.wall.now -= 5 * 3600  # (a time of day set back unlocks nothing)
+        self.assertTrue(self.guard.locked())
+        self.assertEqual(self.guard.unlocked_for(), 0.0)
+
+    def test_a_new_pin_locks_whatever_the_time_of_day(self):
+        self.guard.set_pin("4321")
+        self.wall.now -= 5 * 3600
+        self.assertTrue(self.guard.locked())
+
+
 if __name__ == "__main__":
     unittest.main()
