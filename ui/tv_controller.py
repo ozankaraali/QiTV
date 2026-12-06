@@ -3032,9 +3032,14 @@ class TVController(QObject):
         large went small for it, the pictures swap back and the empty one closes."""
         if target is not None and target is self._freed_for:
             self._freed_for = None
-            sessions = self.sessions
-            if not self.swap() and sessions is not None and sessions.changing():
-                self._give_back_later = True  # once the small picture's channel starts
+            self._swap_back()
+
+    def _swap_back(self) -> None:
+        """The channel that went small for a title has the large picture back, and the empty
+        one closes (a title that never came, or one refused for its provider's limit)."""
+        sessions = self.sessions
+        if not self.swap() and sessions is not None and sessions.changing():
+            self._give_back_later = True  # once the small picture's channel starts
 
     def _forget_room(self, target: Optional[Target]) -> None:
         """`target` never came: the channel it would have closed plays on, unsaid."""
@@ -3094,6 +3099,7 @@ class TVController(QObject):
             # Plex conversion's session too); the next tune after it closed tells its stop.
             if not (target.live and self._plays_small(self._media.active_url())):
                 self._media.playing(url)
+        freed = target is self._freed_for  # the channel playing large went small for it
         self._freed_for = None  # it came: the large picture is the title's
         if target is self._room_for and self._pip is not None:
             self._room_for = None
@@ -3177,6 +3183,13 @@ class TVController(QObject):
             if self.overlays.transport.isVisible():
                 self._live_controls.show_live_transport(target)
         else:
+            if not target.local and self._live_controls.refuse_over_limit(target):
+                # Over the provider's stream limit (a recording took a stream since the title
+                # was chosen, say): nothing opens, what plays goes on, and the channel that
+                # went small for the title has the large picture back.
+                if freed:
+                    self._swap_back()
+                return
             owner = self._resume_owner(item, provider_name)  # a link's: Network streams'
             cid = self.watch.content_id(owner, item, item_type=target.item_type)
             start: Optional[int]

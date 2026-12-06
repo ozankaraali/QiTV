@@ -533,16 +533,21 @@ class PipControls(QObject):
 
         False when the channel is not kept and the caller plays as before: no channel plays
         large or the channels play in an external player (the small picture closes: it is for
-        live TV), or the title's provider has no second stream, in which case the channel
-        closes for it as the title opens (said then: `make_room`) and a small picture,
-        another provider's, plays on.
+        live TV), or the title's provider, the channel's, has no stream for the title beside
+        it (`_no_second_stream`), in which case the channel closes for it as the title opens
+        (said then: `make_room`) and a small picture that holds none of those streams, or
+        that records, plays on.
         """
         self._room = None
         channel = self._large_channel()
         if channel is None or self._external():
             self.close()
             return False
-        note = self._no_second_stream(channel, item, title)
+        small = self.sessions.small()
+        # The small picture closes for the title, unless it records (it records on in the
+        # background: its stream stays).
+        going = set() if small is not None and records(small) else {self.sessions.other().name}
+        note = self._no_second_stream(channel, item, title, going)
         if note:
             self._room = _Room(note, close_small=False)
             return False
@@ -552,7 +557,8 @@ class PipControls(QObject):
     def keep_beside(self, item: dict, title: str) -> None:
         """A movie or an episode takes the place of the one playing large (Next, autoplay,
         another from the Library): the small picture plays on beside it, unless its channel is
-        of the title's provider, which allows fewer than two streams; then it closes for the
+        of the title's provider, which has no stream for the title beside it
+        (`_no_second_stream`: the title before it gives its own back); then it closes for the
         title once the title's link comes (`make_room`)."""
         self._room = None
         small = self.sessions.small()
@@ -560,7 +566,7 @@ class PipControls(QObject):
         if channel is None:
             self.close()
             return
-        note = self._no_second_stream(channel, item, title)
+        note = self._no_second_stream(channel, item, title, {self.sessions.large().name})
         if note:
             self._room = _Room(note, close_small=True)
 
@@ -582,17 +588,20 @@ class PipControls(QObject):
         """The title never came (or another was chosen): nothing closes for it."""
         self._room = None
 
-    def _no_second_stream(self, channel: dict, item: dict, title: str) -> str:
-        """When `channel` is of the title's provider, which allows fewer than two streams,
-        the toast that says it closes for the title; else ""."""
+    def _no_second_stream(self, channel: dict, item: dict, title: str, going: set[str]) -> str:
+        """When `channel` is of the title's provider, whose limit leaves no stream for the
+        title beside it, the toast that says it closes for the title; else "". Every stream
+        of that provider that stays counts (the channel's, a recording's in the background, on
+        schedule or in the small picture, a tile's); those of the players in `going`, which
+        the title's open lets go, and one being let go of already (what opens waits for it)
+        do not."""
         provider = item_provider.provider_dict(self.catalog, item)
         name = str(provider.get("name", ""))
         limit = self._budget.limit_for(provider, item_provider.max_connections(self.catalog, item))
-        if (
-            limit is None
-            or limit >= 2
-            or item_provider.provider_name(self.catalog, channel) != name
-        ):
+        if limit is None or item_provider.provider_name(self.catalog, channel) != name:
+            return ""
+        gone = going | self._letting_go(name)
+        if len([p for p in self._budget.holders(name) if p not in gone]) < limit:
             return ""
         return tr_n(
             "Closed {channel} to play {title}: {provider} allows {n} stream",
@@ -602,6 +611,16 @@ class PipControls(QObject):
             title=title,
             provider=name,
         )  # i18n: a toast; {channel} closed for the film or episode {title}
+
+    def _letting_go(self, provider: str) -> set[str]:
+        """The players whose stopped stream may still hold one of `provider`'s slots: it goes
+        back by itself (a closing small picture's, a tile's as the multiview goes)."""
+        going = set()
+        for slot in self.sessions.slots():
+            releasing = getattr(slot.tuner, "releasing_from", None)
+            if callable(releasing) and releasing(provider):
+                going.add(slot.name)
+        return going
 
     def _limit_reached(self, channel: dict) -> bool:
         """The limit of the channel's own provider leaves no stream for a small picture: say

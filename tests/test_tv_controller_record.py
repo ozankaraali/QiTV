@@ -11,8 +11,11 @@ from test_multiview import MIB, MultiviewCase
 from test_tv_controller import (
     BACKUP_TWO,
     CHANNELS,
+    SEASON_1,
+    SERIES,
     FakeLiveSession,
     FakeSession,
+    episode,
     play_context,
 )
 from test_tv_pip import MOVIE, PipCase
@@ -857,6 +860,215 @@ class ScheduledRecordingQuestionTests(_RecordCase):
         self.assertEqual(
             self.controller.quit_note(), "2 channels are recording. Quit and stop the recordings?"
         )
+
+
+FERRY = {"id": "m8", "name": "Night Ferry", "cmd": "http://vod/night-ferry.mkv"}
+FILM_URL = "http://vod/heat.mkv"
+
+
+class TitleBesideRecordingTests(_RecordCase):
+    """A title of the channel's provider (two streams) while a recording holds one of them:
+    the channel playing large is kept small beside the title only when the provider has a
+    stream for each; else it closes for the title, as said, and nothing is asked (the title
+    takes the channel's stream)."""
+
+    def overlays(self, column):
+        overlays = super().overlays(column)
+        self.host = QWidget()
+        self.host.resize(1280, 720)
+        self.question = QuestionCard(self.host)
+        overlays.question = self.question
+        return overlays
+
+    def scheduled_records(self, limit=2):
+        """A recording on schedule holds one of Home's streams (no player of its own)."""
+        self.budget.request("Home", limit, purpose=SCHEDULED, queue=False)
+        self.controller.scheduled_now = lambda: [(SCHEDULED, "Three", 5.0, SCHEDULED_CHANNEL)]
+
+    def from_library(self, item=MOVIE, kind="movie", context=None):
+        self.controller.enter_library_playing()
+        self.controller.play_vod(item, kind, context or play_context())
+        self.assertTrue(self.question.isHidden())
+
+    def closed_for_heat(self, channel):
+        return (f"Closed {channel} to play Heat: Home allows 2 streams", "info")
+
+    def test_beside_a_recording_on_schedule_the_channel_closes_for_the_film(self):
+        self.start_large(0)
+        self.scheduled_records()
+        self.from_library()
+        self.ready(FILM_URL)
+        self.assertEqual(self.toast.messages()[-1], self.closed_for_heat("One"))
+        self.assertFalse(self.sessions.pip_open())
+        self.assertEqual(self.live.calls[-1], ("stop",))  # One gives the film its stream
+        self.live.released.emit()
+        self.assertEqual(self.session.plays[-1][0], FILM_URL)
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", SCHEDULED])
+
+    def test_beside_a_recording_in_the_background_the_channel_closes_for_the_film(self):
+        self.record_large(0)
+        two = self.leave_for(1)  # One records on in the background; Two plays large
+        self.from_library()
+        self.ready(FILM_URL)
+        self.assertEqual(self.toast.messages()[-1], self.closed_for_heat("Two"))
+        self.assertFalse(self.sessions.pip_open())
+        self.assertEqual(two.calls[-1], ("stop",))
+        two.released.emit()
+        self.assertEqual(self.sessions.large().playback.plays[-1][0], FILM_URL)
+        self.assertEqual(sorted(self.budget.holders("Home")), ["b1", "main"])
+
+    def test_beside_a_small_picture_that_records_the_channel_closes_for_the_film(self):
+        self.start_large(0)
+        small = self.open_small(CHANNELS[1])
+        self.assertTrue(small.live.start_recording("/tmp/x.ts"))
+        self.from_library()
+        self.ready(FILM_URL)
+        self.assertEqual(self.toast.messages()[-1], self.closed_for_heat("One"))
+        self.assertNotIn(("stop",), self.since_recording(small.live))  # Two records on, small
+        self.assertTrue(self.sessions.pip_open())
+        self.live.released.emit()
+        self.assertEqual(self.session.plays[-1][0], FILM_URL)
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", "pip"])
+
+    def test_with_a_stream_for_each_the_channel_stays_small_beside_the_film(self):
+        self.catalog.current_provider = lambda: {"name": "Home", "type": "STB", "max_streams": 3}
+        self.start_large(0)
+        self.scheduled_records(3)
+        self.from_library()
+        self.ready(FILM_URL)
+        self.assertTrue(self.sessions.pip_open())
+        self.assertNotIn(("stop",), self.live.calls)  # One plays on, small
+        self.assertEqual(self.pip_session.plays[-1][0], FILM_URL)
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", "pip", SCHEDULED])
+
+    def test_a_small_picture_that_closes_for_the_film_leaves_it_its_stream(self):
+        # Three streams: the recording's, One's and the film's; Two, small, closes as ever.
+        self.catalog.current_provider = lambda: {"name": "Home", "type": "STB", "max_streams": 3}
+        self.start_large(0)
+        small = self.open_small(CHANNELS[1])
+        self.scheduled_records(3)
+        self.from_library()
+        self.ready(FILM_URL)
+        self.assertEqual(small.live.calls[-1], ("stop",))
+        self.assertNotIn(("stop",), self.live.calls)  # One plays on, small
+        small.live.released.emit()
+        self.assertEqual(self.pip_session.plays[-1][0], FILM_URL)
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", "pip", SCHEDULED])
+
+    def test_a_recording_stopped_just_now_leaves_the_film_its_stream(self):
+        # Its stream is being let go of (the film's open waits for it): it does not count.
+        recording = self.record_large(0)
+        two = self.leave_for(1)  # One records on in the background; Two plays large
+        self.controller.stop_background_recording("main")
+        self.assertEqual(recording.calls[-1], ("stop",))
+        self.assertEqual(sorted(self.budget.holders("Home")), ["b1", "main"])  # not back yet
+        self.from_library()
+        self.ready(FILM_URL)
+        self.assertTrue(self.sessions.pip_open())
+        self.assertNotIn(("stop",), two.calls)  # Two plays on, small
+        self.assertEqual(self.pip_session.plays, [])
+        recording.released.emit()
+        self.assertEqual(self.pip_session.plays[-1][0], FILM_URL)
+        self.assertEqual(sorted(self.budget.holders("Home")), ["b1", "pip"])
+
+    def test_an_episode_from_the_library_closes_the_channel_too(self):
+        self.start_large(0)
+        self.scheduled_records()
+        first = episode(SEASON_1, 1)
+        self.from_library(first, "episode", play_context(series=SERIES, season=SEASON_1))
+        self.ready("http://vod/e11.mkv")
+        self.assertFalse(self.sessions.pip_open())
+        self.live.released.emit()
+        self.assertEqual(self.session.plays[-1][0], "http://vod/e11.mkv")
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", SCHEDULED])
+
+    def test_a_title_a_phone_hands_back_takes_the_channels_stream(self):
+        # (RemoteController._to_tv: the player's page shows, so no channel is kept small)
+        self.start_large(0)
+        self.scheduled_records()
+        self.controller.play_vod(MOVIE, "movie", play_context())
+        self.assertTrue(self.question.isHidden())
+        self.ready(FILM_URL)
+        self.live.released.emit()
+        self.assertEqual(self.session.plays[-1][0], FILM_URL)
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", SCHEDULED])
+
+    def test_a_film_whose_stream_a_recording_took_meanwhile_is_refused(self):
+        self.start_large(0)
+        self.from_library()  # One goes small for it: Home has a stream for each
+        self.assertIs(self.sessions.large(), self.pip_slot)
+        self.scheduled_records()  # it comes due before the film's link
+        self.ready(FILM_URL)
+        self.assertEqual(self.pip_session.plays, [])
+        self.assertEqual(
+            self.toast.messages()[-1], ("Your provider allows 2 streams at a time", "error")
+        )
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", SCHEDULED])
+        self.assertIs(self.sessions.large(), self.main_slot)  # One has the big picture back
+        self.assertFalse(self.sessions.pip_open())
+        self.assertNotIn(("stop",), self.live.calls)
+        self.assertEqual(self.controller._channel, CHANNELS[0])
+
+    def test_a_refused_film_leaves_the_channel_it_would_replace_playing(self):
+        # Home allows one stream; another provider's channel plays large when Home's film is
+        # chosen in the list, and a recording takes Home's stream before the film's link.
+        self.catalog.current_provider = lambda: {"name": "Home", "type": "STB", "max_streams": 1}
+        live = self.controller.live
+        self.controller.tune(BACKUP_FOUR, group_key="10", channels=[BACKUP_FOUR])
+        self.ready("http://backup/4")
+        self.assertTrue(wait_until(lambda: live.named("start")))
+        live.play_pipeline()
+        self.controller.play_vod(MOVIE, "movie", play_context())
+        self.scheduled_records(1)
+        self.ready(FILM_URL)
+        self.assertNotIn(FILM_URL, [url for url, _ in self.session.plays])
+        self.assertEqual(
+            self.toast.messages()[-1], ("Your provider allows 1 stream at a time", "error")
+        )
+        self.assertEqual(self.budget.holders("Home"), [SCHEDULED])
+        self.assertNotIn(("stop",), live.calls)  # Four plays on
+        self.assertEqual(self.controller._channel, BACKUP_FOUR)
+
+
+class TitleAfterTitleBesideRecordingTests(_RecordCase):
+    """Another title while one plays large and a channel small (kept small for a title from
+    the Library): the channel plays on beside it only when its provider has a stream for
+    both, every other stream there counted (here with no card to ask on about the
+    recording: the count decides)."""
+
+    def setUp(self):
+        super().setUp()
+        self.start_large(0)  # One, Home's (two streams)
+        self.controller.enter_library_playing()
+        self.controller.play_vod(BACKUP_FILM, "movie", play_context())  # another provider's
+        self.ready(FILM_URL)
+        self.assertIs(self.sessions.large(), self.pip_slot)  # the film large, One small
+        self.budget.request("Home", 2, purpose=SCHEDULED, queue=False)  # Home's second stream
+        self.controller.scheduled_now = lambda: [(SCHEDULED, "Three", 5.0, SCHEDULED_CHANNEL)]
+
+    def test_a_title_of_the_channels_provider_closes_it_when_a_recording_holds_the_rest(self):
+        self.controller.play_vod(FERRY, "movie", play_context())  # Home's, as One
+        self.assertTrue(self.sessions.pip_open())  # until its link comes
+        self.ready(FERRY["cmd"])
+        self.assertEqual(
+            self.toast.messages()[-1],
+            ("Closed One to play Night Ferry: Home allows 2 streams", "info"),
+        )
+        self.assertFalse(self.sessions.pip_open())
+        self.live.released.emit()  # One let go: the film opens
+        self.assertEqual(self.pip_session.plays[-1][0], FERRY["cmd"])
+        self.assertEqual(sorted(self.budget.holders("Home")), ["pip", SCHEDULED])
+
+    def test_the_films_next_closes_it_too(self):
+        films = [BACKUP_FILM, FERRY]
+        self.controller.play_vod(BACKUP_FILM, "movie", play_context(genre_items=films))
+        self.ready(FILM_URL)
+        self.transport.nextRequested.emit()  # Night Ferry, Home's
+        self.assertEqual(self.requested()[-1], "Night Ferry")
+        self.ready(FERRY["cmd"])
+        self.assertFalse(self.sessions.pip_open())
+        self.live.released.emit()
+        self.assertEqual(sorted(self.budget.holders("Home")), ["pip", SCHEDULED])
 
 
 class PhoneStreamTests(_RecordCase):
