@@ -47,6 +47,13 @@ class NormalizeProgrammeStopTests(unittest.TestCase):
     def test_unparseable_values_are_returned_unchanged(self):
         self.assertEqual(normalize_programme_stop("garbage", "20261015003000"), "20261015003000")
 
+    def test_a_stop_on_the_calendars_last_day_is_returned_unchanged(self):
+        # no next day to move it to (2026-12-06: OverflowError, and the whole guide failed)
+        self.assertEqual(
+            normalize_programme_stop("99991231230000 +0000", "99991231010000 +0000"),
+            "99991231010000 +0000",
+        )
+
 
 class IndexProgrammesTests(unittest.TestCase):
     def test_indexed_programme_carries_corrected_stop(self):
@@ -61,6 +68,23 @@ class IndexProgrammesTests(unittest.TestCase):
             programs = manager._index_programs(path)
         [programme] = programs["news.test"]
         self.assertEqual(programme["@stop"], "20261016003000 +0200")
+
+    def test_a_programme_at_the_calendars_end_leaves_the_others(self):
+        manager = EpgManager.__new__(EpgManager)
+        manager.config_manager = SimpleNamespace(
+            xmltv_channel_map=SimpleNamespace(get_keys=lambda key: None)
+        )
+        last_day = (
+            '  <programme channel="news.test" start="99991231230000 +0000"'
+            ' stop="99991231010000 +0000">\n    <title>The End</title>\n  </programme>\n</tv>'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "guide.xml")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(XMLTV.replace("</tv>", last_day))
+            programs = manager._index_programs(path)
+        stops = [programme["@stop"] for programme in programs["news.test"]]
+        self.assertEqual(stops, ["20261016003000 +0200", "99991231010000 +0000"])
 
 
 class OffsetLessGuideTests(unittest.TestCase):

@@ -143,7 +143,10 @@ def normalize_programme_stop(start: str, stop: str) -> str:
         except ValueError:
             continue
         if stop_dt < start_dt:
-            return (stop_dt + timedelta(days=1)).strftime(fmt)
+            try:
+                return (stop_dt + timedelta(days=1)).strftime(fmt)
+            except OverflowError:  # the calendar's last day has no next one
+                return stop
         return stop
     return stop
 
