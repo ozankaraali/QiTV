@@ -32,6 +32,7 @@ import uuid
 
 from services.atomic_write import atomic_write
 from services.epg_view import Programme
+from services.provider_ids import id_is_place
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +147,10 @@ def _channel_copy(channel: dict, account: Optional[Mapping[str, Any]] = None) ->
     (`account`: its username and password, an Xtream panel's) keeps it out (`with_account`
     puts the provider's own back when it records)."""
     copy = {key: channel[key] for key in _CHANNEL_KEYS if channel.get(key) not in (None, "")}
+    if id_is_place(channel):
+        # A playlist's channel: its id is its place in the list. The copy says so as the
+        # list's channel does, by its `group` (`same_channel`; older builds ignore it).
+        copy["group"] = channel.get("group")
     user, password = _account(account)
     cmd = copy.get("cmd")
     if user and password and isinstance(cmd, str):
@@ -234,12 +239,7 @@ def listed_matcher(kept: dict) -> Callable[[dict], bool]:
     """`is_listed(kept, channel)` for many channels: its address pattern built once (a
     provider's list may hold 50,000 channels and more)."""
     a = str(kept.get("cmd") or "").strip()
-    compiled = None
-    if a:
-        pattern = re.escape(_bare(a))
-        for token in (_USER_Q, _PASSWORD_Q, _USER, _PASSWORD):
-            pattern = pattern.replace(re.escape(token), "[^/]+")
-        compiled = re.compile(pattern)
+    compiled = _address_pattern(a) if a else None
     kept_id = kept.get("id")
     name = str(kept.get("name") or "")
 
@@ -259,12 +259,41 @@ def _bare(address: str) -> str:
     return address.split("://", 1)[-1]
 
 
+def _address_pattern(kept: str) -> re.Pattern[str]:
+    """What a kept address matches: an address like it but for the scheme, the place of its
+    account (`_channel_copy`) standing for any account."""
+    pattern = re.escape(_bare(kept))
+    for token in (_USER_Q, _PASSWORD_Q, _USER, _PASSWORD):
+        pattern = pattern.replace(re.escape(token), "[^/]+")
+    return re.compile(pattern)
+
+
+def _same_address(a: str, b: str) -> bool:
+    """Whether two addresses are one as `is_listed` tells them, either one the kept one."""
+    if _bare(a) == _bare(b):
+        return True
+    return ("{" in a and _address_pattern(a).fullmatch(_bare(b)) is not None) or (
+        "{" in b and _address_pattern(b).fullmatch(_bare(a)) is not None
+    )
+
+
 def same_channel(a: dict, b: dict) -> bool:
+    """Whether two channels the schedule compares (the copies it keeps, a list's) are one
+    channel of one provider: by their ids, else by their names. A playlist's id is its place
+    in a list that changes (`provider_ids.id_is_place`: one of the two saying so says it for
+    both; a copy an older QiTV kept does not say it, `Schedule._learn`), so its channels are
+    one by their addresses as `is_listed` compares them, or by place and name together (the
+    list's links all changed: a new account in them)."""
     if a.get("_provider") != b.get("_provider"):
         return False
-    if a.get("id") not in (None, "") and b.get("id") not in (None, ""):
-        return str(a.get("id")) == str(b.get("id"))
-    return str(a.get("name") or "") == str(b.get("name") or "")
+    both = a.get("id") not in (None, "") and b.get("id") not in (None, "")
+    same_id = both and str(a.get("id")) == str(b.get("id"))
+    same_name = str(a.get("name") or "") == str(b.get("name") or "")
+    if id_is_place(a) or id_is_place(b):
+        ours, theirs = str(a.get("cmd") or "").strip(), str(b.get("cmd") or "").strip()
+        if ours and theirs:
+            return _same_address(ours, theirs) or (same_id and same_name)
+    return same_id if both else same_name
 
 
 def _fold(title: str) -> str:
@@ -295,6 +324,7 @@ class Schedule:
         # 2.9.7: the airings skipped (their keys are in `done` too: an older QiTV skips them)
         self._skipped: list[str] = []
         self._outcomes: list[dict] = []
+        self._playlists: set[Any] = set()  # the providers whose lists said so (`_learn`)
         self._load()
 
     # ---- the file ---------------------------------------------------------------------------
@@ -329,6 +359,27 @@ class Schedule:
         if self._skipped:  # 2.9.7: optional, an older QiTV ignores it
             data["skipped"] = [k for k in self._skipped if k in self._done[-DONE:]]
         self._write(self._path, json.loads(json.dumps(data)))  # a copy for the writing thread
+
+    def _learn(self, channel: dict) -> None:
+        """`channel` is a list's. When its id is its place in a playlist, so are the ids of
+        the channels kept from its provider: the copies an older QiTV kept, which do not say
+        so, say it from now on (once a provider), and `same_channel` tells them by their
+        addresses, kept with them all along."""
+        provider = channel.get("_provider")
+        if provider in self._playlists or not id_is_place(channel):
+            return
+        self._playlists.add(provider)
+        told = False
+        for item in self._items:
+            kept = item["channel"]
+            number = kept.get("id")
+            if kept.get("_provider") != provider or "group" in kept:
+                continue
+            if isinstance(number, int) and not isinstance(number, bool):
+                kept["group"] = None
+                told = True
+        if told:
+            self._save()
 
     # ---- what is scheduled -----------------------------------------------------------------
 
@@ -377,6 +428,7 @@ class Schedule:
         return dict(item)
 
     def add_series(self, channel: dict, title: str, *, account: Optional[Mapping] = None) -> dict:
+        self._learn(channel)
         for item in self._items:
             if (
                 item.get("kind") == SERIES
@@ -410,6 +462,7 @@ class Schedule:
         midnight, this computer's clock) for `minutes`, until cancelled: no guide needed.
         `title` names it (its time when empty); the same timer again is the one kept."""
         chosen = sorted({int(day) for day in days})
+        self._learn(channel)
         for item in self._items:
             if (
                 item.get("kind") == TIMER
@@ -543,6 +596,7 @@ class Schedule:
 
     def _once_of(self, channel: dict, programme: Programme) -> Optional[dict]:
         start = programme.start.timestamp()
+        self._learn(channel)
         for item in self._items:
             if (
                 item.get("kind") == ONCE

@@ -13,6 +13,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from services import recording_schedule as rs
 from services.epg_view import Programme
+from services.provider_ids import id_is_place
+from tests.test_parental import AFTER, BEFORE, playlist
 
 T0 = datetime(2026, 10, 26, 20, 0, tzinfo=timezone.utc)
 CHANNEL = {
@@ -484,6 +486,165 @@ class EditTests(unittest.TestCase):  # 2.9.7: the Recordings page's Edit… and 
         reread = rs.Schedule(self.path, write=rs.write_now, clock=at(local(26, 12)))
         self.assertTrue(all(o.get("seen") for o in reread.outcomes()))
         self.assertEqual(len(reread.outcomes()), 2)  # kept: the Library names files by them
+
+
+class PlaylistChannelTests(unittest.TestCase):
+    """A playlist's channel has its place in the list for an id: the schedule tells it by its
+    address, so it stays the scheduled one when the provider adds a line above it."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="qitv-schedule-"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.path = str(self.folder / rs.FILE_NAME)
+        self.schedule = rs.Schedule(self.path, write=rs.write_now, clock=lambda: T0.timestamp())
+        self.before, self.after = playlist(*BEFORE), playlist(*AFTER)
+
+    def test_a_channel_is_itself_in_its_list_read_again(self):
+        self.assertTrue(rs.same_channel(self.before["charlie"], self.after["charlie"]))
+
+    def test_it_is_not_the_channel_that_took_its_place(self):
+        self.assertFalse(rs.same_channel(self.before["charlie"], self.after["bravo"]))
+
+    def test_its_programme_is_still_the_scheduled_one(self):
+        self.schedule.add_once(self.before["charlie"], programme("Film", 30))
+        self.assertTrue(self.schedule.is_scheduled(self.after["charlie"], programme("Film", 30)))
+
+    def test_the_channel_at_its_old_place_has_nothing_scheduled(self):
+        self.schedule.add_once(self.before["charlie"], programme("Film", 30))
+        self.assertFalse(self.schedule.is_scheduled(self.after["bravo"], programme("Film", 30)))
+
+    def test_two_kept_before_and_after_the_change_are_two_channels(self):
+        first = self.schedule.add_once(self.before["charlie"], programme("Film", 30))
+        second = self.schedule.add_once(self.after["bravo"], programme("Quiz", 60))
+        self.assertFalse(rs.same_channel(first["channel"], second["channel"]))
+
+    def test_one_kept_before_and_after_the_change_is_one_channel(self):
+        first = self.schedule.add_once(self.before["charlie"], programme("Film", 30))
+        second = self.schedule.add_once(self.after["charlie"], programme("Quiz", 60))
+        self.assertTrue(rs.same_channel(first["channel"], second["channel"]))
+
+    def test_a_series_on_the_channel_at_its_old_place_is_a_rule_of_its_own(self):
+        first = self.schedule.add_series(self.before["charlie"], "Show")
+        second = self.schedule.add_series(self.after["bravo"], "Show")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(second["channel"]["name"], "bravo")
+
+    def test_its_series_asked_again_after_the_change_is_the_one_kept(self):
+        first = self.schedule.add_series(self.before["charlie"], "Show")
+        again = self.schedule.add_series(self.after["charlie"], "Show")
+        self.assertEqual(again["id"], first["id"])
+        self.assertEqual(len(self.schedule.items()), 1)
+
+    def test_a_timer_on_the_channel_at_its_old_place_is_a_timer_of_its_own(self):
+        first = self.schedule.add_timer(self.before["charlie"], begin=60, minutes=30, days=[1])
+        second = self.schedule.add_timer(self.after["bravo"], begin=60, minutes=30, days=[1])
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(second["channel"]["name"], "bravo")
+
+    def test_its_timer_asked_again_after_the_change_is_the_one_kept(self):
+        first = self.schedule.add_timer(self.before["charlie"], begin=60, minutes=30, days=[1])
+        again = self.schedule.add_timer(self.after["charlie"], begin=60, minutes=30, days=[1])
+        self.assertEqual(again["id"], first["id"])
+
+    def test_new_links_at_its_place_under_its_name_are_the_same_channel(self):
+        # A new account in every link of the playlist: the list itself is as it was.
+        moved = playlist(*BEFORE, host="other.test")
+        self.assertTrue(rs.same_channel(self.before["charlie"], moved["charlie"]))
+
+    def test_new_links_at_its_place_under_another_name_are_another_channel(self):
+        moved = playlist(*AFTER, host="other.test")
+        self.assertFalse(rs.same_channel(self.before["charlie"], moved["bravo"]))
+
+    def test_the_kept_copy_says_its_id_is_a_place_as_the_lists_channel_does(self):
+        self.schedule.add_once(self.before["charlie"], programme("Film", 30))
+        reread = rs.Schedule(self.path, write=rs.write_now, clock=lambda: T0.timestamp())
+        (item,) = reread.items()
+        self.assertTrue(id_is_place(item["channel"]))
+
+    def test_a_kept_address_without_its_account_is_the_lists(self):
+        address = "http://list.test/u/p/charlie.ts"
+        item = self.schedule.add_once(
+            dict(self.before["charlie"], cmd=address),
+            programme("Film", 30),
+            account={"username": "u", "password": "p"},
+        )
+        kept, listed = item["channel"], dict(self.after["charlie"], cmd=address)
+        self.assertIn("{username}", kept["cmd"])
+        self.assertTrue(rs.same_channel(kept, listed))
+        self.assertTrue(rs.same_channel(listed, kept))
+
+    def test_an_apis_channel_with_a_new_address_is_the_same_by_its_id(self):
+        # Its id is the provider's own (a whole number too); its address changes with the
+        # account or the server.
+        news = {"id": 7, "name": "News", "cmd": "http://p.test/live/u/p/7.ts", "_provider": "P"}
+        self.assertTrue(rs.same_channel(news, dict(news, cmd="http://q.test/live/v/w/7.m3u8")))
+
+    def test_an_apis_kept_copy_is_as_it_was(self):
+        news = {"id": 7, "name": "News", "cmd": "http://p.test/live/u/p/7.ts", "_provider": "P"}
+        item = self.schedule.add_once(news, programme("Film", 30))
+        self.assertEqual(item["channel"], news)
+
+
+class OlderFileTests(unittest.TestCase):
+    """What an older QiTV scheduled on a playlist's channels: copies that do not say their ids
+    are places. They are told by their addresses once their provider's list says so."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp(prefix="qitv-schedule-"))
+        self.addCleanup(shutil.rmtree, self.folder, True)
+        self.path = str(self.folder / rs.FILE_NAME)
+        self.before, self.after = playlist(*BEFORE), playlist(*AFTER)
+        kept = ("id", "name", "number", "cmd", "_provider")  # what that QiTV kept of them
+        self.charlie = {key: self.before["charlie"][key] for key in kept}  # the third then
+        self.bravo = {key: self.after["bravo"][key] for key in kept}  # the third later
+        news = {"id": 3, "name": "News", "cmd": "http://p.test/live/u/p/3.ts", "_provider": "P"}
+        items = [
+            {"id": "a", "kind": rs.SERIES, "provider": "List", "channel": self.charlie},
+            {"id": "b", "kind": rs.SERIES, "provider": "List", "channel": self.bravo},
+            {"id": "c", "kind": rs.SERIES, "provider": "P", "channel": news},
+        ]
+        for item in items:
+            item["title"] = "Show"
+        rs.write_now(self.path, {"version": 1, "items": items, "done": [], "outcomes": []})
+        self.schedule = rs.Schedule(self.path, write=rs.write_now, clock=lambda: T0.timestamp())
+
+    def kept(self, schedule=None):
+        return {item["id"]: item["channel"] for item in (schedule or self.schedule).items()}
+
+    def test_a_copy_is_told_from_the_lists_channels_by_its_address(self):
+        self.assertTrue(rs.same_channel(self.charlie, self.after["charlie"]))
+        self.assertFalse(rs.same_channel(self.charlie, self.after["bravo"]))
+
+    def test_its_series_is_found_for_its_channel_in_the_changed_list(self):
+        found = self.schedule.scheduled_item(self.after["charlie"], programme("Show", 30))
+        self.assertEqual(found["id"], "a")
+
+    def test_two_copies_are_compared_by_their_ids_until_their_list_is_seen(self):
+        self.assertTrue(rs.same_channel(self.charlie, self.bravo))  # as that QiTV did
+
+    def test_two_copies_are_two_channels_once_their_list_was_seen(self):
+        self.schedule.is_scheduled(self.after["delta"], programme("Show", 30))
+        kept = self.kept()
+        self.assertFalse(rs.same_channel(kept["a"], kept["b"]))
+
+    def test_what_the_list_told_is_in_the_file(self):
+        self.schedule.is_scheduled(self.after["delta"], programme("Show", 30))
+        reread = rs.Schedule(self.path, write=rs.write_now, clock=lambda: T0.timestamp())
+        kept = self.kept(reread)
+        self.assertTrue(id_is_place(kept["a"]) and id_is_place(kept["b"]))
+
+    def test_another_providers_copies_are_left_as_they_are(self):
+        self.schedule.is_scheduled(self.after["delta"], programme("Show", 30))
+        self.assertNotIn("group", self.kept()["c"])
+
+    def test_a_list_seen_again_writes_nothing_more(self):
+        writes = []
+        schedule = rs.Schedule(
+            self.path, write=lambda path, data: writes.append(data), clock=lambda: T0.timestamp()
+        )
+        for _ in range(3):
+            schedule.is_scheduled(self.after["delta"], programme("Show", 30))
+        self.assertEqual(len(writes), 1)
 
 
 if __name__ == "__main__":

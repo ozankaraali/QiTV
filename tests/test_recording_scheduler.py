@@ -21,6 +21,7 @@ from services.connection_budget import ConnectionBudget
 from services.epg_view import Programme
 from services.live.recorder import ENDED, LIMIT
 from services.recordings_index import RecordingsIndex
+from tests.test_parental import AFTER, BEFORE, playlist
 from ui.recording_scheduler import RecordingScheduler
 
 app = QApplication.instance() or QApplication([])
@@ -443,6 +444,19 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(outcomes, {"Quiz": (rs.RECORDED, path), "Evening": (rs.RECORDED, path)})
         self.assertEqual(self.schedule.title_of(path), "Evening")
         self.assertEqual(self.schedule.items(), [])
+
+    def test_a_programme_on_the_channel_at_a_recordings_old_place_has_a_stream_of_its_own(self):
+        # A playlist's ids are places in its list: "charlie" was its third channel when its
+        # evening was scheduled, "bravo" is since the provider added a line. Bravo's quiz was
+        # taken for a programme within charlie's evening and kept in charlie's file.
+        self.catalogs.max = 2
+        self.schedule.add_once(playlist(*BEFORE)["charlie"], programme("Evening", 30, 120))
+        self.schedule.add_once(playlist(*AFTER)["bravo"], programme("Quiz", 60, 30))
+        self.scheduler.tick()
+        self.catalogs.linkReady.emit(1, "http://list.test/charlie.ts")
+        self.engine.sessionReady.emit(self.engine.opened[0][0])
+        self.at(59, 30)
+        self.assertEqual([name for name, _section in self.catalogs.asked], ["charlie", "bravo"])
 
     def test_a_longer_one_at_the_same_start_records_and_holds_the_shorter(self):
         # The guide's half hour and a two-hour timer at the same minute: the timer records,
