@@ -417,7 +417,7 @@ class ParentalRows(QObject):
                 self._refuse(WRONG_TEXT, CURRENT)
                 return
             pin = values.get(NEW, "")
-            if len(pin) < MIN_DIGITS or not pin.isdigit():
+            if len(pin) < MIN_DIGITS or not pin.isdecimal():
                 self._refuse(SHORT_TEXT, NEW, AGAIN)
                 return
             if values.get(AGAIN, "") != pin:

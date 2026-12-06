@@ -227,11 +227,11 @@ def normalize_seasons(series_name: str, items: list[dict]) -> list[dict]:
             number_str = None
             # Prefer explicit id/season_number if numeric
             sid = str(item.get("id", ""))
-            if sid.isdigit():
+            if sid.isdecimal():
                 number_str = str(int(sid))
             else:
                 s_num = str(item.get("season_number", ""))
-                if s_num.isdigit():
+                if s_num.isdecimal():
                     number_str = str(int(s_num))
             # Fallback: first integer found in the name (e.g., "Season 1", "1. Sezon", "S02")
             if not number_str:
@@ -282,7 +282,7 @@ def format_xtream_episodes(season, stream_base, stream_ext, username, password) 
             val = ep.get(key)
             if val is not None:
                 s = str(val)
-                if s.isdigit():
+                if s.isdecimal():
                     number_str = str(int(s))
                     break
         if not number_str:
@@ -297,7 +297,7 @@ def format_xtream_episodes(season, stream_base, stream_ext, username, password) 
                 number_str = str(val)
         if not number_str and episode_id is not None:
             s = str(episode_id)
-            if s.isdigit():
+            if s.isdecimal():
                 number_str = str(int(s))
         if not number_str:
             number_str = str(idx)

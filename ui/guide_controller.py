@@ -141,7 +141,7 @@ class GuideController(QObject):
     # ---- channel numbers ----------------------------------------------------------------------
 
     def _digit(self, digit: str) -> None:
-        if not digit.isdigit() or len(self._digits) >= MAX_DIGITS:
+        if not digit.isdecimal() or len(self._digits) >= MAX_DIGITS:
             return
         self._digits += digit
         self._digit_timer.start()

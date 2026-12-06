@@ -124,8 +124,8 @@ def stb_command_has_number(cmd: str) -> bool:
         return False
     if parts is None:
         return False
-    named = any(name == "stream" and any(c.isdigit() for c in value) for name, value in query)
-    return named or any(c.isdigit() for c in parts.path)
+    named = any(name == "stream" and any(c.isdecimal() for c in value) for name, value in query)
+    return named or any(c.isdecimal() for c in parts.path)
 
 
 def stb_command_link(cmd: str, portal: str) -> str:
@@ -497,7 +497,7 @@ def xtream_https_bases(base: str, server_info: Any) -> List[str]:
     host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
     info = server_info if isinstance(server_info, dict) else {}
     advertised = str(info.get("https_port") or "").strip()
-    ports = [advertised] if advertised.isdigit() and advertised != "0" else []
+    ports = [advertised] if advertised.isdecimal() and advertised != "0" else []
     ports.append("" if parts.port in (None, 80) else str(parts.port))
     bases: List[str] = []
     for port in ports:

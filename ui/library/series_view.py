@@ -105,13 +105,13 @@ def _minutes(value) -> int | None:
     if isinstance(value, (int, float)):
         return int(value)
     text = str(value).strip()
-    if text.isdigit():
+    if text.isdecimal():
         return int(text)
     match = re.fullmatch(r"(\d+)\s*(?:min|m)", text, re.IGNORECASE)
     if match:
         return int(match.group(1))
     parts = text.split(":")
-    if 2 <= len(parts) <= 3 and all(part.strip().isdigit() for part in parts):
+    if 2 <= len(parts) <= 3 and all(part.strip().isdecimal() for part in parts):
         nums = [int(part) for part in parts]
         if len(nums) == 2:
             return nums[0]  # MM:SS
@@ -128,7 +128,7 @@ def episode_duration(episode: dict) -> str:
     minutes: int | None = None
     for source in sources:
         secs = source.get("duration_secs")
-        if secs not in (None, "") and str(secs).isdigit() and int(secs):
+        if secs not in (None, "") and str(secs).isdecimal() and int(secs):
             minutes = round(int(secs) / 60)
         else:
             minutes = _minutes(source.get("duration"))

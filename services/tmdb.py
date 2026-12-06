@@ -235,7 +235,7 @@ def _names(result: dict) -> list[str]:
 
 def _year_of(result: dict) -> Optional[int]:
     date = str(result.get("release_date") or result.get("first_air_date") or "")
-    return int(date[:4]) if date[:4].isdigit() else None
+    return int(date[:4]) if date[:4].isdecimal() else None
 
 
 def _fits(result: dict, year: int) -> bool:

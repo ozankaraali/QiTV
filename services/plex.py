@@ -623,7 +623,7 @@ def image_url(base: str, path: Any, token: str) -> str:
 def _tmdb(raw: dict) -> str:
     for guid in raw.get("Guid") or []:
         value = str(guid.get("id") or "") if isinstance(guid, dict) else ""
-        if value.startswith("tmdb://") and value[7:].isdigit():
+        if value.startswith("tmdb://") and value[7:].isdecimal():
             return value[7:]
     return ""
 
@@ -840,7 +840,7 @@ def parse_stream_url(url: str, bases: Any) -> Optional[ms.StreamRef]:
         item_id = session.split("-", 1)[0]
         # /library/parts/<part>/…, or /video/:/transcode/universal/session/<session>/…
         at = 5 if converted else 2
-        if len(segments) <= at or not segments[at] or not item_id.isdigit():
+        if len(segments) <= at or not segments[at] or not item_id.isdecimal():
             return None
         return ms.StreamRef(
             base=base,

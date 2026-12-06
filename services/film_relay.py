@@ -277,7 +277,7 @@ class _Body:
         self._chunked = "chunked" in head.headers.get("transfer-encoding", "").lower()
         length = head.headers.get("content-length", "")
         self._left: Optional[int] = None
-        if not self._chunked and length.strip().isdigit():
+        if not self._chunked and length.strip().isdecimal():
             self._left = int(length)
         self._chunk = 0
         self.finished = False
@@ -341,9 +341,9 @@ def _content_range(value: str) -> tuple[Optional[int], Optional[int], Optional[i
     if not value.startswith("bytes"):
         return None, None, None
     span, _, total = value[5:].strip().partition("/")
-    size = int(total) if total.strip().isdigit() else None
+    size = int(total) if total.strip().isdecimal() else None
     first, _, last = span.partition("-")
-    if first.strip().isdigit() and last.strip().isdigit():
+    if first.strip().isdecimal() and last.strip().isdecimal():
         return int(first), int(last) + 1, size
     return None, None, size
 
@@ -896,7 +896,7 @@ class FilmRelay:
                 raise _Retry("the provider answered another range")
         else:  # the whole file: from the start only, and the first time with ranges said
             length = head.headers.get("content-length", "")
-            size = int(length) if length.strip().isdigit() else None
+            size = int(length) if length.strip().isdecimal() else None
             ranges = "bytes" in head.headers.get("accept-ranges", "").lower()
             if start > 0 or (first and not ranges):
                 if first:

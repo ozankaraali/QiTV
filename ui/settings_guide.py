@@ -489,7 +489,7 @@ class GuideRows(QObject):
             self._import()
         elif key == EXPORT:
             self._export()
-        elif key.startswith(MAP_PREFIX) and key[len(MAP_PREFIX) :].isdigit():
+        elif key.startswith(MAP_PREFIX) and key[len(MAP_PREFIX) :].isdecimal():
             self._open_mapping(int(key[len(MAP_PREFIX) :]))
 
     # ---- the guide file ---------------------------------------------------------------------

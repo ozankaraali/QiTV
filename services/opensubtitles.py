@@ -361,7 +361,7 @@ def _words(text: str) -> list[str]:
     """A title's words, without case or accents ("Süper" → "super", "İstanbul" → "istanbul")."""
     folded = unicodedata.normalize("NFKD", str(text).replace("ı", "i").replace("İ", "I"))
     folded = "".join(c for c in folded if not unicodedata.combining(c)).casefold()
-    return [w for w in re.findall(r"[^\W_]+", folded) if len(w) > 1 or w.isdigit()]
+    return [w for w in re.findall(r"[^\W_]+", folded) if len(w) > 1 or w.isdecimal()]
 
 
 def _key_words(text: str) -> set[str]:

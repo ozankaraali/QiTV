@@ -54,7 +54,7 @@ def translate_times(value: object) -> dict[str, float]:
         return {}
     kept: dict[str, float] = {}
     for threads, seconds in value.items():
-        if not isinstance(threads, str) or not threads.isdigit() or not 1 <= int(threads) <= 64:
+        if not isinstance(threads, str) or not threads.isdecimal() or not 1 <= int(threads) <= 64:
             continue
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             continue

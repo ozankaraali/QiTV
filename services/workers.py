@@ -381,7 +381,7 @@ def _xtream_item(
         # When the panel added it (a series: last changed), a unix time: the Library's New
         # shelf and its "Recently added" order, as STB portals' titles have them (2.8).
         added = str(stream.get("added" if content_type == "vod" else "last_modified") or "")
-        if added.strip().isdigit() and int(added) > 0:
+        if added.strip().isdecimal() and int(added) > 0:
             item["added"] = added.strip()
     return item
 
@@ -393,7 +393,7 @@ def _tmdb_of(info: Any) -> str:
         return ""
     for key in ("tmdb", "tmdb_id"):
         value = str(info.get(key) or "").strip()
-        if value.isdigit() and int(value) > 0:
+        if value.isdecimal() and int(value) > 0:
             return value
     return ""
 
@@ -480,7 +480,7 @@ class XtreamLoaderWorker(QObject):
             # Sort channels within each category
             for cat_id in sorted_channels:
                 sorted_channels[cat_id].sort(
-                    key=lambda x: int(items[x]["number"]) if items[x]["number"].isdigit() else 0
+                    key=lambda x: int(items[x]["number"]) if items[x]["number"].isdecimal() else 0
                 )
 
             # Add "None" category if there are uncategorized items
@@ -588,7 +588,7 @@ class XtreamSeriesInfoWorker(QObject):
             series_ids = {"series_tmdb": series_tmdb} if series_tmdb else {}
             if episodes_dict:
                 for season_num in sorted(
-                    episodes_dict.keys(), key=lambda x: int(x) if x.isdigit() else 0
+                    episodes_dict.keys(), key=lambda x: int(x) if x.isdecimal() else 0
                 ):
                     season_episodes = episodes_dict.get(season_num, [])
                     if not isinstance(season_episodes, list):

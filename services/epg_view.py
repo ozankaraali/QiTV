@@ -119,7 +119,7 @@ def _recording(raw: dict, start: datetime, stop: datetime) -> Optional[Recording
     """An STB guide entry's archive entry: its `id` (digits: the portal's archive link names
     the programme by it) and `mark_archive`; None without an id."""
     ident = str(raw.get("id") if raw.get("id") is not None else "").strip()
-    if not (ident.isascii() and ident.isdigit()):
+    if not (ident.isascii() and ident.isdecimal()):
         return None
     return Recording(ident, start, stop, _mark(raw.get("mark_archive")))
 

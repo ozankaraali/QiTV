@@ -665,7 +665,7 @@ class LibraryController(QObject):
         key = entry.key
         found: Optional[tuple] = None
         kind, _, value = key.partition(":")
-        if kind == "found" and value.isdigit() and int(value) < len(self._found):
+        if kind == "found" and value.isdecimal() and int(value) < len(self._found):
             found = self._found[int(value)]
 
         def act() -> None:

@@ -414,7 +414,7 @@ def title_item(raw: dict, base: str, library_id: str) -> dict:
     if ticks > 0:
         item["duration_secs"] = ticks // (TICKS_PER_MS * 1000)
     tmdb = str((raw.get("ProviderIds") or {}).get("Tmdb") or "")
-    if tmdb.isdigit():
+    if tmdb.isdecimal():
         item["tmdb"] = tmdb
     added = _unix(raw.get("DateCreated"))
     if added:

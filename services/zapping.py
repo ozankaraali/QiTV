@@ -391,7 +391,7 @@ class ZapController(QObject):
             self._request(channel)
 
     def digit(self, d: str) -> None:
-        if not d.isdigit() or len(self._digits) >= self._max_digits:
+        if not d.isdecimal() or len(self._digits) >= self._max_digits:
             return
         self._digits += d
         self.digitsChanged.emit(self._digits)
