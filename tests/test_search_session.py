@@ -261,5 +261,12 @@ class SearchSessionTests(unittest.TestCase):
         return [item["name"] for _title, items in session.sections() for item in items]
 
 
+class PauseTests(unittest.TestCase):
+    def test_the_pause_before_a_search_is_no_longer_than_the_search(self):
+        # 2026-12-06, measured: a second search took about 100 ms after a pause of 250 ms.
+        # One worker runs at a time and only the latest text runs.
+        self.assertLessEqual(DEBOUNCE_MS, 100)
+
+
 if __name__ == "__main__":
     unittest.main()

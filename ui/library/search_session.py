@@ -29,7 +29,9 @@ from ui.library.poster_grid import poster_url
 
 logger = logging.getLogger(__name__)
 
-DEBOUNCE_MS = 250
+# The pause before a query's search (2026-12-06: it was 250 ms before a search of about
+# 100 ms; one runs at a time, and only the latest query runs).
+DEBOUNCE_MS = 100
 # A snapshot no search used for this long goes (every provider's titles: 400,000, tens of MB).
 IDLE_DROP_MS = 5 * 60 * 1000
 # What the grid shows instead of hits: shown with translate().

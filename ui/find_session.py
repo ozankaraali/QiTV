@@ -33,7 +33,10 @@ from services.provider_ids import with_provider
 
 logger = logging.getLogger(__name__)
 
-DEBOUNCE_MS = 150
+# The pause before a text's find. One worker runs at a time and only the latest text runs,
+# so a short one starts no pile of finds (2026-12-06: it was 150 ms before a find of 25-37 ms
+# over 214,000 channels).
+DEBOUNCE_MS = 50
 IDLE_DROP_MS = 5 * 60 * 1000  # an ended find's index (200,000 channels: ~100 MB) goes then
 
 

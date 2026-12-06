@@ -462,5 +462,13 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(session.searching)
 
 
+class PauseTests(unittest.TestCase):
+    def test_the_pause_before_a_find_is_no_longer_than_the_find(self):
+        # 2026-12-06, measured: a find over 214,000 channels takes 25-37 ms, and the pause
+        # before it was 150 ms, most of what each letter waited for. One worker runs at a
+        # time and only the latest text runs, so a short pause starts no pile of finds.
+        self.assertLessEqual(DEBOUNCE_MS, 50)
+
+
 if __name__ == "__main__":
     unittest.main()
