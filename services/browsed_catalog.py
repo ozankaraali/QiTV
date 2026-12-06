@@ -570,7 +570,8 @@ class BrowsedCatalog(QObject):
             return found
         if guard.hides_group(section, *self._group_of(group_id)):
             return []
-        return guard.visible(section, found)  # 2.8: without the channels hidden while locked
+        # 2.8: without the channels hidden while locked (`listed`: the providers' own lists)
+        return guard.visible(section, found, listed=True)
 
     def _parental(self) -> Optional[Parental]:
         """The window's parental controls (2.8; None: none)."""

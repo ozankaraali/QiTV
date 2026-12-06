@@ -8,8 +8,10 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtWidgets import QApplication
 
 from services.catalog import ALL_GROUP_ID, Group
-from services.m3u import decode_playlist, parse_m3u, split_cached_groups
+from services.m3u import decode_playlist, parse_m3u, parse_stations, split_cached_groups
 from services.navigation import FAVORITES_GROUP, NavModel
+from services.provider_ids import id_is_place, with_provider
+from services.workers import _xtream_item
 from services.zapping import ZapContext
 from tests.test_catalog_service import make_service
 
@@ -19,6 +21,50 @@ ENTRY = [
     "#EXTVLCOPT:http-user-agent=UA/1",
     "http://stream.test/1.ts",
 ]
+
+
+class ListPlaceTests(unittest.TestCase):
+    """A playlist's channel is told from an API's by what it carries (`id_is_place`): its id is
+    only its place in the list, which moves when the provider adds a line above it."""
+
+    def test_a_playlists_channel_has_its_place_for_an_id(self):
+        (item,) = parse_m3u("\n".join(ENTRY), categorize=True)["contents"]
+        self.assertTrue(id_is_place(item))
+
+    def test_one_without_a_group_title_too(self):
+        (item,) = parse_m3u("#EXTM3U\n#EXTINF:-1,Channel One\nhttp://stream.test/1.ts\n")
+        self.assertTrue(id_is_place(item))
+
+    def test_one_that_is_only_a_link_too(self):
+        (item,) = parse_m3u("#EXTM3U\nhttp://stream.test/1.ts\n")
+        self.assertTrue(id_is_place(item))
+
+    def test_it_says_so_as_the_cache_and_the_history_keep_it(self):  # stamped, through JSON
+        (item,) = parse_m3u("\n".join(ENTRY), categorize=True)["contents"]
+        kept = json.loads(json.dumps(with_provider(item, "List")))
+        self.assertTrue(id_is_place(kept))
+
+    def test_an_apis_channel_has_its_providers_own_number(self):
+        stream = {"stream_id": 7, "name": "News", "category_id": "3"}
+        item = _xtream_item(
+            stream, "itv", lambda i, ext: f"http://p.test/live/u/p/{i}.{ext}", "ts", 1
+        )
+        self.assertEqual(item["id"], 7)  # a whole number too
+        self.assertFalse(id_is_place(item))
+
+    def test_a_portals_channel_has_the_portals_own_number(self):
+        item = {"id": "12", "name": "News", "number": "3", "tv_genre_id": "5", "cmd": "ffmpeg x"}
+        self.assertFalse(id_is_place(item))
+
+    def test_a_radio_directorys_station_has_the_directorys_id(self):
+        station = {"stationuuid": "0c2f", "name": "One FM", "url_resolved": "http://s.test/1"}
+        (item,) = parse_stations([station])["contents"]
+        self.assertFalse(id_is_place(item))
+
+    def test_a_station_the_directory_gave_no_id_has_its_place(self):
+        station = {"stationuuid": "", "name": "One FM", "url_resolved": "http://s.test/1"}
+        (item,) = parse_stations([station])["contents"]
+        self.assertTrue(id_is_place(item))
 
 
 class ParseM3uLineEndingTests(unittest.TestCase):

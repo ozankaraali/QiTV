@@ -7,7 +7,7 @@ the right one.
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Any, Iterable, Mapping
 
 from services.i18n import N_, translate
 
@@ -27,6 +27,19 @@ _GROUP_SEPARATOR = "\x1f"
 def provider_of(item: dict) -> str:
     """The provider an item came from; "" when it is not stamped."""
     return str(item.get(PROVIDER_KEY) or "")
+
+
+def id_is_place(item: Mapping[str, Any]) -> bool:
+    """Whether `item`'s id is only its place in a playlist, not its provider's own number for
+    it: the playlist reader counts the channels as it reads them (services.m3u), so the id is
+    another channel's once the provider adds or removes a line above it. Such an item carries
+    its `group` (the reader's field, None without a group title; a provider's API gives none:
+    theirs are `tv_genre_id` and `category_id`) and a whole number for an id (a radio
+    directory's station has the directory's own id, a text). What is kept across loads of the
+    list (a hidden channel, a scheduled recording, the history) tells such a channel by its
+    address."""
+    key = item.get("id")
+    return "group" in item and isinstance(key, int) and not isinstance(key, bool)
 
 
 def provider_title(name: str) -> str:

@@ -217,6 +217,33 @@ class BrowsedCatalogTests(unittest.TestCase):
         guard.lock()
         self.assertEqual(len(mixed.items("live", "Demo TV\x1fSports") or []), 0)
 
+    def test_a_list_read_while_locked_gives_an_older_builds_playlist_rule_its_address(self):
+        # An older QiTV hid a playlist's channel by its place in the list alone; the list as
+        # it is now tells which channel that is (Parental.visible, `listed`).
+        from services.parental import Parental
+
+        class Kept:
+            parental = None
+
+            def save_config(self):
+                pass
+
+        kept = Kept()
+        Parental(kept).set_pin("1234")
+        rule = {"key": "item\x1flive\x1fDemo TV\x1f3", "kind": "item", "section": "live"}
+        rule.update(provider="Demo TV", title="Demo 2")
+        kept.parental = dict(kept.parental, hidden=[rule])
+        guard = Parental(kept)
+        guard.unlock("1234")
+        self.catalogs.parental = guard
+        view = self.view("Demo TV")
+        view.select_provider()
+        for channel in view.items("live", ALL_GROUP_ID):
+            channel["group"] = "News"  # as the playlist reader makes its channels
+        guard.lock()
+        self.assertNotIn("Demo 2", [channel["name"] for channel in view.items("live", "News")])
+        self.assertEqual(kept.parental["hidden"], [{**rule, "cmd": "http://127.0.0.1:9/live/3.ts"}])
+
     def test_a_library_on_a_provider_not_set_up_yet_lists_its_sections_and_sets_it_up(self):
         # The TV page on one provider, the Library on another not set up since QiTV started:
         # its Movies said it "has no movies" (its type is read in its setup) and never set up.

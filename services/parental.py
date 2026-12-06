@@ -9,6 +9,13 @@ the Recent list or Continue, locked or not.
 The config keeps {"version": 1, "salt", "pin" (PBKDF2-SHA256 of the PIN), "hidden": [{"key",
 "kind", "section", "provider", "title"}]}; older builds ignore the key. The PIN itself is never
 stored or logged.
+
+A playlist's channel has no id of its provider's: its id, and so its key, is its place in the
+list, another channel's once the provider adds a line above it. Its rule keeps its address too
+("cmd", optional) and hides by that, or by the place and the name together (a list whose links
+all changed: a new account in them). An older build reads the key alone and hides by the place
+as it always did; the rules it wrote have no address and hide by the place here too, until their
+provider's list is read and gives them one (`Parental.visible`).
 """
 
 from __future__ import annotations
@@ -19,10 +26,10 @@ import logging
 import os
 import re
 import time
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
 from services.navigation import item_key
-from services.provider_ids import provider_of
+from services.provider_ids import id_is_place, provider_of
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +58,37 @@ def channel_key(section: str, item: dict) -> str:
     return SEP.join(("item", section, provider_of(item) or "", item_key(item)))
 
 
+def _address(item: dict) -> str:
+    """The address a playlist's channel is known by ("" for anything else, and for one without
+    an address): its id, and so its `channel_key`, is only its place in the list
+    (`provider_ids.id_is_place`)."""
+    return str(item.get("cmd") or "").strip() if id_is_place(item) else ""
+
+
+def _line_key(section: str, provider: str, address: str) -> str:
+    return SEP.join(("line", section, provider, address))
+
+
+def _rule_line(rule: Any) -> Optional[str]:
+    """The `_line_key` of a rule that hides a playlist's channel (it keeps the channel's
+    address, "cmd"); None for any other rule."""
+    if not isinstance(rule, dict) or rule.get("kind") != "item":
+        return None
+    key, address = rule.get("key"), rule.get("cmd")
+    if not isinstance(key, str) or not isinstance(address, str) or not address:
+        return None
+    parts = key.split(SEP, 3)
+    return _line_key(parts[1], parts[2], address) if len(parts) == 4 else None
+
+
+def _placeless(key: str, address: str) -> str:
+    """`key`, a hidden playlist channel's, without its place (another channel of the list has
+    that place now and is hidden under it): one of its own for its address, and no channel's
+    `channel_key`, so an older build, which hides by the key alone, hides nothing by it."""
+    digest = hashlib.sha256(address.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    return SEP.join((*key.split(SEP, 3)[:3], f"line:{digest}"))
+
+
 def _hash(pin: str, salt: bytes) -> str:
     return hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, ROUNDS).hex()
 
@@ -73,7 +111,9 @@ class Parental:
         self._unlocked_until_wall = 0.0  # by `wall`: the same moment as a time of day
         self.version = 0  # changes whenever what is hidden now changes (lists rebuild)
         self._groups: set[str] = set()
-        self._items: set[str] = set()
+        self._items: set[str] = set()  # what is hidden alone, by its `channel_key` ...
+        self._lines: set[str] = set()  # ... a playlist's channels by their `_line_key` ...
+        self._places: dict[str, set[str]] = {}  # ... and their names, by their `channel_key`
         self._adult = False
         self._adult_seen: dict[tuple[str, str, str], bool] = {}
         # (section, provider, group id) -> the group's name, where the providers' lists are
@@ -98,7 +138,16 @@ class Parental:
             if isinstance(h, dict) and isinstance(h.get("key"), str)
         ]
         self._groups = {h["key"] for h in rules if h.get("kind") == "group"}
-        self._items = {h["key"] for h in rules if h.get("kind") == "item"}
+        self._items, self._lines, self._places = set(), set(), {}
+        for h in rules:
+            if h.get("kind") != "item":
+                continue
+            line = _rule_line(h)
+            if line is None:
+                self._items.add(h["key"])
+            else:
+                self._lines.add(line)
+                self._places.setdefault(h["key"], set()).add(str(h.get("title") or ""))
         self._adult = self._data().get("adult") is True
         self._adult_seen.clear()
 
@@ -174,7 +223,8 @@ class Parental:
         return self._hides_anything() and self.locked()
 
     def _hides_anything(self) -> bool:
-        return bool(self._groups or self._items or self._adult) and self.has_pin()
+        hidden = self._groups or self._items or self._lines or self._adult
+        return bool(hidden) and self.has_pin()
 
     def state_version(self) -> int:
         """`version`, plus the lock running out by itself (lists rebuild then too)."""
@@ -189,7 +239,20 @@ class Parental:
         if not self.has_pin():
             return False
         data = dict(self._data())
-        hidden = [h for h in data.get("hidden") or [] if h.get("key") != entry["key"]]
+        line = _rule_line(entry)
+        hidden = []
+        for h in data.get("hidden") or []:
+            theirs = _rule_line(h)
+            if line is None or theirs is None:
+                if h.get("key") == entry["key"]:
+                    continue  # the rule it replaces
+            elif theirs == line:
+                continue  # the same playlist channel, hidden when it had another place
+            elif h["key"] == entry["key"]:
+                # Another channel, hidden when it had this place: both stay hidden, each
+                # under a key of its own (Settings lists and shows them again by their keys).
+                h = {**h, "key": _placeless(h["key"], h["cmd"])}
+            hidden.append(h)
         data["hidden"] = hidden + [entry]
         self._save(data)
         return True
@@ -202,7 +265,13 @@ class Parental:
     def hide_item(self, section: str, item: dict) -> bool:
         entry = {"key": channel_key(section, item), "kind": "item", "section": section}
         entry["provider"] = provider_of(item) or ""
-        return self._add({**entry, "title": str(item.get("name") or "")})
+        entry["title"] = str(item.get("name") or "")
+        address = _address(item)
+        if address:
+            # A playlist's channel: hidden by its address. Its key is its place in the list:
+            # what an older build hides by, and all it reads.
+            entry["cmd"] = address
+        return self._add(entry)
 
     def show_again(self, key: str) -> bool:
         """`key` shows again; only while unlocked (with the PIN), so it can't be undone
@@ -298,11 +367,15 @@ class Parental:
             return False
         return self._protector(section)(item)
 
-    def _protector(self, section: str) -> Callable[[dict], bool]:
+    def _protector(
+        self, section: str, found: Optional[dict[str, str]] = None
+    ) -> Callable[[dict], bool]:
         """`protects` for many items of `section` (2.8.2: All providers froze 22 s over a
         million channels): the rules are read once, each group's answer once, and a channel's
-        own key only when channels are hidden one by one."""
-        alone = bool(self._items)
+        own key only when channels are hidden one by one. `found` takes, for `visible`, the
+        rules without an address that hid a playlist's channel: key -> that channel's address."""
+        alone = bool(self._items or self._lines)
+        items, lines, places = self._items, self._lines, self._places
         groups: dict[tuple[str, str], bool] = {}
 
         def group_hidden(provider: str, group: str) -> bool:
@@ -315,9 +388,23 @@ class Parental:
             return answer
 
         def hidden(item: dict) -> bool:
-            if alone and channel_key(section, item) in self._items:
-                return True
             provider = provider_of(item) or ""
+            if alone:
+                key = SEP.join(("item", section, provider, item_key(item)))  # its channel_key
+                if key in items:
+                    if found is not None and key not in found and (address := _address(item)):
+                        found[key] = address
+                    return True
+                # A playlist's channel: by its address, or by its place and its name.
+                if (
+                    lines
+                    and (address := _address(item))
+                    and (
+                        _line_key(section, provider, address) in lines
+                        or str(item.get("name") or "") in places.get(key, ())
+                    )
+                ):
+                    return True
             for field in ("tv_genre_id", "category_id"):
                 group = item.get(field)
                 if group not in (None, "") and group_hidden(provider, str(group)):
@@ -348,13 +435,37 @@ class Parental:
             if isinstance(h, dict)
         )
 
-    def visible(self, section: str, items: Iterable[dict]) -> list[dict]:
-        """`items` without what is hidden now (the list as it is when nothing is)."""
+    def visible(self, section: str, items: Iterable[dict], *, listed: bool = False) -> list[dict]:
+        """`items` without what is hidden now (the list as it is when nothing is). `listed`:
+        they are a provider's list as it is now, not copies kept elsewhere (the history's,
+        whose places may be other channels' by now): a rule without an address that hides a
+        playlist's channel in it keeps that channel's address from now on (`_carry_over`)."""
         items = list(items)
         if not self.active():
             return items
-        hidden = self._protector(section)
-        return [item for item in items if not hidden(item)]
+        found: Optional[dict[str, str]] = {} if listed and self._items else None
+        hidden = self._protector(section, found)
+        shown = [item for item in items if not hidden(item)]
+        if found:
+            self._carry_over(found)
+        return shown
+
+    def _carry_over(self, found: Mapping[str, str]) -> None:
+        """A rule an older build wrote for a playlist's channel knows it by its place alone.
+        `found`: such rules' keys -> the address of the channel each hides in its provider's
+        list as it is now. They keep it: that channel stays the hidden one when the list
+        changes. (A rule whose list changed before this hides the channel that has its place
+        now, as it did in the older build; the one it was made for is not known.)"""
+
+        def carried(rule: Any) -> Any:
+            key = rule.get("key") if isinstance(rule, dict) else None
+            if not isinstance(key, str) or key not in found or rule.get("kind") != "item":
+                return rule
+            return rule if _rule_line(rule) is not None else {**rule, "cmd": found[key]}
+
+        data = dict(self._data())
+        data["hidden"] = [carried(rule) for rule in data.get("hidden") or []]
+        self._save(data)
 
 
 def _renamed_rule(rule: Any, renames: Any) -> Any:
