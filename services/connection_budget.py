@@ -19,7 +19,9 @@ Design notes:
 * Grant order across purposes is FIFO by each purpose's newest request (a
   replacing request moves behind the others). Each waiter keeps the ``limit``
   it was requested with (a snapshot); the head of the queue decides whether a
-  slot is free.
+  slot is free. When the head leaves the queue (cancelled, or replaced by its
+  purpose's newer request), the next one is the head: it takes the slot that is
+  free under its own limit at once.
 * PiP must never wait behind the main stream. A caller passes ``queue=False``;
   when no slot is free, ``request`` returns :data:`DENIED` and queues nothing.
 * A limit can be learned for the run (2.6: a provider that keeps only the newest stream
@@ -131,6 +133,7 @@ class ConnectionBudget(QObject):
         waiting = self._waiting.setdefault(provider_name, [])
         waiting[:] = [w for w in waiting if w.purpose != purpose]
         waiting.append(_Waiter(ticket, purpose, limit))
+        self._promote(provider_name)  # its purpose's older request may have been the head
         return ticket
 
     def hold(self, provider_name: str, *, purpose: str) -> int:
@@ -172,7 +175,8 @@ class ConnectionBudget(QObject):
                     return
 
     def cancel(self, ticket: int) -> None:
-        """Drop a queued request, or release a held one. ``DENIED`` is ignored."""
+        """Drop a queued request (those behind it move up: the new head takes a slot free
+        under its own limit), or release a held one. ``DENIED`` is ignored."""
         if ticket == DENIED:
             return
         for provider in list(self._waiting):
@@ -180,8 +184,7 @@ class ConnectionBudget(QObject):
             for w in waiting:
                 if w.ticket == ticket:
                     waiting.remove(w)
-                    if not waiting:
-                        del self._waiting[provider]
+                    self._promote(provider)  # it may have been the head: the next one's turn
                     return
         if ticket in self._active:
             self.release(ticket)

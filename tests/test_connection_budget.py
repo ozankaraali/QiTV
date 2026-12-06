@@ -1,4 +1,5 @@
 import os
+import random
 import unittest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -247,3 +248,82 @@ class LearnedLimitTests(unittest.TestCase):
         self.b.release(ticket)
         self.b.release(ticket)  # once
         self.assertEqual(released, ["Q", "P"])
+
+
+class WaitersTurnTests(unittest.TestCase):
+    """A waiter that leaves the queue (cancelled, or asked again) gives the head to the next
+    one, which takes the slot that is free under its own limit."""
+
+    def setUp(self):
+        self.b = ConnectionBudget()
+        self.b.request("P", 2, purpose="main")
+        self.small = self.b.request("P", 2, purpose="pip")
+        self.one = self.b.request("P", 1, purpose="t2")  # asked while P allowed one stream
+        self.two = self.b.request("P", 2, purpose="t3")  # behind it
+        self.b.release(self.small)  # one stream in use: none for `one`, which is the head
+        self.assertEqual(self.b.holders("P"), ["main"])
+
+    def test_cancelling_the_head_waiter_grants_the_next_one_its_free_slot(self):
+        self.b.cancel(self.one)
+        self.assertEqual(self.b.holders("P"), ["main", "t3"])
+
+    def test_releasing_the_head_waiters_ticket_grants_the_next_one_too(self):
+        self.b.release(self.one)  # still queued: dropped, as a cancel
+        self.assertEqual(self.b.holders("P"), ["main", "t3"])
+
+    def test_the_head_waiter_asked_again_goes_behind_the_next_one_which_is_granted(self):
+        again = self.b.request("P", 1, purpose="t2")
+        self.assertEqual(self.b.holders("P"), ["main", "t3"])
+        self.assertIsNone(self.b.entry(again))  # it waits on: two streams, its limit is one
+
+
+class WaitersModelTests(unittest.TestCase):
+    """Any sequence of asks, cancels and releases at one provider, with several limits in
+    play: the waiter at the head of the queue never waits while a slot is free under its own
+    limit (the head decides: those behind it wait their turn), and a waiter is never granted
+    a slot over its limit."""
+
+    PURPOSES = ("main", "pip", "t2", "t3")
+    LIMITS = (1, 2, 3)
+
+    def run_sequence(self, seed):
+        rng = random.Random(seed)
+        budget = ConnectionBudget()
+        queue = []  # the model: (ticket, purpose, limit) of those that wait, the head first
+        tickets = []  # every ticket ever given
+        steps = []
+        for _ in range(40):
+            roll = rng.random()
+            if roll < 0.5 or not tickets:
+                purpose, limit = rng.choice(self.PURPOSES), rng.choice(self.LIMITS)
+                wait = rng.random() < 0.8
+                steps.append(f"ask {purpose} limit {limit}{'' if wait else ' unqueued'}")
+                ticket = budget.request("P", limit, purpose=purpose, queue=wait)
+                if ticket == DENIED:
+                    continue
+                tickets.append(ticket)
+                if budget.entry(ticket) is None:  # it waits, in place of its purpose's older ask
+                    queue = [w for w in queue if w[1] != purpose] + [(ticket, purpose, limit)]
+            else:
+                ticket = rng.choice(tickets)
+                if roll < 0.75:
+                    steps.append(f"cancel {ticket}")
+                    budget.cancel(ticket)
+                else:
+                    steps.append(f"release {ticket}")
+                    budget.release(ticket)
+                queue = [w for w in queue if w[0] != ticket]
+            said = f"seed {seed}: {steps}"
+            held = len(budget.holders("P"))
+            granted = [w for w in queue if budget.entry(w[0]) is not None]  # in this step
+            self.assertEqual(granted, queue[: len(granted)], said)  # each in its turn
+            before = held - len(granted)
+            for place, (_ticket, _purpose, limit) in enumerate(granted, 1):
+                self.assertLessEqual(before + place, limit, said)
+            queue = queue[len(granted) :]
+            if queue:
+                self.assertGreaterEqual(held, queue[0][2], said)
+
+    def test_the_head_of_the_queue_never_waits_for_a_slot_that_is_free(self):
+        for seed in range(300):
+            self.run_sequence(seed)
