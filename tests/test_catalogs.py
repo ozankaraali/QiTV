@@ -1,9 +1,11 @@
+import gc
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+import weakref
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -503,6 +505,32 @@ class LinksDuringSetupTests(unittest.TestCase):
         self.assertEqual(self.side, [])
         self.assertEqual([rid for rid, _ in self.hub_failures], [1, 2])  # nothing more asked
         self.assertEqual(setups, ["Demo TV"])  # and no sign-in again
+
+
+class FreezeTests(unittest.TestCase):
+    def test_a_later_providers_list_is_frozen_too(self):
+        # 2026-12-06: frozen once, with the first provider; the others' lists (185,000 items)
+        # cost every full collection 124-153 ms on the GUI thread.
+        self.addCleanup(gc.unfreeze)
+        Catalogs._freeze_heap()  # the first provider's
+        before = gc.get_freeze_count()
+        later = [[number] for number in range(5000)]  # a second provider's list
+        Catalogs._freeze_heap()
+        self.assertGreaterEqual(gc.get_freeze_count() - before, len(later))
+
+    def test_garbage_is_collected_before_each_freeze(self):
+        self.addCleanup(gc.unfreeze)
+        Catalogs._freeze_heap()
+        marker = _Marker()
+        marker.me = marker  # a garbage cycle once its name goes
+        gone = weakref.ref(marker)
+        del marker
+        Catalogs._freeze_heap()
+        self.assertIsNone(gone())  # collected, not frozen for good
+
+
+class _Marker:
+    pass
 
 
 if __name__ == "__main__":

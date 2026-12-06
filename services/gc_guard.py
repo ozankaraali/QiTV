@@ -11,7 +11,7 @@ the multiview tests so under load (see ThreadCleanup for the same deadlock with 
 `GcGuard.start()` turns the automatic collector off and runs it from a timer on the GUI
 thread instead, by the collector's own thresholds: the youngest generation once its count
 passes threshold 0, an older one as its count passes its threshold, and a full collection at
-most every `FULL_EVERY` seconds (the catalog is frozen out of it, see Catalogs._freeze_heap).
+most every `FULL_EVERY` seconds (the catalogs are frozen out of it, see Catalogs._freeze_heap).
 No other thread runs the collector after that; nothing calls `gc.collect()` off the GUI thread.
 
 The trade-off: while the GUI thread is blocked, cycles made on worker threads wait for it. The

@@ -207,17 +207,16 @@ class Catalogs(QObject):
         self._failed.discard(name)
         self.ensure(name)
 
-    _frozen = False
-
-    @classmethod
-    def _freeze_heap(cls) -> None:
-        """Once, with the first provider loaded: the catalog (up to 57,000 channels a provider)
-        is not scanned by the collector again. Collected first, so that no garbage cycle is
-        frozen with it for good; freezing again would freeze whatever is pending each time."""
-        if not cls._frozen:
-            cls._frozen = True
-            gc.collect()
-            gc.freeze()
+    @staticmethod
+    def _freeze_heap() -> None:
+        """With each provider loaded (its first list, and a list loaded again): the catalog (up
+        to 57,000 channels a provider) is not scanned by the collector again. Collected first,
+        each time, so that no garbage cycle is frozen with it for good: that pass reads only
+        what came since the last freeze. (Until 2.16.3 once, with the first provider: the
+        others' lists, 185,000 items, cost every full collection 124-153 ms on the GUI
+        thread.)"""
+        gc.collect()
+        gc.freeze()
 
     def is_ready(self, name: str) -> bool:
         return name in self._ready

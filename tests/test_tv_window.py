@@ -1,3 +1,4 @@
+import gc
 import os
 from pathlib import Path
 import subprocess
@@ -10,6 +11,7 @@ from typing import Optional
 import unittest
 from unittest import mock
 from urllib.parse import urlsplit
+import weakref
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_LOGGING_RULES", "qt.qpa.*=false")
@@ -2210,6 +2212,11 @@ XTREAM = local_xtream.PROVIDER_NAME
 LIBRARY_WAIT_MS = 15000  # a provider setup and a section over the local HTTP fixture
 
 
+class _Held(dict):
+    """Put into a list to see, by a weak reference, when the list goes (a dict: it is saved
+    like the rest)."""
+
+
 def library_button(window):
     """The player controls' ‹ Library, when they lay it out (else None)."""
     return window.overlays.transport._layout().get("library")
@@ -2293,6 +2300,32 @@ class TwoProviderCase(WindowCase):
     def prepare_config(self):
         self.config.selected_provider_name = self.selected
 
+    def assert_a_reload_frees(self, section):
+        """The provider's `section`, loaded again, lets the list before go. 2026-12-06: the heap
+        is frozen with each provider's list (Catalogs._freeze_heap), and whatever is frozen is
+        never collected: nothing frozen may hold a list that was loaded again (a setup's
+        worker in a cycle would keep tens of MB each time)."""
+        self.addCleanup(gc.unfreeze)
+
+        def listed():
+            return self.tv_catalog().provider_manager.current_provider_content.get(section)
+
+        first = listed()
+        self.assertIsInstance(first, dict)
+        first["_held"] = _Held()  # lives as long as the list does
+        gone = weakref.ref(first["_held"])
+        self.window.controller.select_provider(force_refresh=True)  # its lists load again
+        self.assertTrue(
+            wait_until(lambda: listed() is not None and listed() is not first, LIBRARY_WAIT_MS)
+        )
+        first = None  # the test's own hold on it goes
+
+        def freed():
+            gc.collect()
+            return gone() is None
+
+        self.assertTrue(wait_until(freed, LIBRARY_WAIT_MS))
+
     def wait_ready(self, name):
         catalog = self.window.catalog
         self.assertTrue(
@@ -2338,6 +2371,11 @@ class TwoProviderCase(WindowCase):
 
 
 class LibraryWindowTests(TwoProviderCase):
+    def test_a_playlist_loaded_again_frees_the_channels_before(self):
+        self.show()
+        self.wait_ready(PROVIDER_NAME)
+        self.assert_a_reload_frees("itv")
+
     def test_view_movies_opens_the_library_and_the_channel_plays_on_in_a_corner(self):
         plays = self.play_spy()
         self.open_first_channel()
@@ -2519,6 +2557,13 @@ class XtreamLibraryTests(TwoProviderCase):
         elapse(300)
         self.assertEqual(plays, [current["cmd"]])  # once
         self.stop_corner_player()
+
+    def test_films_loaded_again_free_the_ones_before(self):
+        self.show()
+        self.wait_ready(XTREAM)
+        self.menu_actions()["Movies"].trigger()
+        self.wait_for_titles()
+        self.assert_a_reload_frees("vod")
 
     def test_the_library_button_returns_to_the_library_where_it_was(self):
         # 2.0.1: ‹ Library on the player controls does what Esc does after a movie.
