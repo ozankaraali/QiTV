@@ -176,6 +176,39 @@ class DirectSlotTests(unittest.TestCase):
         self.session.let_go()
         self.assertEqual((self.played, self.holders()), (["first", "second"], ["main"]))
 
+    def test_a_failed_direct_play_gives_its_slot_back_while_it_stays_shown(self):
+        # The player ended its own input with the failure: nothing is stopped for it.
+        self.tuner.open(self.play("movie"), direct=True)
+        self.tuner.let_go()
+        self.assertEqual(self.holders(), [])
+        self.assertEqual(self.session.stops, 0)
+        self.assertFalse(self.tuner.idle())  # the failed title is still the player's
+
+    def test_a_failed_direct_plays_slot_is_held_until_vlc_let_go(self):
+        self.tuner.open(self.play("movie"), direct=True)
+        self.session.holding = True  # the worker still ends the failed input
+        self.tuner.let_go()
+        self.tuner.let_go()  # (said twice: waited for once)
+        self.assertEqual(self.holders(), ["main"])  # the provider stream may still be open
+        self.assertTrue(self.tuner.releasing_from(PROVIDER))
+        self.session.let_go()
+        self.assertEqual(self.holders(), [])
+        self.assertFalse(self.tuner.releasing())
+
+    def test_a_failed_direct_play_opened_again_in_its_player_keeps_its_slot(self):
+        self.tuner.open(self.play("channel"), direct=True, provider=PROVIDER)
+        self.session.holding = True  # the worker still ends the failed input
+        self.tuner.let_go()
+        self.assertTrue(self.tuner.ensure_held(PROVIDER, 1))  # the same player opens it again
+        self.session.let_go()  # the failed input is gone: the new one plays in its slot
+        self.assertEqual(self.holders(), ["main"])
+
+    def test_what_opens_after_a_failed_direct_play_takes_a_slot_again(self):
+        self.tuner.open(self.play("movie"), direct=True)
+        self.tuner.let_go()
+        self.tuner.open(self.play("again"), direct=True)
+        self.assertEqual((self.played, self.holders()), (["movie", "again"], ["main"]))
+
     def test_a_direct_open_with_a_limit_plays_only_when_a_stream_is_spare(self):
         # A multiview tile: other players' streams count against the provider's limit.
         denied = []

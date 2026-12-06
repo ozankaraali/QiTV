@@ -22,7 +22,7 @@ from services import free_radio, media_server as ms, provider_api
 from services.browsed_catalog import BrowsedCatalog
 from services.catalog import PROVIDER_LOADING_MESSAGE, UNREACHABLE_MESSAGE
 from services.catalogs import Catalogs
-from services.connection_budget import ConnectionBudget
+from services.connection_budget import DENIED, ConnectionBudget
 from services.epg_view import Programme
 from services.live.live_session import CRAWLING, UNAVAILABLE
 from services.live.source import STREAM_LIMIT, STREAM_REFUSED
@@ -4229,6 +4229,165 @@ class StreamLimitTests(PipelineCase):
         self.assertEqual(
             self.toast.messages(), [("One: Portal down", "error"), (UNAVAILABLE, "info")]
         )
+
+
+class TitleStreamCase(PipelineCase):
+    """A provider's film in the large picture, and a recording that comes due at its provider
+    (Home allows one stream)."""
+
+    FILM_URL = "http://vod/heat.mkv"
+
+    def play_film(self):
+        movie = VodTests.MOVIE
+        self.controller.play_vod(movie, "movie", play_context(genre_items=[movie]))
+        self.ready(self.FILM_URL)
+
+    def scheduled(self):
+        """A recording comes due at Home: as its scheduler asks for the stream."""
+        return self.budget.request("Home", 1, purpose="sched:a@1", queue=False)
+
+    def assert_a_films_keys(self):
+        """The channel keys change the volume, as during a film: never a zap."""
+        links, level = len(self.catalog.links), self.session.level
+        self.controller.handle(Action.CH_NEXT)
+        self.assertEqual((len(self.catalog.links), self.session.level), (links, level - 5))
+
+
+class FailedTitleStreamTests(TitleStreamCase):
+    """A provider's film that failed to open stays the title shown, but holds none of its
+    provider's streams once libVLC let go of it: a recording that comes due there has the
+    stream."""
+
+    def fail_to_open(self):
+        """As PlaybackSession: it ends libVLC's input itself, says "error", then why."""
+        self.session.stateChanged.emit("error")
+        self.session.errorOccurred.emit("The stream could not be opened")
+
+    def test_a_film_that_failed_to_open_leaves_its_stream_to_a_recording(self):
+        self.play_film()
+        self.assertEqual(self.budget.holders("Home"), ["main"])
+        self.fail_to_open()
+        self.assertEqual(self.toast.messages(), [("Heat: The stream could not be opened", "error")])
+        self.assertEqual(self.budget.holders("Home"), [])
+        self.assertNotEqual(self.scheduled(), DENIED)
+
+    def test_a_failed_films_stream_is_counted_until_vlc_let_go_of_it(self):
+        self.play_film()
+        self.session.holding = True  # the worker still ends the failed input
+        self.fail_to_open()
+        self.assertEqual(self.scheduled(), DENIED)  # its connection may still be open
+        self.session.let_go()
+        self.assertNotEqual(self.scheduled(), DENIED)
+
+    def test_a_failed_film_keeps_a_films_keys(self):
+        self.play_film()
+        self.fail_to_open()
+        self.assert_a_films_keys()
+
+    def test_a_failed_film_played_again_takes_its_stream_again(self):
+        self.play_film()
+        self.fail_to_open()
+        self.play_film()
+        self.assertEqual(self.played_urls(), [self.FILM_URL, self.FILM_URL])
+        self.assertEqual(self.budget.holders("Home"), ["main"])
+
+    def test_a_failed_film_played_again_is_refused_once_a_recording_has_its_stream(self):
+        self.play_film()
+        self.fail_to_open()
+        self.scheduled()
+        self.play_film()
+        self.assertEqual(
+            self.toast.messages()[-1], ("Your provider allows 1 stream at a time", "error")
+        )
+        self.assertEqual(self.played_urls(), [self.FILM_URL])
+        self.assertEqual(self.budget.holders("Home"), ["sched:a@1"])
+
+    def fail_a_direct_channel(self):
+        self.enterContext(mock.patch("ui.live_controls.RECONNECT_MS", (40, 120)))
+        self.catalog.ptype = "XTREAM"  # no link to make again on its own
+        self.tune(0)
+        self.ready("udp://239.0.0.1:1234")  # no buffer reads it: the player opens it itself
+        self.assertEqual(self.budget.holders("Home"), ["main"])
+        self.fail_to_open()
+        self.assertEqual(self.toast.messages(), [("One: The stream could not be opened", "error")])
+
+    def test_a_channel_played_directly_that_failed_to_open_leaves_its_stream_too(self):
+        self.fail_a_direct_channel()
+        self.assertEqual(self.budget.holders("Home"), [])
+
+    def test_a_failed_channel_that_opens_again_in_its_player_takes_a_stream_again(self):
+        self.fail_a_direct_channel()
+        self.session.ended.emit()  # an end reported after the failure: opened again in place
+        self.assertTrue(wait_until(lambda: len(self.session.plays) == 2))
+        self.assertEqual(self.budget.holders("Home"), ["main"])
+
+    def test_a_failed_channel_never_opens_again_over_a_recordings_stream(self):
+        self.fail_a_direct_channel()
+        self.scheduled()
+        self.session.ended.emit()
+        pause(200)
+        self.assertEqual(len(self.session.plays), 1)
+        self.assertEqual(
+            self.toast.messages()[-1], ("Your provider allows 1 stream at a time", "error")
+        )
+        self.assertEqual(self.budget.holders("Home"), ["sched:a@1"])
+
+
+class EndedTitleStreamTests(TitleStreamCase):
+    """A provider's film that played to its end stays the title shown ("Finished", a film's
+    keys), but its stream is stopped and goes back to its provider once libVLC let go of it."""
+
+    def end(self):
+        """As PlaybackSession: libVLC keeps the ended input until a stop ends it."""
+        self.session.holding = True
+        self.session.stateChanged.emit("ended")
+        self.session.ended.emit()
+
+    def test_a_film_that_played_to_its_end_leaves_its_stream_to_a_recording(self):
+        self.play_film()
+        self.end()
+        self.assertEqual(self.toast.messages()[-1], ("Finished", "info"))
+        self.assertEqual(self.scheduled(), DENIED)  # its connection may still be open
+        self.session.let_go()
+        self.assertEqual(self.budget.holders("Home"), [])
+        self.assertNotEqual(self.scheduled(), DENIED)
+
+    def test_a_finished_film_keeps_a_films_keys(self):
+        self.play_film()
+        self.end()
+        self.session.let_go()
+        self.assert_a_films_keys()
+
+    def test_a_finished_film_played_again_takes_its_stream_again(self):
+        self.play_film()
+        self.end()
+        self.play_film()  # before libVLC let go of the ended one: it waits for it
+        self.assertEqual(self.played_urls(), [self.FILM_URL])
+        self.session.let_go()
+        self.assertEqual(self.played_urls(), [self.FILM_URL, self.FILM_URL])
+        self.assertEqual(self.budget.holders("Home"), ["main"])
+
+    def test_a_finished_film_played_again_is_refused_once_a_recording_has_its_stream(self):
+        self.play_film()
+        self.end()
+        self.session.let_go()
+        self.scheduled()
+        self.play_film()
+        self.assertEqual(
+            self.toast.messages()[-1], ("Your provider allows 1 stream at a time", "error")
+        )
+        self.assertEqual(self.played_urls(), [self.FILM_URL])
+        self.assertEqual(self.budget.holders("Home"), ["sched:a@1"])
+        self.assert_a_films_keys()  # the finished film is still the title shown
+
+    def test_a_finished_film_of_a_provider_without_a_limit_keeps_its_last_picture(self):
+        self.catalog.ptype = "M3UPLAYLIST"  # no stream limit: nothing waits for its stream
+        self.play_film()
+        stops = self.session.stops
+        self.end()
+        self.assertEqual(self.toast.messages()[-1], ("Finished", "info"))
+        self.assertEqual(self.session.stops, stops)
+        self.assert_a_films_keys()
 
 
 class ResumeTests(PipelineCase):

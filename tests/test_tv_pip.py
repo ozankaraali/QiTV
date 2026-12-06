@@ -1546,6 +1546,17 @@ class TitleBesideChannelTests(PipCase):
         self.assertEqual(self.toast.messages()[-1], ("Heat: Broken", "error"))
         self.assertEqual(len(self.toast.messages()), 2)
 
+    def test_a_film_that_fails_small_leaves_its_stream_to_its_provider(self):
+        self.controller.handle(Action.SWAP)  # One large, Heat small
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", "pip"])
+        self.pip_session.holding = True  # the worker still ends the failed input
+        self.pip_session.stateChanged.emit("error")
+        self.pip_session.errorOccurred.emit("The stream could not be opened")
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", "pip"])
+        self.pip_session.let_go()
+        self.assertEqual(self.budget.holders("Home"), ["main"])  # One's alone
+        self.assertTrue(self.sessions.pip_open())  # its title stays: × closes it, ⇄ swaps
+
     def test_a_swap_drops_the_next_card(self):
         self.end(self.pip_session)  # Heat ends large: the card offers Night Ferry
         links = len(self.catalog.links)
@@ -1553,7 +1564,20 @@ class TitleBesideChannelTests(PipCase):
         self.assertFalse(self.next_card.visible)
         self.next_card.activate()
         self.assertEqual(len(self.catalog.links), links)
-        self.assertTrue(self.sessions.pip_open())
+        # Heat gave its stream back at its end (Home limits them): nothing to show small.
+        self.assertFalse(self.sessions.pip_open())
+        self.assertEqual(self.budget.holders("Home"), ["main"])  # One's alone
+
+    def test_a_film_that_ended_leaves_its_stream_to_its_provider_beside_the_channel(self):
+        self.pip_session.holding = True  # libVLC keeps the ended input until a stop ends it
+        self.end(self.pip_session)  # Heat ends large: the card offers Night Ferry
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", "pip"])
+        self.pip_session.let_go()
+        self.assertEqual(self.budget.holders("Home"), ["main"])  # One's, small
+        self.next_card.activate()  # what follows takes a stream again
+        self.ready("http://vod/night-ferry.mkv")
+        self.assert_one_plays_small_beside("http://vod/night-ferry.mkv")
+        self.assertEqual(sorted(self.budget.holders("Home")), ["main", "pip"])
 
 
 class PipLinkSettlingTests(PipCase):

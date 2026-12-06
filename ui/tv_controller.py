@@ -508,6 +508,9 @@ class TVController(QObject):
         )
         self._current: Optional[Target] = None  # handed to the player
         self._current_url = ""  # its link (a swap records the picture made large)
+        # The movie or episode that played to its end and whose stream went back to its
+        # provider (_let_go_at_end): its player is idle, but it is still the title shown.
+        self._finished: Optional[Target] = None
         # The title the channel playing large went small for, until its link comes: its failure
         # gives the channel the large picture back.
         self._freed_for: Optional[Target] = None
@@ -4034,18 +4037,25 @@ class TVController(QObject):
         return pending.item if pending is not None and pending.live else None
 
     def _may_reopen(self, target: Target) -> bool:
-        """An ended direct stream opens again (a reconnect): in the multiview only while its
-        tile holds its provider's slot, or takes one within the limit; else its card says so
-        and nothing opens."""
+        """An ended direct stream opens again (a reconnect) only while its player holds its
+        provider's slot, or takes one within the limit: a multiview tile's, or the large
+        picture's own direct play that gave its slot back when it failed (`_on_error`). Else
+        nothing opens: the tile's card says so, the large picture's toast."""
         grid = self._grid
-        if grid is None or not grid.shown():
-            return True
+        shown = grid is not None and grid.shown()
+        if not shown and not self._tuner.playing_direct():
+            return True  # its live session's stream holds the slot
         item = target.item
         provider = item_provider.provider_name(self.catalog, item)
-        if self._tuner.ensure_held(provider, self._live_controls.limit(item)):
+        limit = self._live_controls.limit(item)
+        if self._tuner.ensure_held(provider, limit):
             return True
-        grid.refuse(item)  # the card: no stream to spare
-        self._current, self._cid = None, None
+        if grid is not None and shown:
+            grid.refuse(item)  # the card: no stream to spare
+            self._current, self._cid = None, None
+        else:
+            logger.info("Not opening %s again: the provider allows %s streams", target.title, limit)
+            self._toast(self._live_controls.limit_text(limit), "error", ERROR_MS)
         return False
 
     def restore_multiview(self) -> None:
@@ -4841,10 +4851,14 @@ class TVController(QObject):
     def _on_small_error(self, name: str, message: str) -> None:
         """A movie, an episode or a channel's archive swapped small failed to play: said as
         the large picture says it (a channel's player errors are its live session's to recover
-        or report)."""
-        pip = self._pip
-        target = (pip.small_title(name) or pip.small_archive(name)) if pip is not None else None
+        or report). The title stays shown small, but its provider's stream goes back once
+        its player let go of it, as the large picture's (`_on_error`)."""
+        pip, sessions = self._pip, self.sessions
+        title = pip.small_title(name) if pip is not None else None
+        target = title or (pip.small_archive(name) if pip is not None else None)
         if not self._closed and target is not None:
+            if title is not None and sessions is not None:
+                self._tuner_of(sessions.slot(name)).let_go()
             self._error(self._named(target.title, message))
             self._explain_item(target.item, target.title)
 
@@ -4868,6 +4882,9 @@ class TVController(QObject):
             if self._live_controls.reconnect(current, failed=True):
                 return  # it played: it opens again by itself, in the same slot
         title = current.title if current is not None else ""
+        # Nothing more is tried: the failed play stays shown, but its provider's stream goes
+        # back once the player let go of it (it ended its input with the failure).
+        self._tuner.let_go()
         if current is not None and not current.live:
             self._give_small_channel_large()
         self._error(self._named(title, message))
@@ -4958,6 +4975,23 @@ class TVController(QObject):
                 self._let_go_of_link()  # a link's film played to its end
             self._toast(translate(FINISHED_TEXT))
         # Else the Next card offers what follows: a file's hold waits for it (Esc lets go).
+        self._let_go_at_end(current)
+
+    def _let_go_at_end(self, target: Target) -> None:
+        """A movie or an episode of a provider that limits its streams played to its end:
+        libVLC holds the ended input until a stop, so it is stopped, and its stream goes back
+        to its provider once libVLC let go of it (a recording that comes due there, another
+        picture can have it). It stays the title shown (`_on_demand`: its keys, its controls,
+        Next), without its last picture; played again, or followed by the next one, it takes
+        a stream again, refused as any title when none is free. A file holds no stream, and
+        nothing waits for the stream of a provider without a limit: their last picture
+        stays."""
+        if target.local or target is not self._current:
+            return
+        if self._live_controls.limit(target.item) is None:
+            return
+        self._finished = target
+        self._tuner.stop()
 
     def _on_next_requested(self) -> None:
         """The transport's Next: what follows the movie or episode plays at once."""
@@ -6528,11 +6562,12 @@ class TVController(QObject):
         return current if current is not None and current.live and self._has_media() else None
 
     def _on_demand(self) -> bool:
-        """A movie or an episode is current: playing, or ended on its final frame."""
+        """A movie or an episode is current: playing, ended on its final frame, or ended with
+        its stream given back (`_let_go_at_end`)."""
         current = self._current
         if current is None or current.live:
             return False
-        if self._has_media() or self._state in _ON_DEMAND_STOPS:
+        if self._has_media() or self._state in _ON_DEMAND_STOPS or current is self._finished:
             return True
         return self._autoplay.card_open()
 

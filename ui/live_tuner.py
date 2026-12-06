@@ -26,7 +26,9 @@ streams. It waits for the other pictures' tuners of its provider, though
 (`wait_for_each_other`): a closing PiP's stream may still hold the provider's last slot, so
 the open runs at that tuner's `released`; another provider's closing stream holds none. A local file
 (`local=True`) is no provider's stream: it is stopped and waited for like a direct play, but holds
-no slot.
+no slot. A direct play that failed for good gives its slot back without a stop (`let_go`: the
+player ended its input with the failure, and still shows it); one that played to its end holds
+its input, and its slot, until the shell stops it (TVController._let_go_at_end).
 
 Picture in picture and the multiview's tiles give each player a tuner of its own.
 Its budget slots carry the player's slot name as their purpose ("main", "pip", "t2" …): a
@@ -256,9 +258,14 @@ class LiveTuner(QObject):
         return stream is not None and stream.waiting() and provider in stream.releasing_providers()
 
     def ensure_held(self, provider: str, limit: Optional[int]) -> bool:
-        """A direct play about to open again (a reconnect) still holds its slot, or takes one
-        within `limit` (a multiview tile's: the other tiles' streams count); False: none."""
+        """A direct play about to open again in its player (a reconnect) still holds its slot,
+        or takes one within `limit` (the other players' streams count: a multiview tile's, or
+        one that gave its own back, `let_go`); False: none. A slot on its way back with a
+        failed input (`let_go`) stays: the same player ends that input before the new one."""
         if self._held.ticket is not None:
+            if self._direct and self._input_wait:
+                self._input_wait = False
+                self._input_cap.stop()
             return True
         return self._held.try_take(provider, limit)
 
@@ -338,6 +345,19 @@ class LiveTuner(QObject):
                 self._input_cap.start()  # the slot goes back with the input
             else:
                 self._held.give_back()
+
+    def let_go(self) -> None:
+        """The direct play failed for good and stays shown so: the player ended its input
+        itself, and the stream's slot goes back once libVLC holds none (as after a stop);
+        nothing is stopped, the player still says it failed. What opens next takes a slot
+        again."""
+        if not self._direct or self._input_wait or self._held.ticket is None:
+            return
+        if self.session.holds_input():
+            self._input_wait = True
+            self._input_cap.start()  # the slot goes back with the input
+        else:
+            self._held.give_back()
 
     def shutdown(self) -> None:
         direct = self._direct
