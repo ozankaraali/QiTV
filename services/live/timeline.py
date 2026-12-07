@@ -171,7 +171,11 @@ class Timeline:
         self._parts = list(parts)
         self._part_wall = None
         if self._spans:
+            newest = self._spans[-1].seq
+            self._parts = [p for p in self._parts if p.first_seq <= newest]
             self.on_evicted(self._spans[0].seq - 1)  # parts before the oldest span go or move
+        else:
+            self._parts = []
 
     def drop_open(self) -> None:
         """Forget the open segment (2.6: the ring could not take it); a part it began goes."""

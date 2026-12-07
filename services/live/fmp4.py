@@ -131,6 +131,35 @@ class _Entry(NamedTuple):
     adts: tuple[int, int, int] = (1, 3, 2)
 
 
+_BOX_HEAD = struct.Struct(">I4s").unpack_from
+_U16 = struct.Struct(">H").unpack_from
+_U32 = struct.Struct(">I").unpack_from
+_U64 = struct.Struct(">Q").unpack_from
+_S32 = struct.Struct(">i").unpack_from
+_S64 = struct.Struct(">q").unpack_from
+
+
+def _need(at: int, count: int, end: int) -> None:
+    if at < 0 or at + count > end:
+        raise Fmp4Error(DAMAGED)
+
+
+def _trun_struct(mask: int) -> struct.Struct:
+    fmt = ">"
+    if mask & 1:
+        fmt += "I"
+    if mask & 2:
+        fmt += "I"
+    if mask & 4:
+        fmt += "I"
+    if mask & 8:
+        fmt += "i"
+    return struct.Struct(fmt)
+
+
+_TRUN_STRUCTS = tuple(_trun_struct(mask) for mask in range(16))
+
+
 def _boxes_at(
     data: memoryview, start: int = 0, end: int | None = None
 ) -> Iterator[tuple[bytes, int, int, int]]:
@@ -138,12 +167,12 @@ def _boxes_at(
     end = len(data) if end is None else end
     at = start
     while at + 8 <= end:
-        size, kind = struct.unpack_from(">I4s", data, at)
+        size, kind = _BOX_HEAD(data, at)
         head = 8
         if size == 1:
             if at + 16 > end:
                 raise Fmp4Error(DAMAGED)
-            size = struct.unpack_from(">Q", data, at + 8)[0]
+            size = _U64(data, at + 8)[0]
             head = 16
         elif size == 0:
             size = end - at
@@ -178,19 +207,19 @@ def _path(data: memoryview, start: int, end: int, *kinds: bytes) -> tuple[int, i
 
 
 def _u16(data: memoryview, at: int) -> int:
-    return int(struct.unpack_from(">H", data, at)[0])
+    return int(_U16(data, at)[0])
 
 
 def _u32(data: memoryview, at: int) -> int:
-    return int(struct.unpack_from(">I", data, at)[0])
+    return int(_U32(data, at)[0])
 
 
 def _u64(data: memoryview, at: int) -> int:
-    return int(struct.unpack_from(">Q", data, at)[0])
+    return int(_U64(data, at)[0])
 
 
 def _s32(data: memoryview, at: int) -> int:
-    return int(struct.unpack_from(">i", data, at)[0])
+    return int(_S32(data, at)[0])
 
 
 def _language(data: memoryview, at: int) -> str:
@@ -208,6 +237,7 @@ def _edits(
     if span is None:
         return 0, 0
     body, end = span
+    _need(body, 8, end)
     version = data[body]
     at, delay = body + 8, 0
     for _ in range(min(_u32(data, body + 4), 64)):
@@ -238,7 +268,9 @@ def _decode_shift(data: memoryview, stbl: tuple[int, int] | None) -> int:
     if cslg is None or cslg[1] - cslg[0] < 8:
         return 0
     if data[cslg[0]] == 1:
-        return max(0, int(struct.unpack_from(">q", data, cslg[0] + 4)[0]))
+        if cslg[1] - cslg[0] < 12:
+            raise Fmp4Error(DAMAGED)
+        return max(0, int(_S64(data, cslg[0] + 4)[0]))
     return max(0, _s32(data, cslg[0] + 4))
 
 
@@ -332,9 +364,12 @@ def _esds(data: memoryview, body: int, end: int) -> _Entry:
     if flags & 0x80:  # streamDependenceFlag
         at += 2
     if flags & 0x40:  # URL_Flag
+        _need(at, 1, stop)
         at += 1 + data[at]
     if flags & 0x20:  # OCRstreamFlag
         at += 2
+    if at > stop:
+        raise Fmp4Error(DAMAGED)
     tag, at, stop = _descriptor(data, at, stop)
     if tag != 0x04 or stop - at < 13:
         raise Fmp4Error(DAMAGED)
@@ -354,6 +389,7 @@ def _esds(data: memoryview, body: int, end: int) -> _Entry:
 
 def _entry(data: memoryview, at: int, stop: int, kind: str) -> _Entry:
     """What `Track` takes from a sample entry (a track's `stsd`'s first)."""
+    _need(at, 8, stop)
     entry = bytes(data[at + 4 : at + 8])
     body = at + 8
     if entry in _ENCRYPTED_ENTRIES:
@@ -362,6 +398,7 @@ def _entry(data: memoryview, at: int, stop: int, kind: str) -> _Entry:
         codec = _VIDEO_ENTRIES.get(entry)
         if codec is None:
             raise Fmp4Error(UNSUPPORTED)
+        _need(body, 78, stop)
         config = _child(data, body + 78, stop, b"avcC" if codec == "h264" else b"hvcC")
         if config is None:
             raise Fmp4Error(DAMAGED)
@@ -374,8 +411,11 @@ def _entry(data: memoryview, at: int, stop: int, kind: str) -> _Entry:
         return _Entry(audio, _STREAM_TYPES[audio])
     if audio == "mp3":
         return _Entry("mp3", _MPEG_AUDIO[0x6B])
+    _need(body, 28, stop)
     version = _u16(data, body + 8)  # QuickTime's sound descriptions add fields after v0's
-    esds = _child(data, body + 28 + {1: 16, 2: 36}.get(version, 0), stop, b"esds")
+    esds_start = body + 28 + {1: 16, 2: 36}.get(version, 0)
+    _need(esds_start, 0, stop)
+    esds = _child(data, esds_start, stop, b"esds")
     if esds is None:
         raise Fmp4Error(DAMAGED)
     return _esds(data, *esds)
@@ -399,11 +439,15 @@ def _read_init(view: memoryview) -> dict[int, Track]:
     movie_scale = 1000
     mvhd = _child(view, *moov, b"mvhd")
     if mvhd is not None:
-        movie_scale = _u32(view, mvhd[0] + (20 if view[mvhd[0]] == 1 else 12)) or 1000
+        _need(mvhd[0], 1, mvhd[1])
+        mvhd_off = 20 if view[mvhd[0]] == 1 else 12
+        _need(mvhd[0], mvhd_off + 4, mvhd[1])
+        movie_scale = _u32(view, mvhd[0] + mvhd_off) or 1000
     defaults: dict[int, tuple[int, int, int]] = {}
     mvex = _child(view, *moov, b"mvex")
-    for kind, body, _end in _boxes(view, *mvex) if mvex is not None else ():
+    for kind, body, box_end in _boxes(view, *mvex) if mvex is not None else ():
         if kind == b"trex":
+            _need(body, 24, box_end)
             defaults[_u32(view, body + 4)] = (
                 _u32(view, body + 12),
                 _u32(view, body + 16),
@@ -420,14 +464,21 @@ def _read_init(view: memoryview) -> dict[int, Track]:
         stsd = _path(view, body, end, b"mdia", b"minf", b"stbl", b"stsd")
         if tkhd is None or mdhd is None or hdlr is None or stsd is None:
             continue
+        _need(hdlr[0], 12, hdlr[1])
         track_kind = {b"vide": "video", b"soun": "audio"}.get(
             bytes(view[hdlr[0] + 8 : hdlr[0] + 12])
         )
         if track_kind is None or any(track.kind == track_kind for track in tracks.values()):
             continue
-        track_id = _u32(view, tkhd[0] + (20 if view[tkhd[0]] == 1 else 12))
+        _need(tkhd[0], 1, tkhd[1])
+        tkhd_off = 20 if view[tkhd[0]] == 1 else 12
+        _need(tkhd[0], tkhd_off + 4, tkhd[1])
+        track_id = _u32(view, tkhd[0] + tkhd_off)
+        _need(mdhd[0], 1, mdhd[1])
         long = view[mdhd[0]] == 1
+        _need(mdhd[0], 34 if long else 22, mdhd[1])
         scale = _u32(view, mdhd[0] + (20 if long else 12))
+        _need(stsd[0], 8, stsd[1])
         entries = list(_boxes_at(view, stsd[0] + 8, stsd[1]))
         if not scale or not entries:
             raise Fmp4Error(DAMAGED)
@@ -475,6 +526,11 @@ def _key(track: Track, data: memoryview, flags: int | None) -> bool:
     size, at, end = track.nal_size, 0, len(data)
     while at + size < end:
         length = int.from_bytes(data[at : at + size], "big")
+        if length == 0:
+            at += size
+            continue
+        if at + size + length > end:
+            return False
         header = data[at + size]
         if ((header >> 1) & 0x3F in _HEVC_IRAP) if hevc else (header & 0x1F == _H264_IDR):
             return True
@@ -575,20 +631,33 @@ def _fragment(
 ) -> int:
     """One track fragment's samples onto `samples`; returns where its data ends (the next
     track fragment's default base)."""
-    tfhd = _child(view, traf, traf_end, b"tfhd")
+    tfhd: tuple[int, int] | None = None
+    tfdt: tuple[int, int] | None = None
+    truns: list[tuple[int, int]] = []
+    for kind, body, stop in _boxes(view, traf, traf_end):
+        if kind in _ENCRYPTION_BOXES:
+            raise Fmp4Error(ENCRYPTED)
+        if kind == b"tfhd" and tfhd is None:
+            tfhd = (body, stop)
+        elif kind == b"tfdt":
+            tfdt = (body, stop)
+        elif kind == b"trun":
+            truns.append((body, stop))
     if tfhd is None or tfhd[1] - tfhd[0] < 8:
         raise Fmp4Error(DAMAGED)
-    at = tfhd[0]
+    at, tfhd_end = tfhd
     flags = _u32(view, at) & 0xFFFFFF
     track = tracks.get(_u32(view, at + 4))
     at += 8
     base = previous_end
     if flags & 0x01:  # base-data-offset
+        _need(at, 8, tfhd_end)
         base = _u64(view, at)
         at += 8
     elif flags & 0x20000:  # default-base-is-moof
         base = moof
     if flags & 0x02:  # sample-description-index
+        _need(at, 4, tfhd_end)
         at += 4
     duration = size = 0
     sample_flags: int | None = None
@@ -596,67 +665,107 @@ def _fragment(
         duration, size = track.default_duration, track.default_size
         sample_flags = track.default_flags
     if flags & 0x08:
+        _need(at, 4, tfhd_end)
         duration = _u32(view, at)
         at += 4
     if flags & 0x10:
+        _need(at, 4, tfhd_end)
         size = _u32(view, at)
         at += 4
     if flags & 0x20:
+        _need(at, 4, tfhd_end)
         sample_flags = _u32(view, at)
     dts: int | None = None
-    for kind, body, _stop in _boxes(view, traf, traf_end):
-        if kind in _ENCRYPTION_BOXES:
-            raise Fmp4Error(ENCRYPTED)
-        if kind == b"tfdt" and track is not None:
-            dts = _u64(view, body + 4) if view[body] == 1 else _u32(view, body + 4)
+    if tfdt is not None and track is not None:
+        body, stop = tfdt
+        _need(body, 1, stop)
+        if view[body] == 1:
+            _need(body, 12, stop)
+            dts = _u64(view, body + 4)
+        else:
+            _need(body, 8, stop)
+            dts = _u32(view, body + 4)
     if dts is None and track is not None:
         dts = ends.get(track.track_id, 0)
     data_end = base
-    for kind, body, run_end in _boxes(view, traf, traf_end):
-        if kind != b"trun":
-            continue
+    view_len = len(view)
+    append_sample = samples.append
+    for body, run_end in truns:
+        _need(body, 8, run_end)
         run_flags = _u32(view, body) & 0xFFFFFF
         count = _u32(view, body + 4)
         at = body + 8
         offset = data_end
         if run_flags & 0x01:  # data-offset
+            _need(at, 4, run_end)
             offset = base + _s32(view, at)
             at += 4
         first_flags = sample_flags
         if run_flags & 0x04:  # first-sample-flags
+            _need(at, 4, run_end)
             first_flags = _u32(view, at)
             at += 4
-        if at + count * 4 * bin(run_flags & 0xF00).count("1") > run_end:
+        mask = (run_flags >> 8) & 0xF
+        row_struct = _TRUN_STRUCTS[mask]
+        row_size = row_struct.size
+        if at + count * row_size > run_end:
             raise Fmp4Error(DAMAGED)
-        for index in range(count):
-            sample_duration, sample_size = duration, size
-            flags_now = first_flags if index == 0 else sample_flags
-            composition = 0
-            if run_flags & 0x100:
-                sample_duration = _u32(view, at)
-                at += 4
-            if run_flags & 0x200:
-                sample_size = _u32(view, at)
-                at += 4
-            if run_flags & 0x400:
-                flags_now = _u32(view, at)
-                at += 4
-            if run_flags & 0x800:
-                # Signed in version 1; some packagers write negative ones in version 0 too,
-                # where an offset past 2^31 means nothing else (ffmpeg reads both so).
-                composition = _s32(view, at)
-                at += 4
-            if offset < 0 or offset + sample_size > len(view):
-                raise Fmp4Error(DAMAGED)
-            if track is not None and dts is not None:
-                data = view[offset : offset + sample_size]
-                start = dts - track.shift
-                key = _key(track, data, flags_now)
-                samples.append(
-                    Sample(track, start, start + composition, sample_duration, key, data)
-                )
-                dts += sample_duration
-            offset += sample_size
+        if row_size == 0:
+            for index in range(count):
+                if offset < 0 or offset + size > view_len:
+                    raise Fmp4Error(DAMAGED)
+                if track is not None and dts is not None:
+                    data = view[offset : offset + size]
+                    start = dts - track.shift
+                    flags_now = first_flags if index == 0 else sample_flags
+                    append_sample(
+                        Sample(track, start, start, duration, _key(track, data, flags_now), data)
+                    )
+                    dts += duration
+                offset += size
+        else:
+            has_dur = bool(mask & 1)
+            has_size = bool(mask & 2)
+            has_flags = bool(mask & 4)
+            has_comp = bool(mask & 8)
+            unpack_row = row_struct.unpack_from
+            for index in range(count):
+                fields = unpack_row(view, at)
+                at += row_size
+                fi = 0
+                if has_dur:
+                    sample_duration = fields[fi]
+                    fi += 1
+                else:
+                    sample_duration = duration
+                if has_size:
+                    sample_size = fields[fi]
+                    fi += 1
+                else:
+                    sample_size = size
+                if has_flags:
+                    flags_now = fields[fi]
+                    fi += 1
+                else:
+                    flags_now = first_flags if index == 0 else sample_flags
+                composition = fields[fi] if has_comp else 0
+                if offset < 0 or offset + sample_size > view_len:
+                    raise Fmp4Error(DAMAGED)
+                if track is not None and dts is not None:
+                    data = view[offset : offset + sample_size]
+                    start = dts - track.shift
+                    append_sample(
+                        Sample(
+                            track,
+                            start,
+                            start + composition,
+                            sample_duration,
+                            _key(track, data, flags_now),
+                            data,
+                        )
+                    )
+                    dts += sample_duration
+                offset += sample_size
         data_end = offset
     if track is not None and dts is not None:
         ends[track.track_id] = dts
@@ -730,6 +839,8 @@ class Fmp4Remuxer:
         self._pids: dict[int, int] = {}
         self._pcr_pid = 0x1FFF
         self._version = 0
+        self._pat_sec = b""
+        self._pmt_sec = b""
         self._counters = Counters()
         self._ends: dict[int, int] = {}
         # Each track's DTS shift (PTS never before its DTS), set by its first segment (one fed
@@ -777,6 +888,8 @@ class Fmp4Remuxer:
             track.track_id: _VIDEO_PID if track.kind == "video" else _AUDIO_PID for track in ordered
         }
         self._pcr_pid = self._pids[ordered[0].track_id]
+        self._pat_sec = self._pat()
+        self._pmt_sec = self._pmt()
 
     def remux(self, data: bytes | memoryview) -> bytes:
         """A media segment as TS: PAT, PMT, then its samples' PES in DTS order. A segment that
@@ -827,40 +940,47 @@ class Fmp4Remuxer:
         finally:
             self._piece = None
 
+    def _drain_moofs(self, piece: _Piece, out: list[bytes], *, came: int, ended: bool) -> None:
+        if not (piece.moofs and (ended or piece.at > max(came, piece.moofs[0][2]))):
+            return
+        with memoryview(piece.data) as view:
+            while piece.moofs and (ended or piece.at > max(came, piece.moofs[0][2])):
+                if not self._tracks:
+                    raise Fmp4Error(NO_INIT)
+                moof, body, stop = piece.moofs[0]
+                ends = dict(self._ends)
+                samples: list[Sample] = []
+                try:
+                    _read_moof(view, moof, body, stop, self._tracks, ends, samples)
+                    piece.moofs.pop(0)
+                    self._ends = ends
+                    out.append(self._write(samples, tables=not piece.tables))
+                    piece.tables = True
+                except Fmp4Error as error:
+                    if ended or str(error) != DAMAGED:
+                        raise
+                    break  # its data has not all come yet
+                finally:
+                    samples.clear()
+
     def _feed(self, data: bytes | memoryview, *, ended: bool) -> bytes:
         piece = self._piece
         if piece is None:
             piece = self._piece = _Piece()
         piece.data += data
         came = piece.at
+        out: list[bytes] = []
         while (found := _box_at(piece.data, piece.at, ended)) is not None:
             kind, start, body, stop = found
             if kind == b"moov":
+                # Flush any earlier moofs whose data already arrived before switching tracks.
+                self._drain_moofs(piece, out, came=came, ended=False)
                 self.init(bytes(piece.data[start:stop]))
             elif kind == b"moof":
                 piece.moofs.append((start, body, stop))
             piece.at = stop
-        out: list[bytes] = []
-        view: memoryview | None = None
         # A moof waiting for its data is tried again once another box has come whole.
-        while piece.moofs and (ended or piece.at > max(came, piece.moofs[0][2])):
-            if not self._tracks:
-                raise Fmp4Error(NO_INIT)
-            if view is None:  # its own bytes, which no part fed later can move
-                view = memoryview(bytes(piece.data))
-            moof, body, stop = piece.moofs[0]
-            ends = dict(self._ends)
-            samples: list[Sample] = []
-            try:
-                _read_moof(view, moof, body, stop, self._tracks, ends, samples)
-            except Fmp4Error as error:
-                if ended or str(error) != DAMAGED:
-                    raise
-                break  # its data has not all come yet
-            piece.moofs.pop(0)
-            self._ends = ends
-            out.append(self._write(samples, tables=not piece.tables))
-            piece.tables = True
+        self._drain_moofs(piece, out, came=came, ended=ended)
         if ended:
             if not self._tracks:
                 raise Fmp4Error(NO_INIT)
@@ -891,7 +1011,7 @@ class Fmp4Remuxer:
             for k, sample in enumerate(samples)
         ]
         timed.sort()
-        out = [self._psi(0, self._pat()), self._psi(_PMT_PID, self._pmt())] if tables else []
+        out = [self._psi(0, self._pat_sec), self._psi(_PMT_PID, self._pmt_sec)] if tables else []
         for dts, _audio, k in timed:
             out.extend(self._pes(samples[k], dts))
         return b"".join(out)

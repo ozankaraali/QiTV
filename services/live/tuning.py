@@ -42,7 +42,7 @@ from dataclasses import dataclass
 import hashlib
 import logging
 import math
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, TypeGuard
 
 from services.channel_store import ChannelStore
 from services.live.learned_target import (
@@ -99,7 +99,7 @@ def channel_key(provider: str, item: Mapping[str, Any]) -> str:
     return hashlib.sha256(f"{provider}\0{identity}".encode("utf-8")).hexdigest()[:32]
 
 
-def _number(value: Any) -> bool:
+def _number(value: Any) -> TypeGuard[int | float]:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
@@ -159,7 +159,11 @@ def _entry(value: Any) -> Optional[dict[str, Any]]:
     software = value.get("software", False)
     if extra is not None and not (_number(extra) and math.isfinite(extra)):
         return None
-    if not isinstance(locked, bool) or not isinstance(direct, bool) or not _number(used):
+    if (
+        not isinstance(locked, bool)
+        or not isinstance(direct, bool)
+        or not (_number(used) and math.isfinite(float(used)))
+    ):
         return None
     if not isinstance(software, bool):
         return None
@@ -168,7 +172,7 @@ def _entry(value: Any) -> Optional[dict[str, Any]]:
     lessons = (extra is not None, locked, direct, learned is not None, software, cap, sizes)
     if not any(lessons):
         return None
-    entry = {"extra": extra, "rate_locked": locked, "direct": direct, "used": used}
+    entry: dict[str, Any] = {"extra": extra, "rate_locked": locked, "direct": direct, "used": used}
     if learned is not None:
         entry["learned"] = learned
     if software:
@@ -180,7 +184,7 @@ def _entry(value: Any) -> Optional[dict[str, Any]]:
     for flag, at, _lasts in _FLAGS:
         if entry.get(flag):
             when = value.get(at, used)  # without its time: when it was learned
-            if not _number(when):
+            if not (_number(when) and math.isfinite(float(when))):
                 return None
             entry[at] = when
     return entry
@@ -238,16 +242,21 @@ class LiveTuning(ChannelStore):
                     "hold": what.hold,
                 }
             )
+        extra = (
+            tuning.extra
+            if tuning.extra is not None and _number(tuning.extra) and math.isfinite(tuning.extra)
+            else None
+        )
         cap = _lines(tuning.max_height)
         sizes = _heights(list(tuning.heights))
-        lessons = (tuning.extra is not None, tuning.rate_locked, tuning.direct, tuning.software)
+        lessons = (extra is not None, tuning.rate_locked, tuning.direct, tuning.software)
         if not any(lessons) and not learned and not cap and not sizes:
             if self._entries.pop(key, None) is None:
                 return
         else:
             now, old = self._now(), self._entries.get(key)
             entry: dict[str, Any] = {
-                "extra": tuning.extra,
+                "extra": extra,
                 "rate_locked": tuning.rate_locked,
                 "direct": tuning.direct,
                 "used": now,
@@ -282,7 +291,11 @@ class LiveTuning(ChannelStore):
             def worth(key: str) -> tuple[bool, bool, float]:
                 entry = self._entries[key]
                 kept = any(_in_force(entry, when)) or "max_height" in entry
-                lesson = any(v for k, v in entry.items() if k not in ("used", "heights"))
+                lesson = any(
+                    v is not None if k == "extra" else bool(v)
+                    for k, v in entry.items()
+                    if k not in ("used", "heights")
+                )
                 return kept, lesson, entry["used"]
 
             for key in sorted(self._entries, key=worth)[:excess]:

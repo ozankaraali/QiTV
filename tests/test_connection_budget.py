@@ -302,8 +302,9 @@ class WaitersModelTests(unittest.TestCase):
                 if ticket == DENIED:
                     continue
                 tickets.append(ticket)
+                queue = [w for w in queue if w[1] != purpose]
                 if budget.entry(ticket) is None:  # it waits, in place of its purpose's older ask
-                    queue = [w for w in queue if w[1] != purpose] + [(ticket, purpose, limit)]
+                    queue.append((ticket, purpose, limit))
             else:
                 ticket = rng.choice(tickets)
                 if roll < 0.75:
@@ -327,3 +328,41 @@ class WaitersModelTests(unittest.TestCase):
     def test_the_head_of_the_queue_never_waits_for_a_slot_that_is_free(self):
         for seed in range(300):
             self.run_sequence(seed)
+
+    def test_immediate_grant_supersedes_older_queued_waiter_for_same_purpose(self):
+        budget = ConnectionBudget()
+        t0 = budget.request("P", 1, purpose="rec")
+        t1 = budget.request("P", 1, purpose="main")  # queued behind rec
+        self.assertIsNone(budget.entry(t1))
+        t2 = budget.request("P", 2, purpose="main")  # granted immediately
+        self.assertEqual(budget.entry(t2), ("P", "main"))
+        budget.release(t0)
+        budget.release(t2)
+        self.assertIsNone(budget.entry(t1))  # superseded waiter never becomes a zombie slot
+        self.assertEqual(budget.in_use("P"), 0)
+
+    def test_non_positive_limit_does_not_wedge_queue(self):
+        budget = ConnectionBudget()
+        t = budget.request("P", 0, purpose="main")
+        self.assertEqual(budget.entry(t), ("P", "main"))
+        budget.release(t)
+        self.assertEqual(budget.in_use("P"), 0)
+
+    def test_rename_providers_merge_deduplicates_waiters_per_purpose(self):
+        budget = ConnectionBudget()
+        a_hold = budget.request("A", 1, purpose="rec")
+        b_hold = budget.request("B", 1, purpose="rec")
+        w_a = budget.request("A", 1, purpose="main")
+        w_b = budget.request("B", 1, purpose="main")
+
+        class _Renames:
+            def of(self, name: str) -> str:
+                return "M" if name in ("A", "B") else name
+
+        budget.rename_providers(_Renames())
+        self.assertEqual(len(budget._waiting["M"]), 1)
+        self.assertEqual(budget._waiting["M"][0].ticket, w_b)
+        budget.release(a_hold)
+        budget.release(b_hold)
+        self.assertIsNone(budget.entry(w_a))
+        self.assertEqual(budget.entry(w_b), ("M", "main"))

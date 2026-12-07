@@ -63,6 +63,7 @@ class AudioWeaver:
         self._queue: list[Unit] = []  # audio added and not woven yet, in PTS order
         self._tables: tuple[int, set[int]] | None = None  # the last video's (PMT PID, PIDs)
         self._last: int | None = None  # the PTS of the last unit queued
+        self._pmt_cache: tuple[bytes, bytes | None] | None = None
         self.woven = 0  # segments woven so far
         # The video's PMT has no room for the audio: segments pass as they came, and the
         # source fetches no audio for them, until a break (`reset`) brings tables anew.
@@ -130,30 +131,44 @@ class AudioWeaver:
             step = max(0, pts_delta(self._queue[-2][0], last)) if len(self._queue) > 1 else 0
             end = (last + step) % _PTS_MODULO
         clock: int | None = None
+        due: int | None = None
+        checked_at_since = False
         for at in range(0, len(video) - PACKET + 1, PACKET):
             if video[at] != SYNC:
                 continue
+            updated = False
             if video[at + 3] & 0x20 and video[at + 4] >= 7 and video[at + 5] & 0x10:
                 clock = _pcr_base(video, at + 6)
+                updated = True
             elif clock is None and video[at + 1] & 0x40:
                 clock = _pes_times(video, at)[0]
+                updated = clock is not None
             if at < since or clock is None:
                 continue
-            due = (clock + _LEAD_TICKS) % _PTS_MODULO
-            if end is None or pts_delta(end, due) > 0:
-                return at, due
+            if updated or not checked_at_since:
+                checked_at_since = True
+                due = (clock + _LEAD_TICKS) % _PTS_MODULO
+                if end is None or pts_delta(end, due) > 0:
+                    return at, due
         return len(video), None
 
     def drop(self, before: int) -> None:
         """Leave out the queued audio due before `before` (a video segment's start: VLC would
         throw it away as late)."""
-        while self._queue and pts_delta(before, self._queue[0][0]) < 0:
-            self._queue.pop(0)
+        queue = self._queue
+        k = 0
+        n = len(queue)
+        while k < n and pts_delta(before, queue[k][0]) < 0:
+            k += 1
+        if k:
+            del queue[:k]
 
     def reset(self) -> None:
         """Forget the queued audio (a break: the audio is found again by time, and the
         video's tables, which may take it now, are tried again)."""
-        self._queue, self._last, self._next_pts = [], None, None
+        self._queue.clear()
+        self._last = self._next_pts = None
+        self._pmt_cache = None
         self.refused = False
 
     def weave_due(self, video: bytes, until: int) -> bytes:
@@ -163,9 +178,14 @@ class AudioWeaver:
         tables = _program(video) or self._tables  # a held tail has none of its own
         if tables is None or self._stream is None or self.refused:
             return video
-        due: list[Unit] = []
-        while self._queue and pts_delta(self._queue[0][0], until) > 0:
-            due.append(self._queue.pop(0))
+        queue = self._queue
+        k = 0
+        n = len(queue)
+        while k < n and pts_delta(queue[k][0], until) > 0:
+            k += 1
+        due = queue[:k]
+        if k:
+            del queue[:k]
         return self._weave(video, tables, due, self._stream)
 
     def _read(self, audio: bytes) -> tuple[list[Unit], int, bytes, int] | None:
@@ -184,34 +204,61 @@ class AudioWeaver:
             stream_type, info, own_pid = stream
             self._pid = own_pid if own_pid not in used else _free_pid(used)
             self._type, self._info = stream_type, info
+            self._pmt_cache = None
         pid = self._pid
-        packets = [video[at : at + PACKET] for at in range(0, len(video) - PACKET + 1, PACKET)]
+        whole = len(video) - len(video) % PACKET
         out: list[bytes] = []
+        append = out.append
+        extend = out.extend
+        on_pid = self._on_pid
         clock: int | None = None
         k = 0
-        for pkt in packets:
-            if pkt[0] == SYNC:
-                b3 = pkt[3]
-                if b3 & 0x20 and pkt[4] >= 7 and pkt[5] & 0x10:
-                    clock = _pcr_base(pkt, 6)
-                elif clock is None and pkt[1] & 0x40:
-                    clock = _pes_times(pkt, 0)[0]  # no PCR yet: the first picture's time
-                if pkt[1] & 0x40 and ((pkt[1] & 0x1F) << 8 | pkt[2]) == pmt_pid:
-                    listed = self._listed(pkt, pmt_pid)
-                    if listed is None:  # its PMT cannot take the audio: as it came
-                        self.refused, self._queue = True, []
-                        return video
-                    pkt = listed
-                while clock is not None and k < len(units):
-                    if pts_delta((clock + _LEAD_TICKS) % _PTS_MODULO, units[k][0]) > 0:
-                        break
-                    out.extend(self._on_pid(p, pid) for p in units[k][1])
-                    k += 1
-            out.append(pkt)
+        n_units = len(units)
+        run = 0
+        for at in range(0, whole, PACKET):
+            if video[at] != SYNC:
+                continue
+            b1 = video[at + 1]
+            b3 = video[at + 3]
+            updated = False
+            if b3 & 0x20 and video[at + 4] >= 7 and video[at + 5] & 0x10:
+                clock = _pcr_base(video, at + 6)
+                updated = True
+            elif clock is None and b1 & 0x40:
+                clock = _pes_times(video, at)[0]  # no PCR yet: the first picture's time
+                updated = clock is not None
+            replaced: bytes | None = None
+            if b1 & 0x40 and (((b1 & 0x1F) << 8) | video[at + 2]) == pmt_pid:
+                pkt = video[at : at + PACKET]
+                listed = self._listed(pkt)
+                if listed is None:  # its PMT cannot take the audio: as it came
+                    self.refused = True
+                    self._queue.clear()
+                    return video
+                if listed is not pkt:
+                    replaced = listed
+            if updated and clock is not None and k < n_units:
+                limit = (clock + _LEAD_TICKS) % _PTS_MODULO
+                if pts_delta(limit, units[k][0]) <= 0:
+                    if run < at:
+                        append(video[run:at])
+                    while k < n_units and pts_delta(limit, units[k][0]) <= 0:
+                        extend(on_pid(p, pid) for p in units[k][1])
+                        k += 1
+                    run = at
+            if replaced is not None:
+                if run < at:
+                    append(video[run:at])
+                append(replaced)
+                run = at + PACKET
+        if run < whole:
+            append(video[run:whole])
         for _, unit in units[k:]:
-            out.extend(self._on_pid(p, pid) for p in unit)
+            extend(on_pid(p, pid) for p in unit)
+        if whole < len(video):
+            append(video[whole:])
         self.woven += 1
-        return b"".join(out) + video[len(packets) * PACKET :]
+        return b"".join(out)
 
     def _on_pid(self, pkt: bytes, pid: int) -> bytes:
         """An audio packet on the woven TS's audio PID, its counter the next of that PID's:
@@ -225,9 +272,12 @@ class AudioWeaver:
         head = bytes([pkt[0], (pkt[1] & 0xE0) | pid >> 8, pid & 0xFF, (pkt[3] & 0xF0) | counter])
         return head + pkt[4:]
 
-    def _listed(self, pkt: bytes, pmt_pid: int) -> bytes | None:
+    def _listed(self, pkt: bytes) -> bytes | None:
         """A PMT packet that lists the audio (as it came when it already does); None when its
         section does not fit one packet with it."""
+        cache = self._pmt_cache
+        if cache is not None and cache[0] == pkt:
+            return cache[1]
         section = _section_at(pkt, 0)
         if section is None or section[0] != 0x02 or _crc32(section):
             return pkt
@@ -236,6 +286,7 @@ class AudioWeaver:
         i = 12 + (((section[10] & 0x0F) << 8) | section[11])
         while i + 5 <= end:
             if ((section[i + 1] & 0x1F) << 8) | section[i + 2] == self._pid:
+                self._pmt_cache = (pkt, pkt)
                 return pkt
             i += 5 + (((section[i + 3] & 0x0F) << 8) | section[i + 4])
         entry = bytes([self._type, 0xE0 | self._pid >> 8, self._pid & 0xFF])
@@ -256,7 +307,9 @@ class AudioWeaver:
         if len(head) + len(body) > PACKET:
             logger.info("The HLS video's PMT cannot take its audio; it plays without.")
             return None
-        return head + bytes(body) + b"\xff" * (PACKET - len(head) - len(body))
+        result = head + bytes(body) + b"\xff" * (PACKET - len(head) - len(body))
+        self._pmt_cache = (pkt, result)
+        return result
 
     def _packed(self, data: bytes) -> tuple[list[Unit], int, bytes, int] | None:
         """Packed ADTS audio as PES units (one per frame), on a PID this weaver numbers."""
@@ -346,9 +399,8 @@ def weave_capture(video: Iterable[tuple[int, bytes]], audio: Mapping[int, bytes]
     return woven
 
 
-def _program(data: bytes) -> tuple[int, set[int]] | None:
-    """The first program's PMT PID and every PID it uses (PAT, PMT, PCR, streams), from the
-    first PAT and PMT in `data`; None without them (single-packet sections)."""
+def _program_section(data: bytes) -> tuple[int, set[int], bytes] | None:
+    """The first program's (PMT PID, used PIDs, PMT section) in `data`; None without them."""
     pmt_pid: int | None = None
     for at in range(0, len(data) - PACKET + 1, PACKET):
         if data[at] != SYNC or not data[at + 1] & 0x40:
@@ -371,38 +423,38 @@ def _program(data: bytes) -> tuple[int, set[int]] | None:
             while i + 5 <= end:
                 used.add(((section[i + 1] & 0x1F) << 8) | section[i + 2])
                 i += 5 + (((section[i + 3] & 0x0F) << 8) | section[i + 4])
-            return pmt_pid, used
+            return pmt_pid, used, section
     return None
+
+
+def _program(data: bytes) -> tuple[int, set[int]] | None:
+    """The first program's PMT PID and every PID it uses (PAT, PMT, PCR, streams), from the
+    first PAT and PMT in `data`; None without them (single-packet sections)."""
+    found = _program_section(data)
+    return None if found is None else (found[0], found[1])
 
 
 def _ts_audio(data: bytes) -> tuple[list[Unit], int, bytes, int] | None:
     """An audio TS segment's first audio stream: its PES as units, stream type, descriptors
     and PID; None without one."""
-    tables = _program(data)
-    if tables is None:
+    found = _program_section(data)
+    if found is None:
         return None
-    pmt_pid, _ = tables
-    stream: tuple[int, int, bytes] | None = None
-    for at in range(0, len(data) - PACKET + 1, PACKET):
-        if (
-            data[at] == SYNC
-            and data[at + 1] & 0x40
-            and (data[at + 1] & 0x1F) << 8 | data[at + 2] == pmt_pid
-        ):
-            section = _section_at(data, at)
-            if section is not None:
-                stream = _first_audio(section)
-                break
+    stream = _first_audio(found[2])
     if stream is None:
         return None
     pid, stream_type, info = stream
     units: list[Unit] = []
     for at in range(0, len(data) - PACKET + 1, PACKET):
-        pkt = data[at : at + PACKET]
-        if pkt[0] != SYNC or ((pkt[1] & 0x1F) << 8 | pkt[2]) != pid or not pkt[3] & 0x10:
+        if (
+            data[at] != SYNC
+            or (((data[at + 1] & 0x1F) << 8) | data[at + 2]) != pid
+            or not data[at + 3] & 0x10
+        ):
             continue
-        if pkt[1] & 0x40:
-            pts = _pes_times(pkt, 0)[0]
+        pkt = data[at : at + PACKET]
+        if data[at + 1] & 0x40:
+            pts = _pes_times(data, at)[0]
             if pts is None:
                 pts = units[-1][0] if units else None
             if pts is not None:

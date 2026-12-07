@@ -467,7 +467,6 @@ class _Handler(BaseHTTPRequestHandler):
             session.reading = number
         joiner: ClockJoiner | None = None
         junction = False
-        current = [session]
         first = b""  # (2.15: its first bytes, its tables: a join maps the buffer's PIDs to them)
         mapped: _PidMap | None = None
         if session.joins and not side:
@@ -511,13 +510,13 @@ class _Handler(BaseHTTPRequestHandler):
                 if ended:
                     if joiner is not None:
                         self._await_join(session)
-                    if joiner is not None and session.join is not None:
-                        went = self._go_on(session, joiner, side, first)
-                        if went is not None:
-                            session, number, turn, way = went
-                            mapped = way if isinstance(way, _PidMap) else mapped
-                            current[0], ring, offset, junction = session, session.ring, 0, True
-                            continue
+                        if session.join is not None:
+                            went = self._go_on(session, first)
+                            if went is not None:
+                                session, number, turn, way = went
+                                mapped = way if isinstance(way, _PidMap) else mapped
+                                ring, offset, junction = session.ring, 0, True
+                                continue
                     return 0
                 _wait(session, before)
                 continue
@@ -534,13 +533,13 @@ class _Handler(BaseHTTPRequestHandler):
             elif status != "timeout" or ended:
                 if ended and status == "timeout" and joiner is not None:
                     self._await_join(session)
-                if ended and status == "timeout" and joiner is not None and session.join:
-                    went = self._go_on(session, joiner, side, first)
-                    if went is not None:
-                        session, number, turn, way = went
-                        mapped = way if isinstance(way, _PidMap) else mapped
-                        current[0], ring, offset, junction = session, session.ring, 0, True
-                        continue
+                    if session.join:
+                        went = self._go_on(session, first)
+                        if went is not None:
+                            session, number, turn, way = went
+                            mapped = way if isinstance(way, _PidMap) else mapped
+                            ring, offset, junction = session.ring, 0, True
+                            continue
                 return 0  # the next segment was evicted, the ring closed, or the session ended
             else:
                 _wait(session, before)
@@ -556,9 +555,7 @@ class _Handler(BaseHTTPRequestHandler):
             with ring.changed:
                 ring.changed.wait(min(0.05, max(0.0, deadline - time.monotonic())))
 
-    def _go_on(
-        self, session: _Session, joiner: ClockJoiner, side: bool, first: bytes
-    ) -> tuple[_Session, int, int, Any] | None:
+    def _go_on(self, session: _Session, first: bytes) -> tuple[_Session, int, int, Any] | None:
         """2.15: a joining session's ring ended: the session it joins and its segment (with
         that segment's tables: `offset` 0), the response reading as its viewer from now on,
         and how its PIDs map onto this stream's (`first`: its first bytes; True: the same);
@@ -579,10 +576,8 @@ class _Handler(BaseHTTPRequestHandler):
         if isinstance(way, _PidMap):
             _LOG.info("A recording's stream goes on into the buffer under its own PIDs.")
         self._serving = other
-        turn = 0
-        if not side:
-            other.reader += 1
-            turn = other.reader
-            other.reading = number
+        other.reader += 1
+        turn = other.reader
+        other.reading = number
         _LOG.info("A recording's stream goes on into the buffer.")
         return other, number, turn, way

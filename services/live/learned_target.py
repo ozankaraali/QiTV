@@ -307,7 +307,6 @@ class _Gap:
     cycle: Optional[float]  # it began after the edge stood still: seconds since the last such
     # batch began (None: it did not, or none since the stream opened) ...
     after_still: bool  # ... and whether it began after the edge stood still
-    trough: bool  # it began after the edge stood still a tick or more: its dip is a trough's
 
 
 class ArrivalModel:
@@ -529,7 +528,7 @@ class ArrivalModel:
             if held and self._window_batches > MIN_GAPS and self._weight > 0:
                 dip = max(0.0, self._mean() - self._low)
             media = previous - self._batch[2]
-            self._gaps.append(_Gap(now, gap, dip, cycle, still, still or self._paused))
+            self._gaps.append(_Gap(now, gap, dip, cycle, still))
             self._recent.append(gap)
             self._usual = statistics.median(self._recent)
             self._recent_media.append(media)
@@ -987,7 +986,7 @@ class LearnedTarget:
         since, now = self._burst_since, self._burst_now
         held = since is not None and now is not None and now - since >= 2 * self._burst
         if need is None and self._burst > 0 and held:
-            need = self._burst
+            need = min(self._burst, NEED_MAX_S)
         learned = Learned(
             None if need is None else round(need, 2),
             round(self.prior.events, 4),

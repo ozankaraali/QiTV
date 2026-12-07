@@ -35,6 +35,8 @@ def from_state(value: Any) -> list[Part]:
     for entry in value:
         try:
             seq, start, wall = entry
+            if isinstance(seq, bool) or isinstance(start, bool) or isinstance(wall, bool):
+                continue
             part = Part(int(seq), float(start), float(wall))
         except TypeError, ValueError:
             continue

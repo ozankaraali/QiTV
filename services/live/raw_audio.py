@@ -145,7 +145,12 @@ def _id3_size(data: bytes | bytearray, pos: int) -> int | None:
     none (or its 10-byte header is not there yet)."""
     if data[pos : pos + 3] != b"ID3" or pos + 10 > len(data):
         return None
-    size = data[pos + 6] << 21 | data[pos + 7] << 14 | data[pos + 8] << 7 | data[pos + 9]
+    if data[pos + 3] == 0xFF or data[pos + 4] == 0xFF:
+        return None
+    b6, b7, b8, b9 = data[pos + 6], data[pos + 7], data[pos + 8], data[pos + 9]
+    if (b6 | b7 | b8 | b9) & 0x80:
+        return None  # ID3v2 sizes are 7-bit syncsafe integers
+    size = (b6 << 21) | (b7 << 14) | (b8 << 7) | b9
     return 10 + size + (10 if data[pos + 5] & 0x10 else 0)
 
 
@@ -179,19 +184,33 @@ def _find_sync(data: bytes | bytearray, start: int) -> tuple[int, bool, int]:
     """`find_sync`, and how many bytes of the data were ID3 tags it stepped over."""
     pos, end, tags = start, len(data), 0
     while pos < end:
-        tag = _id3_size(data, pos)
-        if tag is not None:
-            tags += min(tag, end - pos)
-            pos += tag
+        ff = data.find(0xFF, pos)
+        id3 = data.find(b"ID3", pos)
+        if ff < 0 and id3 < 0:
+            # Check trailing 1-2 bytes for partial "ID3" prefix ("I" or "ID").
+            tail = max(pos, end - 2)
+            while tail < end:
+                if data[tail:] == b"ID3"[: end - tail]:
+                    return tail, False, tags
+                tail += 1
+            return end, False, tags
+        if id3 >= 0 and (ff < 0 or id3 < ff):
+            pos = id3
+            tag = _id3_size(data, pos)
+            if tag is not None:
+                tags += min(tag, end - pos)
+                pos += tag
+                continue
+            if pos + 10 > end:
+                return pos, False, tags  # perhaps a tag, its header not all here yet
+            pos += 1
             continue
-        if data[pos] == 0xFF:
-            chained = _chain(data, pos)
-            if chained:
-                return pos, True, tags
-            if chained is None:
-                return pos, False, tags
-        elif data[pos : pos + 3] == b"ID3"[: end - pos]:
-            return pos, False, tags  # perhaps a tag, its header not all here yet
+        pos = ff
+        chained = _chain(data, pos)
+        if chained:
+            return pos, True, tags
+        if chained is None:
+            return pos, False, tags
         pos += 1
     return pos, False, tags
 
@@ -439,7 +458,7 @@ class RepeatCut:
         pending, self._pending = self._pending, None
         if not pending:
             return []
-        sent, digests = self._sent, [digest for digest, _frame in pending]
+        sent, digests = list(self._sent), [digest for digest, _frame in pending]
         since = self._clock() - _BURST_MAX_S
         first = next((k for k, at in enumerate(self._at_times) if at >= since), len(sent))
         start = next(
@@ -469,9 +488,7 @@ def packed_start(data: bytes) -> tuple[int | None, int]:
     with (the PRIV com.apple.streaming.transportStreamTimestamp; None without one) and where
     the frames begin after them."""
     pos, pts = 0, None
-    while data[pos : pos + 3] == b"ID3" and pos + 10 <= len(data):
-        size = _id3_size(data, pos)
-        assert size is not None
+    while (size := _id3_size(data, pos)) is not None:
         tag = data[pos + 10 : pos + size]
         at = tag.find(_TIMESTAMP_OWNER)
         if at >= 0 and at + len(_TIMESTAMP_OWNER) + 8 <= len(tag):
@@ -492,6 +509,8 @@ class AudioMuxer:
         self._stream_type: int | None = None
         self._version = 0
         self._tables_at: float | None = None  # where the tables are due next
+        self._pat_sec: bytes = b""
+        self._pmt_sec: bytes = b""
 
     @property
     def next_pts(self) -> int:
@@ -510,11 +529,13 @@ class AudioMuxer:
                 if self._stream_type is not None:
                     self._version = (self._version + 1) & 0x1F
                 self._stream_type = frame.stream_type
+                self._pat_sec = self._pat()
+                self._pmt_sec = self._pmt()
                 self._tables_at = None
             at = round(self._next)
             if self._tables_at is None or at >= self._tables_at:
-                out.append(psi_packet(self._counters, 0, self._pat()))
-                out.append(psi_packet(self._counters, PMT_PID, self._pmt()))
+                out.append(psi_packet(self._counters, 0, self._pat_sec))
+                out.append(psi_packet(self._counters, PMT_PID, self._pmt_sec))
                 self._tables_at = at + _TABLES_TICKS
             pes = audio_pes(0xC0, at, frame.data)
             out.extend(pes_packets(self._counters, AUDIO_PID, pes, pcr=at - PCR_LEAD))

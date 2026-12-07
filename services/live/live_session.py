@@ -1058,7 +1058,6 @@ class LiveSession(QObject):
         self._backfill: Optional[ServerPart] = None
         self._bf_join: Optional[tuple[int, float, float]] = None  # (seq, shift, its end)
         self._join_backfill = False  # the recording part joins the backfill, not the buffer
-        self._backfill_playing = False
         self._bf_tries = 0  # states left in which the backfill may still open (`_open_backfill`)
         self._said_scheme: Optional[str] = None  # 2.7.1: the session whose scheme the log said
         self._from_kept = False
@@ -5189,7 +5188,6 @@ class LiveSession(QObject):
     def _close_backfill(self) -> None:
         part, self._backfill, self._bf_join = self._backfill, None, None
         self._bf_tries = 0
-        self._backfill_playing = False
         if part is not None:
             if self._part is part:
                 self._part = None
@@ -5216,7 +5214,7 @@ class LiveSession(QObject):
         else:
             self._close_part(resume=False, replacing=True)
         self._part = part
-        self._part_ready = self._in_part = self._part_playing = self._backfill_playing = True
+        self._part_ready = self._in_part = self._part_playing = True
         seq, join_shift, end = self._bf_join
         self._join_at, self._joined, self._join_shift = end, (part.sid, seq), join_shift
         self._join_backfill = False
@@ -5503,7 +5501,7 @@ class LiveSession(QObject):
         self._join_at = self._joined = None
         self._join_backfill = False
         if part is not None and part is self._backfill:
-            part, self._backfill_playing = None, False  # (it stays: `_close_backfill`)
+            part = None  # (it stays: `_close_backfill`)
         if not replacing:
             self._archive = None
         self._part_ready = self._in_part = self._part_playing = False

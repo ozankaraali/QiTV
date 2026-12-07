@@ -141,12 +141,15 @@ class KeptBuffers:
     def rekey(self, keys: dict[str, str]) -> None:
         """A renamed provider's channels have new keys (`keys`: old -> new): their kept
         buffers are taken back under them."""
-        self._rings = {
-            keys.get(channel, channel): (
-                ring if channel not in keys else replace(ring, channel=keys[channel])
-            )
-            for channel, ring in self._rings.items()
-        }
+        rekeyed: dict[str, KeptRing] = {}
+        for channel, ring in self._rings.items():
+            new_key = keys.get(channel, channel)
+            moved = ring if channel not in keys else replace(ring, channel=new_key)
+            prev = rekeyed.get(new_key)
+            if prev is not None and prev.sid != moved.sid:
+                self._engine.close_session(prev.sid)
+            rekeyed[new_key] = moved
+        self._rings = rekeyed
 
     def rings(self) -> list[KeptRing]:
         return list(self._rings.values())

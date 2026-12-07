@@ -33,6 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -236,8 +237,8 @@ class Ring(ABC):
                 if self.closed:
                     return
                 self._max_bytes = max_bytes
-            while self._charged > max_bytes and self._retirable_locked():
-                self._retire_oldest_locked()
+            while self._charged > max_bytes and self._retire_oldest_locked():
+                pass
             with self.changed:
                 self.changed.notify_all()
 
@@ -259,6 +260,7 @@ class Ring(ABC):
             except RingError:
                 if previous is not None:
                     with self.changed:
+                        previous.wall = _wall_time()
                         previous.complete = True
                         self._completed.append(previous)
                         self._open = None
@@ -267,6 +269,7 @@ class Ring(ABC):
             # One atomic step: no reader can see "previous complete, new missing".
             with self.changed:
                 if previous is not None:
+                    previous.wall = _wall_time()
                     previous.complete = True
                     self._completed.append(previous)
                 self._segments[seq] = segment
@@ -318,8 +321,8 @@ class Ring(ABC):
     def _reserve_write(self, segment: Segment, length: int) -> None:
         charge = self._charge_for(segment.size + length)
         additional = charge - segment.charge
-        while self._charged + additional > self._max_bytes and self._retirable_locked():
-            self._retire_oldest_locked()
+        while self._charged + additional > self._max_bytes and self._retire_oldest_locked():
+            pass
         if self._charged + additional > self._max_bytes and not self._completed:
             raise RingError(self._LIMIT_TEXT)  # (only protected ones left: it takes more)
         self._extra_check(segment, additional)
@@ -378,9 +381,8 @@ class Ring(ABC):
     def retire_oldest(self) -> bool:
         """Let the oldest completed segment go (2.6, the disk amount); False without one."""
         with self._disk_lock:
-            if self.closed or not self._retirable_locked():
+            if self.closed or not self._retire_oldest_locked():
                 return False
-            self._retire_oldest_locked()
             with self.changed:
                 self.changed.notify_all()
             return True
@@ -390,19 +392,27 @@ class Ring(ABC):
         the open one stays. Returns how many went."""
         count = 0
         with self._disk_lock:
-            while not self.closed and self._retirable_locked() and self._completed[0].wall < wall:
-                self._retire_oldest_locked()
+            while not self.closed:
+                with self._state_lock:
+                    if not (self._retirable_locked() and self._completed[0].wall < wall):
+                        break
+                    segment = self._completed.popleft()
+                    segment.retired = True
+                self._delete_locked(segment)
                 count += 1
             if count:
                 with self.changed:
                     self.changed.notify_all()
         return count
 
-    def _retire_oldest_locked(self) -> None:
+    def _retire_oldest_locked(self) -> bool:
         with self._state_lock:
+            if not self._retirable_locked():
+                return False
             segment = self._completed.popleft()
             segment.retired = True
         self._delete_locked(segment)
+        return True
 
     # ---- reader side ------------------------------------------------------------------
     def read_at(self, seq: int, offset: int, size: int) -> tuple[_Bytes, bool, int] | None:
@@ -503,7 +513,7 @@ class RamRing(Ring):
         self._buffers.pop(segment.seq, None)
 
     def _read(self, segment: Segment, offset: int, size: int) -> bytes:
-        return bytes(self._buffers[segment.seq][offset : offset + size])
+        return bytes(memoryview(self._buffers[segment.seq])[offset : offset + size])
 
     def _extra_check(self, segment: Segment, additional: int) -> None:
         pass
@@ -982,17 +992,27 @@ class Index:
 
 
 def _number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
 
 
 def _segment_line(record: dict) -> bool:
+    seg, h, n = record.get("seg"), record.get("h"), record.get("n")
+    s, e, w = record.get("s"), record.get("e"), record.get("w")
     return (
-        type(record.get("seg")) is int
-        and type(record.get("h")) is int
-        and type(record.get("n")) is int
-        and _number(record.get("s"))
-        and _number(record.get("e"))
-        and _number(record.get("w"))
+        type(seg) is int
+        and type(h) is int
+        and type(n) is int
+        and h >= 0
+        and n >= 0
+        and h <= n
+        and _number(s)
+        and _number(e)
+        and _number(w)
+        and float(e) >= float(s)  # type: ignore[arg-type]
     )
 
 
@@ -1135,6 +1155,8 @@ class DiskBudget:
         open): every ring takes it as its own cap too, and what is over it goes now. Returns
         the rings that lost segments, as `trim()` does. Deletes files: never on the command
         loop."""
+        if max_bytes <= 0:
+            raise RingError("The temporary buffer size must be positive.")
         with self._lock:
             self.max_bytes = max_bytes
             rings = [ring for ring, _ in self._rings.values()]
@@ -1169,6 +1191,8 @@ class DiskBudget:
                     break
                 try:
                     if not victim.retire_oldest():
+                        if not victim.retirable():
+                            continue
                         break
                 except OSError, RingError:
                     # Its files went (a temp cleaner) or cannot be removed now: the ring is let

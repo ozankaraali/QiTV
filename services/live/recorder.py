@@ -57,7 +57,6 @@ _FULL = {errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)}
 
 STOPPED, ENDED, LIMIT, SPACE, FAILED = "stopped", "ended", "limit", "space", "failed"
 FOLDER, WRITE = "folder", "write"
-REASONS = (STOPPED, ENDED, LIMIT, SPACE, FOLDER, WRITE, FAILED)
 PROGRESS_S = 5.0  # how often a growing recording tells its size (`on_progress`)
 _RETRY_S = 0.1  # before a failed read of the ring is tried again
 # A read that keeps failing ends the recording after this long (2.8.12): the session moves on

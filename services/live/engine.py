@@ -935,13 +935,15 @@ class LiveEngine(QObject):
         view.closing = True
         self._commands.put(("close", sid))
 
+    def _send_session(self, sid: str, *cmd: Any) -> None:
+        view = self._sessions.get(sid)
+        if view is not None and not view.closing and not self._shut:
+            self._commands.put(cmd)
+
     def park_session(self, sid: str) -> None:
         """Close the session's upstream and keep its buffer (2.6); `sessionParked` follows.
         Its spans and state stay until it is closed."""
-        view = self._sessions.get(sid)
-        if view is None or view.closing or self._shut:
-            return
-        self._commands.put(("park", sid))
+        self._send_session(sid, "park", sid)
 
     def resume_session(
         self,
@@ -1019,58 +1021,42 @@ class LiveEngine(QObject):
     def set_junction(self, sid: str, seconds: float) -> None:
         """Ask a raw TS session's next stream restart to take `seconds` more than its repeat
         (2.8.5: stay-live's lag goes at a cut the stream has anyway); 0 asks nothing."""
-        view = self._sessions.get(sid)
-        if view is not None and not view.closing and not self._shut:
-            self._commands.put(("junction", sid, max(0.0, float(seconds))))
+        self._send_session(sid, "junction", sid, max(0.0, float(seconds)))
 
     def set_until(self, sid: str, seq: int) -> None:
         """Move a server part's stop to media sequence `seq` (2.7: the live buffer's start
         moved, eviction): its input ends before it."""
-        view = self._sessions.get(sid)
-        if view is not None and not view.closing and not self._shut:
-            self._commands.put(("until", sid, int(seq)))
+        self._send_session(sid, "until", sid, int(seq))
 
     def set_stop(self, sid: str, stop_date: float | None, stop_s: float | None) -> None:
         """2.15: a recording part's stop moves (the live buffer's start moved on)."""
-        view = self._sessions.get(sid)
-        if view is not None and not view.closing and not self._shut:
-            self._commands.put(("stop", sid, stop_date, stop_s))
+        self._send_session(sid, "stop", sid, stop_date, stop_s)
 
     def join(self, sid: str, live_sid: str, seq: int) -> None:
         """2.15: the viewer's stream of recording part `sid` goes on, once its ring ends, into
         live session `live_sid`'s from segment `seq` (one stream, its clock running on)."""
-        view = self._sessions.get(sid)
-        if view is not None and not view.closing and not self._shut:
-            self._commands.put(("join", sid, live_sid, int(seq)))
+        self._send_session(sid, "join", sid, live_sid, int(seq))
 
     def retry_now(self, sid: str) -> None:
         """Have a session whose channel's stream is down try it again now, instead of after
         the rest of its long wait (the state's `retry_at`: the picture's Try now)."""
-        view = self._sessions.get(sid)
-        if view is not None and not view.closing and not self._shut:
-            self._commands.put(("retry_now", sid))
+        self._send_session(sid, "retry_now", sid)
 
     def keep_session(self, sid: str, label: Mapping[str, Any]) -> None:
         """Label a disk session's buffer (2.6: the channel's key), so a later helper knows
         whose it is."""
-        view = self._sessions.get(sid)
-        if view is not None and not view.closing and not self._shut:
-            self._commands.put(("keep", sid, dict(label)))
+        self._send_session(sid, "keep", sid, dict(label))
 
     def note_where(self, sid: str, where: Mapping[str, Any]) -> None:
         """Note where the user was in a disk session's buffer (2.6), for a later helper."""
-        view = self._sessions.get(sid)
-        if view is not None and not view.closing and not self._shut:
-            self._commands.put(("where", sid, dict(where)))
+        self._send_session(sid, "where", sid, dict(where))
 
     def resize_session(self, sid: str, max_bytes: int) -> None:
         """A RAM session holds up to `max_bytes` from now on (the multiview: the focused
         tile's buffer grows, the others' shrink), also when a helper restart reopens it. A
         disk session keeps the user's size."""
-        view = self._sessions.get(sid)
-        if view is None or view.closing or self._shut or max_bytes <= 0:
-            return
-        self._commands.put(("resize", sid, int(max_bytes)))
+        if max_bytes > 0:
+            self._send_session(sid, "resize", sid, int(max_bytes))
 
     def start_recording(self, sid: str, path: str, seq: int, *, max_s: float, min_free: int) -> str:
         """Record session `sid` to a new file at `path` from segment `seq` on (the module

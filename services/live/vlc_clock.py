@@ -231,10 +231,15 @@ class VlcClock:
             if held is None or held[0] * error <= 0:
                 return  # held until the next reading says whether it was an outlier
             self._held = None
-            if ms > held[1]:
-                self._learn_held(held[1], ms)  # two alike: steps of the cadence
             skipped = error > 0 and reading <= limit + _LIMIT_SLACK_S
-            if skipped and not self._matches(breaks, held[2], held[0], quantum):
+            real_skip = skipped and not self._matches(breaks, held[2], held[0], quantum)
+            if ms > held[1]:
+                if real_skip:
+                    self._learn_held(held[1], ms)  # two alike: steps of the cadence
+                else:
+                    # A stream break or clock restart: learn the cadence step after it, not the jump.
+                    self._steps.append((ms - held[1]) / 1000.0)
+            if real_skip:
                 self._estimate = reading  # VLC really skipped ahead
             else:
                 self._offset -= error  # VLC's clock restarted, or the stream's jumped

@@ -1714,13 +1714,28 @@ class _Decryptor:
         self._held = b""
 
     def update(self, data: bytes) -> bytes:
-        data = self._held + data
-        hold = len(data) % _BLOCK + _BLOCK
-        if len(data) <= hold:
-            self._held = data
+        held = self._held
+        total = len(held) + len(data)
+        hold = total % _BLOCK + _BLOCK
+        if total <= hold:
+            self._held = held + data
             return b""
-        self._held = data[-hold:]
-        return self._cipher.decrypt(data[:-hold])
+        plain_len = total - hold
+        if not held:
+            self._held = data[plain_len:]
+            return self._cipher.decrypt(memoryview(data)[:plain_len])
+        if plain_len <= len(held):
+            out = self._cipher.decrypt(held[:plain_len])
+            self._held = held[plain_len:] + data
+            return out
+        # Decrypt the boundary block covering `held` + prefix of `data`, then the bulk of `data`.
+        take = (_BLOCK - (len(held) % _BLOCK)) % _BLOCK
+        first = self._cipher.decrypt(held + data[:take])
+        rest_end = plain_len - len(held)
+        self._held = data[rest_end:]
+        if rest_end > take:
+            return first + self._cipher.decrypt(memoryview(data)[take:rest_end])
+        return first
 
     def finish(self) -> bytes:
         if len(self._held) != _BLOCK:
@@ -1892,7 +1907,6 @@ class HlsSource:
         # ... and how far past its stop it reads on while its listing goes on (2.15: its join
         # then lies inside the buffer by that much, room for the buffer's start to move on)
         self._late_s = _seconds(window.get("late_s")) if recording and window else None
-        self._listing_wait = 0.0  # 2.15: it waits at its listing's end (the reload's wait)
         self._grows = bool(window.get("grows")) if recording and window else False
         self._reload_s = _seconds(window.get("reload_s")) if recording and window else None
         self._stop_ahead = _seconds(window.get("stop_ahead_s")) if recording and window else None

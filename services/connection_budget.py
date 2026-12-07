@@ -71,6 +71,8 @@ class ConnectionBudget(QObject):
 
     def cap(self, provider_name: str, limit: Optional[int]) -> Optional[int]:
         """`limit` under what was learned for `provider_name` (None: unlimited)."""
+        if limit is not None and limit <= 0:
+            limit = None
         learned = self._learned.get(provider_name)
         if learned is None:
             return limit
@@ -83,10 +85,14 @@ class ConnectionBudget(QObject):
     @staticmethod
     def _given_limit(provider: dict[str, Any], xtream_max: Optional[int]) -> Optional[int]:
         """Streams allowed at once as the provider's settings say; None means unlimited."""
-        try:
-            override = int(provider.get("max_streams") or 0)
-        except TypeError, ValueError:
+        raw_override = provider.get("max_streams")
+        if isinstance(raw_override, bool):
             override = 0
+        else:
+            try:
+                override = int(raw_override or 0)
+            except TypeError, ValueError:
+                override = 0
         if override > 0:
             return override
         ptype = str(provider.get("type", ""))
@@ -127,6 +133,12 @@ class ConnectionBudget(QObject):
         free = limit is None or self.in_use(provider_name) < limit
         if free:
             self._take(ticket, provider_name, purpose)
+            waiting = self._waiting.get(provider_name)
+            if waiting:
+                before = len(waiting)
+                waiting[:] = [w for w in waiting if w.purpose != purpose]
+                if len(waiting) != before:
+                    self._promote(provider_name)
             return ticket
         if not queue:
             return DENIED
@@ -221,7 +233,10 @@ class ConnectionBudget(QObject):
         }
         waiting: dict[str, list[_Waiter]] = {}
         for provider, waiters in self._waiting.items():
-            waiting.setdefault(renames.of(provider), []).extend(waiters)
+            dest = waiting.setdefault(renames.of(provider), [])
+            for w in waiters:
+                dest[:] = [old for old in dest if old.purpose != w.purpose]
+                dest.append(w)
         self._waiting = waiting
         learned: dict[str, int] = {}
         for provider, limit in self._learned.items():

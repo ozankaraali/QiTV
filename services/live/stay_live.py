@@ -517,15 +517,19 @@ class LagFilter:
         rising = reported > self.rhythm
         if pending is None or (pending[1] > self.rhythm) != rising:
             pending = self._pending = (now, reported)
-        hold = max(_BURST_ON_S, 2 * reported) if rising else _BURST_OFF_S
-        if now - pending[0] >= hold - 1e-9:
-            self.rhythm, self._pending = reported, None
-            if rising:
-                self._kept = max(self._kept, reported)
-            self.burst = max(reported, self._kept)
-            self.reset()  # the window (or the closed form) changed: it starts afresh
         else:
-            self._pending = (pending[0], reported)
+            # Sustained level since `pending[0]`: min while rising (ignores 1-tick spikes),
+            # max while falling (ignores 1-tick dips).
+            sustained = min(pending[1], reported) if rising else max(pending[1], reported)
+            pending = self._pending = (pending[0], sustained)
+        value = pending[1]
+        hold = max(_BURST_ON_S, 2 * value) if rising else _BURST_OFF_S
+        if now - pending[0] >= hold - 1e-9:
+            self.rhythm, self._pending = value, None
+            if rising:
+                self._kept = max(self._kept, value)
+            self.burst = max(value, self._kept)
+            self.reset()  # the window (or the closed form) changed: it starts afresh
 
     def _measure(self, now: float, window: float) -> float:
         assert self._first is not None
@@ -652,6 +656,7 @@ class StayLive:
         self._waited = 0.0  # far behind: seconds waited for a jump that helps
         self._rate = 1.0  # last rate decided in LIVE
         self._user_rate = 1.0
+        self._eased = 1.0
         self._reopened = False
         self.rate_locked = False  # VLC cannot play this channel at another rate: 1x for good
         self.background = False  # a multiview tile without the focus: 1x, jumps only (2.2)
@@ -853,7 +858,7 @@ class StayLive:
         if self.mode is Mode.LIVE:
             return 1.0
         if self.mode is Mode.CATCHING_UP:
-            return min(self._user_rate, float(getattr(self, "_eased", self._user_rate)))
+            return min(self._user_rate, float(self._eased))
         return self._user_rate
 
     def user_seeked_back(self) -> None:
@@ -916,7 +921,7 @@ class StayLive:
                 rate = _FAST
             # (once eased it stays eased: a stall that puts it back a little never speeds it
             # up again, live 2026-11-25)
-            self._eased = rate = min(rate, getattr(self, "_eased", rate))
+            self._eased = rate = min(rate, self._eased)
             return Decision(rate)
         if buffering:
             # What the wait adds is a step, not a drift; but a VLC that runs dry again and
@@ -1374,6 +1379,10 @@ class StayLive:
         timed = nudge.limit is not None and nudge.limit <= k_now * _RAMP_EVERY_S + 1e-9
         nudge.spent = nudge.spent or (spent and not nudge.ending)
         nudge.ending = nudge.ending or spent or reached or timed
+        if nudge.ending and abs(rate - 1.0) < 1e-9:
+            self._nudge = None
+            self.absorb()
+            return False
         due = nudge.stepped is None or now - nudge.stepped >= _RAMP_EVERY_S - 1e-9
         goal = 1.0 if nudge.ending else nudge.peak
         if abs(goal - rate) < 1e-9 or not due:

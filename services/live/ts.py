@@ -22,6 +22,7 @@ import logging
 import math
 import time
 from typing import Callable
+import zlib
 
 from services.live.timeline import START_KEY, START_NONE, START_OPEN, StartQuality
 
@@ -131,7 +132,21 @@ _JUMP_SETTLE_TICKS = 10 * _CLOCK
 # discontinuity one is re-based: `ClockJoiner._decide`.)
 _JUMP_MAX_TICKS = 60 * _CLOCK
 _PCR, _PTS, _DTS = 0, 1, 2  # a timestamp's kind: each PID's PCRs, PTSs and DTSs run on apart
-_PASS, _LEAP, _JUMP, _REWRITE = 0, 1, 2, 3  # what `ClockJoiner._watched` makes of a packet
+_PASS, _LEAP, _JUMP, _REWRITE, _BEGIN = (
+    0,
+    1,
+    2,
+    3,
+    4,
+)  # what `ClockJoiner._watched` makes of a packet
+_BITREV = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
+_PUSI_NOERR_LUT = bytes(1 if (b & 0xC0) == 0x40 else 0 for b in range(256))
+_PUSI_LUT = bytes(1 if (b & 0x40) else 0 for b in range(256))
+_AFC_LUT = bytes(1 if (b & 0x20) else 0 for b in range(256))
+_SEG_FLAGS_LUT = bytes(1 if (b & 0xE0) else 0 for b in range(256))
+_RT_B3_LUT = bytes(0 if (b & 0x30) == 0x10 else 1 for b in range(256))
+_NOT_BYTE_LUT = tuple(bytes(0 if b == v else 1 for b in range(256)) for v in range(256))
+_NOT_PID_HI_LUT = tuple(bytes(0 if (b & 0xDF) == v else 1 for b in range(256)) for v in range(32))
 # ReconnectTrimmer
 _REJOIN_TAIL_BYTES = 8 * 1024 * 1024  # output kept to read the last PTS and pictures from
 _REJOIN_WINDOW_TICKS = 60 * _CLOCK  # a new connection's PTS this near the old's: one timebase
@@ -465,6 +480,91 @@ class Segmenter:
             self._read_ahead(data, 0, last)
         cut_pid = self._cut_pid
         pmt_pid = self._pmt_pid
+        # Fast path: when synced and tables are known with no scrambling run, use C-stride
+        # tables to jump directly over plain video payload packets (non-PUSI, non-AFC, clear).
+        if not searching and cut_pid is not None and scrambled == 0:
+            safe = n - n % PACKET
+            if not last and safe == n:
+                safe -= PACKET
+            if (
+                safe >= 4 * PACKET
+                and data[0:safe:PACKET].count(SYNC) == safe // PACKET
+                and (last or data[safe] == SYNC)
+            ):
+                n_pkts = safe // PACKET
+                fast_cut = cut_pid
+                m1 = data[1:safe:PACKET].translate(_NOT_PID_HI_LUT[fast_cut >> 8])
+                m2 = data[2:safe:PACKET].translate(_NOT_BYTE_LUT[fast_cut & 0xFF])
+                m3 = data[3:safe:PACKET].translate(_SEG_FLAGS_LUT)
+                mask = (
+                    int.from_bytes(m1, "little")
+                    | int.from_bytes(m2, "little")
+                    | int.from_bytes(m3, "little")
+                ).to_bytes(n_pkts, "little")
+                idx = mask.find(1, 0)
+                broke = False
+                while idx >= 0:
+                    off = idx * PACKET
+                    end = off + PACKET
+                    b1 = data[off + 1]
+                    pid = ((b1 & 0x1F) << 8) | data[off + 2]
+                    b3 = data[off + 3]
+                    if b3 & 0x20 and data[off + 4] >= 7 and data[off + 5] & 0x10 and not b1 & 0x80:
+                        pcr = _pcr_base(data, off + 6)
+                        previous = self._pcrs.get(pid)
+                        self._pcrs[pid] = pcr
+                        if (
+                            previous is not None
+                            and pts_delta(previous, pcr) < -_PCR_BACK_TICKS
+                            and not data[off + 5] & 0x80
+                        ):
+                            logger.debug(
+                                "flagged a PCR %.2f s back", -pts_delta(previous, pcr) / _CLOCK
+                            )
+                            data = data[: off + 5] + bytes([data[off + 5] | 0x80]) + data[off + 6 :]
+                        if pid != cut_pid or not b1 & 0x40:
+                            self._cover(pid | _PCR_RUN, pcr)
+                    if pid == cut_pid:
+                        if not b1 & 0x80:
+                            if b3 & 0xC0:
+                                scrambled += 1
+                                self._scrambled_total += 1
+                                self._check_scrambled(scrambled)
+                                off = end
+                                broke = True
+                                break
+                            if b1 & 0x40:
+                                silent = False
+                                cut = self._on_pusi(data[off:end], wall)
+                                if cut:
+                                    emit(run, off)
+                                    events.extend(cut)
+                                    run = off
+                                    if self._look is not None:
+                                        self._read_ahead(data, end, last)
+                    else:
+                        if pid == 0 or pid == pmt_pid:
+                            if not b1 & 0x80:
+                                self._on_psi(pid, data[off:end])
+                                cut_pid = self._cut_pid
+                                pmt_pid = self._pmt_pid
+                                if cut_pid != fast_cut:
+                                    off = end
+                                    broke = True
+                                    break
+                        elif (b1 & 0xC0) == 0x40:
+                            pts = _pes_times(data, off)[0]
+                            if pts is not None and not b3 & 0xC0:
+                                self._cover(pid, pts)
+                            if self._open and (silent or self._media_quiet(pid, pts)):
+                                silent = False
+                                logger.debug("PID %#x went quiet; cutting at PID %#x", cut_pid, pid)
+                                emit(run, off)
+                                events.extend(self._cut(None, wall, True))
+                                run = off
+                    idx = mask.find(1, idx + 1)
+                if not broke:
+                    off = safe
         while off + PACKET <= n:
             if searching or data[off] != SYNC:
                 emit(run, off)
@@ -537,23 +637,24 @@ class Segmenter:
                                 if self._look is not None:
                                     self._read_ahead(data, end, last)
             else:
-                if (b1 & 0xC0) == 0x40:  # a PES or section start without a transport error
-                    pts = _pes_start(data[off:end])[1]
-                    if pts is not None and not b3 & 0xC0:
-                        self._cover(pid, pts)
-                    if self._open and (silent or self._media_quiet(pid, pts)):
-                        silent = False
-                        logger.debug("PID %#x went quiet; cutting at PID %#x", cut_pid, pid)
-                        emit(run, off)
-                        events.extend(self._cut(None, wall, True))
-                        run = off
                 if pid == 0 or pid == pmt_pid:
                     if not b1 & 0x80:
                         self._on_psi(pid, data[off:end])
                         cut_pid = self._cut_pid
                         pmt_pid = self._pmt_pid
-                elif cut_pid is None and self._pos + off >= _TABLE_LIMIT:
-                    raise Unsupported("no program tables")
+                else:
+                    if (b1 & 0xC0) == 0x40:  # a PES start without a transport error
+                        pts = _pes_times(data, off)[0]
+                        if pts is not None and not b3 & 0xC0:
+                            self._cover(pid, pts)
+                        if self._open and (silent or self._media_quiet(pid, pts)):
+                            silent = False
+                            logger.debug("PID %#x went quiet; cutting at PID %#x", cut_pid, pid)
+                            emit(run, off)
+                            events.extend(self._cut(None, wall, True))
+                            run = off
+                    if cut_pid is None and self._pos + off >= _TABLE_LIMIT:
+                        raise Unsupported("no program tables")
             off = end
         emit(run, off)
         self._buf = data[off:]
@@ -666,15 +767,18 @@ class Segmenter:
         if rai:
             self._rai_seen = True
         if not self._open:  # the first segment, or the first after finish(), which left a gap
-            if self._is_key(rai, pts, pkt, es):
-                return self._cut_pes(pkt, rai, es, pts, wall, self._seq > 0)
+            ok, kind = self._check_key(rai, pts, pkt, es)
+            if ok:
+                return self._cut_pes(pkt, rai, es, pts, wall, self._seq > 0, kind)
             return None
         first = self._seg_pts
         if not self._pending and pts is not None and first is not None:
             delta = pts_delta(first, pts)
             if delta >= -_REORDER_TICKS:
-                if delta >= self._target and self._is_key(rai, pts, pkt, es):
-                    return self._cut_pes(pkt, rai, es, pts, wall, False)
+                if delta >= self._target:
+                    ok, kind = self._check_key(rai, pts, pkt, es)
+                    if ok:
+                        return self._cut_pes(pkt, rai, es, pts, wall, False, kind)
                 if delta >= self._forced:
                     return self._cut_pes(pkt, rai, es, pts, wall, False)
                 return None
@@ -686,7 +790,11 @@ class Segmenter:
         aged = elapsed >= self._forced_s or (
             pts is not None and ref is not None and pts_delta(ref, pts) >= self._forced
         )
-        if (due and self._is_key(rai, pts, pkt, es)) or aged:
+        if due:
+            ok, kind = self._check_key(rai, pts, pkt, es)
+            if ok:
+                return self._cut_pes(pkt, rai, es, pts, wall, True, kind)
+        if aged:
             return self._cut_pes(pkt, rai, es, pts, wall, True)
         return None
 
@@ -725,22 +833,32 @@ class Segmenter:
             return None
         return (first + carried + max(pts_delta(part_pts, pts), 0)) % _PTS_MODULO
 
-    def _is_key(self, rai: bool, pts: int | None, pkt: bytes, es: int) -> bool:
+    def _check_key(
+        self, rai: bool, pts: int | None, pkt: bytes, es: int
+    ) -> tuple[bool, int | None]:
         if self._video_pid is None:  # audio only: every audio PES with a PTS is a cut point
-            return pts is not None
+            return pts is not None, None
         kind = _classify(pkt, es, self._video_type)
         if rai:  # trust the flag unless the picture is visibly not a keyframe
-            return kind != _NOT_KEY
-        return not self._rai_seen and kind > _UNDECIDED
+            return kind != _NOT_KEY, kind
+        return not self._rai_seen and kind > _UNDECIDED, kind
 
     def _cut_pes(
-        self, pkt: bytes, rai: bool, es: int, pts: int | None, wall: float, discontinuity: bool
+        self,
+        pkt: bytes,
+        rai: bool,
+        es: int,
+        pts: int | None,
+        wall: float,
+        discontinuity: bool,
+        kind: int | None = None,
     ) -> list[Event]:
         """Cut at this cut-PID PES start; its picture tells how cleanly the segment starts."""
         events = self._cut(pts, wall, discontinuity)
         if self._video_pid is None:  # audio only: no keyframes (START_NONE)
             return events
-        kind = _classify(pkt, es, self._video_type)
+        if kind is None:
+            kind = _classify(pkt, es, self._video_type)
         quality = _quality(kind, rai)
         if quality is not None:
             self._seg_quality = quality
@@ -1031,43 +1149,51 @@ class ContinuityJoiner:
         data = self._held + data if self._held else data
         whole = len(data) - len(data) % PACKET
         self._held = data[whole:]
-        out = bytearray(data[:whole])
+        if not whole:
+            return b""
+        out: bytearray | None = None
+        last_map = self._last
+        shift_map = self._shift
+        flag_pcr = self._flag_pcr
         for at in range(0, whole, PACKET):
-            if out[at] != SYNC:
+            if data[at] != SYNC:
                 self._lost = True
+                self._flag_pcr = flag_pcr
                 rest, self._held = bytes(data[at:]), b""
-                return bytes(out[:at]) + rest
-            self._join(out, at)
-        return bytes(out)
+                return (bytes(out[:at]) if out is not None else data[:at]) + rest
+            b1 = data[at + 1]
+            b3 = data[at + 3]
+            pid = ((b1 & 0x1F) << 8) | data[at + 2]
+            afc = (b3 >> 4) & 3
+            if b1 & 0x80 or pid == 0x1FFF or afc == 0:
+                continue
+            orig_cc = b3 & 0x0F
+            last = last_map.get(pid)
+            if not afc & 1:  # adaptation only: the previous value
+                cc = orig_cc if last is None else last
+            else:
+                shift = shift_map.get(pid)
+                if shift is None:
+                    shift = 0 if last is None else (last + 1 - orig_cc) & 0x0F
+                    shift_map[pid] = shift
+                cc = (orig_cc + shift) & 0x0F
+            if cc != orig_cc:
+                if out is None:
+                    out = bytearray(data[:whole])
+                out[at + 3] = (b3 & 0xF0) | cc
+            last_map[pid] = cc
+            if flag_pcr and afc & 2 and data[at + 4] and data[at + 5] & 0x10:
+                if out is None:
+                    out = bytearray(data[:whole])
+                out[at + 5] |= 0x80
+                flag_pcr = False
+        self._flag_pcr = flag_pcr
+        return bytes(out) if out is not None else data[:whole]
 
     def end(self) -> bytes:
         """The segment ended: the partial packet held, as it came."""
         held, self._held = self._held, b""
         return held
-
-    def _join(self, out: bytearray, at: int) -> None:
-        b1, b3 = out[at + 1], out[at + 3]
-        pid = ((b1 & 0x1F) << 8) | out[at + 2]
-        afc = (b3 >> 4) & 3
-        if b1 & 0x80 or pid == 0x1FFF or afc == 0:  # errored, null or reserved: no counter
-            return
-        cc = b3 & 0x0F
-        last = self._last.get(pid)
-        if not afc & 1:  # adaptation only: the previous value
-            cc = cc if last is None else last  # the PID's first counter stays
-        else:
-            shift = self._shift.get(pid)
-            if shift is None:  # the first payload in the segment continues the PID's last
-                shift = 0 if last is None else (last + 1 - cc) & 0x0F
-                self._shift[pid] = shift
-            cc = (cc + shift) & 0x0F
-        if cc != b3 & 0x0F:
-            out[at + 3] = (b3 & 0xF0) | cc
-        self._last[pid] = cc
-        # The first PCR after a discontinuity: adaptation field, length >= 1, PCR_flag set.
-        if self._flag_pcr and afc & 2 and out[at + 4] and out[at + 5] & 0x10:
-            out[at + 5] |= 0x80
-            self._flag_pcr = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1567,6 +1693,7 @@ class RepeatTrimmer:
         # `_done` seconds of the runs before it.
         self._first: int | None = None
         self._top: int | None = None
+        self._run_ticks = 0
         self._done = 0.0
         # Media minus clock where the run passed on last brought media (its furthest PTS).
         self._ahead: float | None = None
@@ -1624,6 +1751,77 @@ class RepeatTrimmer:
         off = start = 0  # the next packet to read; the first byte not yet passed on or held
         searching = self._searching
         flags: list[tuple[int, int, int | None]] = []  # flagged packets in a row (_run_begins)
+        if not searching and self._held is None and video_pid is not None and video_pid != 0x1FFF:
+            safe = n - n % PACKET
+            if safe == n:
+                safe -= PACKET
+            if (
+                safe >= 4 * PACKET
+                and data[0:safe:PACKET].count(SYNC) == safe // PACKET
+                and data[safe] == SYNC
+            ):
+                n_pkts = safe // PACKET
+                m1 = data[1:safe:PACKET].translate(_NOT_PID_HI_LUT[video_pid >> 8])
+                m2 = data[2:safe:PACKET].translate(_NOT_BYTE_LUT[video_pid & 0xFF])
+                m3 = data[3:safe:PACKET].translate(_RT_B3_LUT)
+                mask = (
+                    int.from_bytes(m1, "little")
+                    | int.from_bytes(m2, "little")
+                    | int.from_bytes(m3, "little")
+                ).to_bytes(n_pkts, "little")
+                rt_counters = self._counters
+                prev_idx = 0
+                idx = mask.find(1, 0)
+                broke = False
+                while idx >= 0:
+                    if idx > prev_idx:
+                        rt_counters[video_pid] = data[(idx - 1) * PACKET + 3] & 0x0F
+                    off = idx * PACKET
+                    end = off + PACKET
+                    b1, b3 = data[off + 1], data[off + 3]
+                    if not b1 & 0x80:
+                        pid = ((b1 & 0x1F) << 8) | data[off + 2]
+                        pcr = None
+                        if b3 & 0x20 and data[off + 4]:
+                            if data[off + 5] & 0x80:
+                                if flags and flags[-1][0] + PACKET != off:
+                                    flags.clear()
+                                flags.append((off, pid, rt_counters.get(pid)))
+                            if data[off + 4] >= 7 and data[off + 5] & 0x10:
+                                pcr = _pcr_base(data, off + 6)
+                        pts = _pes_times(data, off)[0] if b1 & 0x40 else None
+                        if pcr is not None or pts is not None:
+                            start = self._timed(
+                                now, data, off, start, pieces, pid, pcr, pts, video_pid, flags
+                            )
+                            if pid == video_pid and pts is not None and self._held is not None:
+                                if self._confirmed:
+                                    self._advance(pts)
+                                    rai, _, es = _pes_start(data[off:end])
+                                    key = _trim_key(data[off:end], rai, es, video_type)
+                                    if key is not False:
+                                        self._keys.append(
+                                            (len(self._held) + off - start, pts, bool(key))
+                                        )
+                            if pid == video_pid and pts is not None and self._held is None:
+                                self._advance(pts)
+                            if pcr is not None:
+                                self._pcrs[pid] = pcr
+                            if pts is not None:
+                                self._pts[pid] = pts
+                        if b3 & 0x10 and pid != 0x1FFF:
+                            c_map = self._counters if self._held is None else self._held_counters
+                            c_map[pid] = b3 & 0x0F
+                    prev_idx = idx + 1
+                    if self._held is not None:
+                        off = end
+                        broke = True
+                        break
+                    idx = mask.find(1, prev_idx)
+                if not broke:
+                    if n_pkts > prev_idx:
+                        rt_counters[video_pid] = data[(n_pkts - 1) * PACKET + 3] & 0x0F
+                    off = safe
         while off + PACKET <= n:
             if searching or data[off] != SYNC:
                 found = _find_sync(data, off)
@@ -1823,6 +2021,7 @@ class RepeatTrimmer:
         self._runs.append(self._run_media())
         self._done += self._runs[-1]
         self._first = self._top = self._video_back
+        self._run_ticks = 0
         self._samples = [(self._held_at, 0.0)]
         self._settle = None
         if self._before is None:
@@ -1856,6 +2055,7 @@ class RepeatTrimmer:
         self._runs.append(self._run_media())
         self._done += self._runs[-1]
         self._first = self._top = None
+        self._run_ticks = 0
         if self._joiner is not None:
             self._joiner.segment()  # the counters run on across it, too
         return pieces
@@ -1881,17 +2081,19 @@ class RepeatTrimmer:
     def _advance(self, pts: int) -> None:
         if self._first is None or self._top is None:
             self._first = self._top = pts
+            self._run_ticks = 0
             return
         step = pts_delta(self._top, pts)
         if step > 0:
             self._frame = min(self._frame, step) if step < _CLOCK else self._frame
             self._top = pts
+            self._run_ticks += step
 
     def _run_media(self) -> float:
         """Seconds of the current run from its first PTS to its furthest, plus a frame."""
         if self._first is None or self._top is None:
             return 0.0
-        return (pts_delta(self._first, self._top) + self._frame) / _CLOCK
+        return (self._run_ticks + self._frame) / _CLOCK
 
     def _note(self, now: float) -> None:
         """Media passed on minus clock, taken when the run's media went further (before a
@@ -1990,6 +2192,8 @@ class RepeatTrimmer:
             at, pts = drop
             kept = _kept_from(bytes(held), at, pts, self._program()[0], self._held_pos, ranges)
             self._first = pts  # what passed on of the run starts here
+            if first is not None:
+                self._run_ticks = max(0, self._run_ticks - max(0, pts_delta(first, pts)))
         joiner = self._joiner
         if self._join_counters and drop is not None:
             if joiner is None:
@@ -2186,12 +2390,19 @@ class Loop:
 class _Unit:
     """A PES `LoopTrimmer` reads: where its first packet is (an input offset), its PTS, whether
     it is a keyframe (a picture; None: a RAI picture its first packet left undecided, which its
-    bytes tell once read whole, `_trim_key`), and its ES bytes so far."""
+    bytes tell once read whole, `_trim_key`), its streaming CRC32/Adler32/size digest, and
+    up to `_LOOK_AHEAD` ES bytes when `key is None`."""
 
     at: int
     pts: int | None
     key: bool | None
-    parts: list[bytes | bytearray]
+    crc: int
+    adler: int
+    size: int
+    head: bytearray | None = None
+
+    def digest(self) -> int:
+        return hash((self.crc, self.adler, self.size))
 
 
 _PASSING, _HOLDING, _DROPPING = 0, 1, 2  # LoopTrimmer's states
@@ -2263,6 +2474,7 @@ class LoopTrimmer:
         # The bytes not yet passed on or dropped, from input offset `_base` on: from the picture
         # being read (passing or dropping), or from a run's first picture (holding).
         self._held = bytearray()
+        self._head = 0
         self._base = 0
         self._scan = 0  # the input offset of the next packet to read
         self._searching = True  # the next packet start must be proven by three sync bytes
@@ -2354,7 +2566,92 @@ class LoopTrimmer:
         held += chunk
         video, video_type = self._program()
         reading = self._reading
-        off = self._scan - self._base
+        off = self._head + (self._scan - self._base)
+        z_crc32 = zlib.crc32
+        z_adler32 = zlib.adler32
+        if not self._searching and video is not None:
+            avail = len(held) - off
+            whole = avail - avail % PACKET
+            if (
+                whole >= 4 * PACKET
+                and held[off : off + whole : PACKET].count(SYNC) == whole // PACKET
+            ):
+                n_pkts = whole // PACKET
+                end_off = off + whole
+                m1 = held[off + 1 : end_off : PACKET].translate(_NOT_PID_HI_LUT[video >> 8])
+                m2 = held[off + 2 : end_off : PACKET].translate(_NOT_BYTE_LUT[video & 0xFF])
+                m3 = held[off + 3 : end_off : PACKET].translate(_RT_B3_LUT)
+                mask = (
+                    int.from_bytes(m1, "little")
+                    | int.from_bytes(m2, "little")
+                    | int.from_bytes(m3, "little")
+                ).to_bytes(n_pkts, "little")
+                base_off = off
+                prev_idx = 0
+                idx = mask.find(1, 0)
+                broke = False
+                while idx >= 0:
+                    if idx > prev_idx and self._picture is not None:
+                        pic = self._picture
+                        u_crc, u_adler, u_size = pic.crc, pic.adler, pic.size
+                        u_head = pic.head
+                        with memoryview(held) as mv:
+                            for j in range(
+                                base_off + prev_idx * PACKET, base_off + idx * PACKET, PACKET
+                            ):
+                                with mv[j + 4 : j + PACKET] as sl:
+                                    u_crc = z_crc32(sl, u_crc)
+                                    u_adler = z_adler32(sl, u_adler)
+                                    u_size += 184
+                                    if u_head is not None and len(u_head) < _LOOK_AHEAD:
+                                        u_head += sl
+                        pic.crc, pic.adler, pic.size = u_crc, u_adler, u_size
+                    cur = base_off + idx * PACKET
+                    b1 = held[cur + 1]
+                    if not b1 & 0x80:
+                        pid = ((b1 & 0x1F) << 8) | held[cur + 2]
+                        if b1 & 0x40:
+                            if pid == video:
+                                at = self._base + (cur - self._head)
+                                self._picture_starts(cur, video_type, out)
+                                new_cur = self._head + (at - self._base)
+                                if new_cur != cur:
+                                    off = new_cur + PACKET
+                                    broke = True
+                                    break
+                            elif _starts_pes(held, cur):
+                                self._sound_starts(pid, cur)
+                        else:
+                            unit = self._picture if pid == video else reading.get(pid)
+                            b3 = held[cur + 3]
+                            if unit is not None and b3 & 0x10:
+                                start = cur + 5 + held[cur + 4] if b3 & 0x20 else cur + 4
+                                if start < cur + PACKET:
+                                    with memoryview(held) as mv, mv[start : cur + PACKET] as sl:
+                                        unit.crc = z_crc32(sl, unit.crc)
+                                        unit.adler = z_adler32(sl, unit.adler)
+                                        unit.size += cur + PACKET - start
+                                        if unit.head is not None and len(unit.head) < _LOOK_AHEAD:
+                                            unit.head += sl
+                    prev_idx = idx + 1
+                    idx = mask.find(1, prev_idx)
+                if not broke:
+                    if n_pkts > prev_idx and self._picture is not None:
+                        pic = self._picture
+                        u_crc, u_adler, u_size = pic.crc, pic.adler, pic.size
+                        u_head = pic.head
+                        with memoryview(held) as mv:
+                            for j in range(
+                                base_off + prev_idx * PACKET, base_off + n_pkts * PACKET, PACKET
+                            ):
+                                with mv[j + 4 : j + PACKET] as sl:
+                                    u_crc = z_crc32(sl, u_crc)
+                                    u_adler = z_adler32(sl, u_adler)
+                                    u_size += 184
+                                    if u_head is not None and len(u_head) < _LOOK_AHEAD:
+                                        u_head += sl
+                        pic.crc, pic.adler, pic.size = u_crc, u_adler, u_size
+                    off = end_off
         while off + PACKET <= len(held):
             if self._searching or held[off] != SYNC:
                 found = _find_sync(held, off)
@@ -2369,9 +2666,11 @@ class LoopTrimmer:
                 pid = ((b1 & 0x1F) << 8) | held[off + 2]
                 if b1 & 0x40:
                     if pid == video:
-                        at = self._base + off
+                        at = self._base + (off - self._head)
                         self._picture_starts(off, video_type, out)
-                        off = at - self._base  # what was settled left `held`
+                        off = self._head + (
+                            at - self._base
+                        )  # what was settled moved `_head`/`held`
                     elif _starts_pes(held, off):
                         self._sound_starts(pid, off)
                 else:
@@ -2380,9 +2679,14 @@ class LoopTrimmer:
                     if unit is not None and b3 & 0x10:
                         start = off + 5 + held[off + 4] if b3 & 0x20 else off + 4
                         if start < off + PACKET:
-                            unit.parts.append(held[start : off + PACKET])
+                            with memoryview(held) as mv, mv[start : off + PACKET] as sl:
+                                unit.crc = z_crc32(sl, unit.crc)
+                                unit.adler = z_adler32(sl, unit.adler)
+                                unit.size += off + PACKET - start
+                                if unit.head is not None and len(unit.head) < _LOOK_AHEAD:
+                                    unit.head += sl
             off += PACKET
-        self._scan = self._base + off
+        self._scan = self._base + (off - self._head)
         if self._picture is not None and self._since > _LOOP_SOUND_WAIT:
             self._stalled(self._picture, out)
         elif self._picture is None and self._state == _DROPPING:
@@ -2392,6 +2696,7 @@ class LoopTrimmer:
                 self._settle(self._scan, out, drop=True)  # no picture is read: nothing waits
         if self._state == _PASSING and self._picture is None:
             self._settle(self._scan, out, drop=False)  # no picture is read: nothing waits
+        self._compact(out)
 
     def _stalled(self, picture: _Unit, out: list[list[bytes]]) -> None:
         """No picture followed `picture` while `_LOOP_SOUND_WAIT` other PES began (the video
@@ -2407,15 +2712,46 @@ class LoopTrimmer:
 
     def _picture_starts(self, off: int, video_type: int | None, out: list[list[bytes]]) -> None:
         """A picture begins at `off` in `held`: the one before it was read whole."""
-        at = self._base + off
-        pkt = bytes(self._held[off : off + PACKET])
-        rai, pts, es = _pes_start(pkt)
+        at = self._base + (off - self._head)
+        held = self._held
+        b3 = held[off + 3]
+        afc = (b3 >> 4) & 3
+        rai = False
+        start = off + 4
+        end = off + PACKET
+        pts: int | None = None
+        dts: int | None = None
+        es = PACKET
+        if afc & 2:
+            length = held[off + 4]
+            if length <= PACKET - 5:
+                rai = length > 0 and bool(held[off + 5] & 0x40)
+                start = off + 5 + length
+            else:
+                start = end
+        if afc & 1 and start + 9 <= end and held[start : start + 3] == _START_CODE:
+            header_length = held[start + 8]
+            es = (start - off) + 9 + header_length
+            if (held[start + 6] & 0xC0) == 0x80 and header_length >= 5 and start + 14 <= end:
+                flags = held[start + 7] >> 6
+                if flags & 2:
+                    pts = _timestamp(held, start + 9)
+                    if flags == 3 and start + 19 <= end:
+                        dts = _timestamp(held, start + 14)
+        key: bool | None = False
+        if self._state != _PASSING:
+            key = _trim_key(bytes(held[off:end]), rai, es, video_type)
         previous = self._picture
-        self._picture = _Unit(
-            at, pts, _trim_key(pkt, rai, es, video_type), [pkt[es:]] if es < PACKET else []
-        )
+        if es < PACKET:
+            with memoryview(held) as mv, mv[off + es : end] as sl:
+                u_crc = zlib.crc32(sl)
+                u_adler = zlib.adler32(sl)
+                u_size = PACKET - es
+                u_head = bytearray(sl) if key is None else None
+        else:
+            u_crc, u_adler, u_size, u_head = 0, 1, 0, (bytearray() if key is None else None)
+        self._picture = _Unit(at, pts, key, u_crc, u_adler, u_size, u_head)
         self._since = 0
-        dts = _pes_times(pkt, 0)[1] if pts is not None else None
         decoded = pts if dts is None else dts
         if decoded is not None:
             if self._last_time is not None:
@@ -2424,19 +2760,51 @@ class LoopTrimmer:
                     self._frame = step
             self._last_time = decoded
         if previous is not None:
-            self._judge(previous, hash(b"".join(previous.parts)), at, out)
+            self._judge(previous, previous.digest(), at, out)
 
     def _sound_starts(self, pid: int, off: int) -> None:
         """A PES of another PID begins at `off` in `held`: the one before it was read whole."""
         self._pes_pids.add(pid)
-        pkt = bytes(self._held[off : off + PACKET])
-        _, pts, es = _pes_start(pkt)
+        held = self._held
+        end = off + PACKET
+        b3 = held[off + 3]
+        afc = (b3 >> 4) & 3
+        start = off + 4
+        pts: int | None = None
+        es = PACKET
+        if afc & 2:
+            length = held[off + 4]
+            start = off + 5 + length if length <= PACKET - 5 else end
+        if afc & 1 and start + 9 <= end and held[start : start + 3] == _START_CODE:
+            header_length = held[start + 8]
+            es = (start - off) + 9 + header_length
+            if (
+                (held[start + 6] & 0xC0) == 0x80
+                and held[start + 7] & 0x80
+                and header_length >= 5
+                and start + 14 <= end
+            ):
+                pts = _timestamp(held, start + 9)
         previous = self._reading.get(pid)
-        self._reading[pid] = _Unit(self._base + off, pts, False, [pkt[es:]] if es < PACKET else [])
+        if es < PACKET:
+            with memoryview(held) as mv, mv[off + es : end] as sl:
+                u_crc = zlib.crc32(sl)
+                u_adler = zlib.adler32(sl)
+                u_size = PACKET - es
+        else:
+            u_crc, u_adler, u_size = 0, 1, 0
+        self._reading[pid] = _Unit(
+            self._base + (off - self._head),
+            pts,
+            False,
+            u_crc,
+            u_adler,
+            u_size,
+        )
         self._since += 1
         if previous is None:
             return
-        digest = hash(b"".join(previous.parts))
+        digest = previous.digest()
         seen = self._sound_at.get(digest) is not None
         number = self._sound_count
         slot = number % _LOOP_WINDOW_SOUND
@@ -2509,7 +2877,7 @@ class LoopTrimmer:
                 verdict = self._verdict()
                 if verdict:
                     self._drop_run(end, out)
-                elif verdict is not None or len(self._held) >= _LOOP_HOLD_BYTES:
+                elif verdict is not None or len(self._held) - self._head >= _LOOP_HOLD_BYTES:
                     self._rejected = (back, number + 1)
                     self._release(end, out)
                 return
@@ -2537,7 +2905,8 @@ class LoopTrimmer:
         """Whether a picture read whole is a keyframe: a RAI picture its first packet left
         undecided is one unless its bytes show a picture that is not intra (`_trim_key`)."""
         if picture.key is None:
-            kind = _classify(b"".join(picture.parts)[:_LOOK_AHEAD], 0, self._program()[1])
+            head = bytes(picture.head[:_LOOK_AHEAD]) if picture.head is not None else b""
+            kind = _classify(head, 0, self._program()[1])
             picture.key = kind != _NOT_KEY
         return picture.key
 
@@ -2617,6 +2986,7 @@ class LoopTrimmer:
     def _end_input(self, out: list[list[bytes]]) -> None:
         """No byte read so far joins the next: what is held passes on as it came, or goes
         during a loop (its sound that still passed ends here). The counters run on across."""
+        self._compact(out)
         end = self._base + len(self._held)
         if self._state == _DROPPING:
             self._run_pictures += self._picture is not None  # the picture cut short goes too
@@ -2626,6 +2996,7 @@ class LoopTrimmer:
             if self._state == _HOLDING:
                 self._release(end, out)
             self._settle(end, out, drop=False)
+        self._compact(out)
         if self._joiner is not None:
             out[-1].append(self._joiner.end())
             self._joiner.segment()
@@ -2653,7 +3024,7 @@ class LoopTrimmer:
     def _latest(self, digest: int) -> int | None:
         """The number of the latest picture in the window with this digest."""
         number = self._picture_at.get(digest)
-        if number is None or self._count - number > self._window():
+        if number is None or self._count - number >= self._window():
             return None
         return number
 
@@ -2675,6 +3046,13 @@ class LoopTrimmer:
 
     # -- passing on and dropping -----------------------------------------------------------
 
+    def _compact(self, out: list[list[bytes]]) -> None:
+        """Flush buffered passing bytes and compact `_held` in one memmove."""
+        if self._head:
+            self._emit(bytes(self._held[: self._head]), out)
+            del self._held[: self._head]
+            self._head = 0
+
     def _settle(self, upto: int, out: list[list[bytes]], *, drop: bool) -> None:
         """Pass on or drop the held bytes before input offset `upto` (through `_filter` when
         dropping, or passing while the sound after a loop is judged)."""
@@ -2682,10 +3060,11 @@ class LoopTrimmer:
         if n <= 0:
             return
         if drop or self._gate is not None:
+            self._compact(out)
             self._filter(n, out, drop)
+            del self._held[:n]
         else:
-            self._emit(bytes(self._held[:n]), out)
-        del self._held[:n]
+            self._head += n
         self._base = upto
 
     def _emit(self, data: bytes, out: list[list[bytes]]) -> None:
@@ -2959,36 +3338,135 @@ class ClockJoiner:
         data = self._buf + data if self._buf else data
         n = len(data)
         off = run = 0  # the next packet; the first byte not yet passed on or pending
+        counters = self._counters
+        watching = self._watching
+        if (
+            self._pending is None
+            and not self._searching
+            and self._settle is None
+            and (self._active or (video_pid is not None and video_pid != 0x1FFF))
+        ):
+            whole = n - n % PACKET
+            if whole >= 4 * PACKET and data[0:whole:PACKET].count(SYNC) == whole // PACKET:
+                n_pkts = whole // PACKET
+                active = self._active
+                if active:
+                    if watching:
+                        m1 = data[1:whole:PACKET].translate(_PUSI_LUT)
+                        m3 = data[3:whole:PACKET].translate(_AFC_LUT)
+                        mask = (
+                            int.from_bytes(m1, "little") | int.from_bytes(m3, "little")
+                        ).to_bytes(n_pkts, "little")
+                    else:
+                        mask = data[1:whole:PACKET].translate(_PUSI_LUT)
+                else:
+                    assert video_pid is not None
+                    m1 = data[1:whole:PACKET].translate(_NOT_PID_HI_LUT[video_pid >> 8])
+                    m2 = data[2:whole:PACKET].translate(_NOT_BYTE_LUT[video_pid & 0xFF])
+                    m3 = data[3:whole:PACKET].translate(_RT_B3_LUT)
+                    mask = (
+                        int.from_bytes(m1, "little")
+                        | int.from_bytes(m2, "little")
+                        | int.from_bytes(m3, "little")
+                    ).to_bytes(n_pkts, "little")
+                prev_idx = 0
+                idx = mask.find(1, 0)
+                broke = False
+                while idx >= 0:
+                    if not active and idx > prev_idx:
+                        assert video_pid is not None
+                        counters[video_pid] = data[(idx - 1) * PACKET + 3] & 0x0F
+                    off = idx * PACKET
+                    end = off + PACKET
+                    b1 = data[off + 1]
+                    pid = ((b1 & 0x1F) << 8) | data[off + 2]
+                    video = bool(pid == video_pid and b1 & 0x40)
+                    timed = watching and (
+                        b1 & 0x40
+                        or (data[off + 3] & 0x20 and data[off + 4] >= 7 and data[off + 5] & 0x10)
+                    )
+                    if timed:
+                        verdict, packet = self._watched(
+                            data, off, pid, pid == video_pid, held=False
+                        )
+                        if verdict != _PASS:
+                            if run < off:
+                                self._place(data[run:off], out)
+                            if verdict == _LEAP:
+                                self._pending = [data[off:end]]
+                            elif verdict == _BEGIN:
+                                self._begin()
+                                places = _stamps(data, off)
+                                ref = _reference(places) if pid == video_pid else None
+                                self._put(self._settled(data[off:end], pid, places, ref), out)
+                            else:
+                                self._put(packet, out)
+                            off = run = end
+                            broke = True
+                            break
+                    if not active:
+                        b3 = data[off + 3]
+                        if b3 & 0x10 and not b1 & 0x80 and pid != 0x1FFF:
+                            counters[pid] = b3 & 0x0F
+                    if video and not timed:
+                        self._follow(data, off)
+                    prev_idx = idx + 1
+                    idx = mask.find(1, prev_idx)
+                if not broke:
+                    if not active and n_pkts > prev_idx:
+                        assert video_pid is not None
+                        counters[video_pid] = data[(n_pkts - 1) * PACKET + 3] & 0x0F
+                    off = whole
         while off + PACKET <= n:
             if self._searching or data[off] != SYNC:
                 found = _find_sync(data, off)
                 if found < 0:
-                    off, self._searching = max(off, n - 2 * PACKET), True
+                    if run < off:
+                        self._place(data[run:off], out)
+                    stop = max(off, n - 2 * PACKET)
+                    if stop > off:
+                        out.append(data[off:stop])
+                    off = run = stop
+                    self._searching = True
                     break
-                off, self._searching = found, False
+                if run < off:
+                    self._place(data[run:off], out)
+                if found > off:
+                    out.append(data[off:found])
+                off = run = found
+                self._searching = False
                 continue
             end = off + PACKET
             b1 = data[off + 1]
             pid = ((b1 & 0x1F) << 8) | data[off + 2]
             video = bool(pid == video_pid and b1 & 0x40)
-            timed = self._watching and (
+            timed = watching and (
                 b1 & 0x40 or (data[off + 3] & 0x20 and data[off + 4] >= 7 and data[off + 5] & 0x10)
             )
             if self._pending is None:
                 if timed:
-                    if run < off:  # passed on before a jump may change the offset
+                    if self._settle is not None and run < off:
                         self._place(data[run:off], out)
                         run = off
                     verdict, packet = self._watched(data, off, pid, pid == video_pid, held=False)
                     if verdict != _PASS:
+                        if run < off:
+                            self._place(data[run:off], out)
                         if verdict == _LEAP:  # held from here until a picture jumps
                             self._pending = [data[off:end]]
+                        elif verdict == _BEGIN:
+                            self._begin()
+                            places = _stamps(data, off)
+                            ref = _reference(places) if pid == video_pid else None
+                            self._put(self._settled(data[off:end], pid, places, ref), out)
                         else:  # _REWRITE: after a jump, each timestamp on its own
                             self._put(packet, out)
                         off = run = end
                         continue
                 if not self._active:
-                    self._count(data, off)
+                    b3 = data[off + 3]
+                    if b3 & 0x10 and not b1 & 0x80 and pid != 0x1FFF:
+                        counters[pid] = b3 & 0x0F
                 if video and not timed:
                     self._follow(data, off)
                 off = end
@@ -3015,6 +3493,10 @@ class ClockJoiner:
         if run < off:
             self._place(data[run:off], out)
         self._buf = data[off:]
+        if not out:
+            return [b""]
+        if len(out) == 1 and out[0] is not None:
+            return [out[0]]
         pieces: list[bytes] = []
         piece: list[bytes] = []
         for item in out:
@@ -3291,8 +3773,7 @@ class ClockJoiner:
                 self._leap = (new, step, unexplained, last)
                 if held:
                     return _JUMP, b""
-                self._begin()
-                return _REWRITE, self._settled(data[off : off + PACKET], pid, places, ref)
+                return _BEGIN, b""
         leapt = not held and self._seasoned() and self._leaps(pid, places, ref, offset)
         if leapt:
             self._held = (self._watch.copy(), self._follow_state())
@@ -3450,6 +3931,7 @@ class ClockJoiner:
         buf = bytearray(packet)
         chosen: dict[int, int] = {}
         first = ref[0] if ref is not None else -1
+        prev_last_dts = self._last_dts
         for kind, at, value in sorted(places, key=lambda place: place[0] != first):
             moved = (value + new) % _PTS_MODULO
             value_out = self._nearer((pid, kind), (value + old) % _PTS_MODULO, moved)
@@ -3462,6 +3944,7 @@ class ClockJoiner:
                 self._advance(value_out)
                 self._last_dts = value_out
         if ref is not None:
+            self._last_dts = prev_last_dts
             pts = next(value for kind, _, value in places if kind == _PTS)
             self._followed(pts, chosen[_PTS], chosen.get(_DTS))
         self._record(pid, chosen, ref is None)
@@ -3559,11 +4042,26 @@ class ClockJoiner:
             out.append(data)
             return
         buf = bytearray(data)
-        at, n, start = 0, len(buf), 0
+        n = len(buf)
+        offset = self._offset
+        if n % PACKET == 0 and n >= 4 * PACKET and data[0:n:PACKET].count(SYNC) == n // PACKET:
+            n_pkts = n // PACKET
+            m1 = data[1:n:PACKET].translate(_PUSI_LUT)
+            m3 = data[3:n:PACKET].translate(_AFC_LUT)
+            mask = (int.from_bytes(m1, "little") | int.from_bytes(m3, "little")).to_bytes(
+                n_pkts, "little"
+            )
+            idx = mask.find(1, 0)
+            while idx >= 0:
+                _shift_packet(buf, idx * PACKET, offset)
+                idx = mask.find(1, idx + 1)
+            self._join(bytes(buf), out)
+            return
+        at, start = 0, 0
         while at < n:
             if at + PACKET <= n and buf[at] == SYNC:
                 if buf[at + 1] & 0x40 or buf[at + 3] & 0x20:
-                    _shift_packet(buf, at, self._offset)
+                    _shift_packet(buf, at, offset)
                 at += PACKET
                 continue
             # Out of packet sync (a desync inside the run, or the input's partial tail): the
@@ -3678,8 +4176,13 @@ def _pes_times(pkt: bytes | bytearray, off: int) -> tuple[int | None, int | None
 
 
 def _timestamp(data: bytes | bytearray, at: int) -> int:
-    b = data[at : at + 5]
-    return ((b[0] >> 1) & 7) << 30 | b[1] << 22 | (b[2] >> 1) << 15 | b[3] << 7 | b[4] >> 1
+    return (
+        ((data[at] >> 1) & 7) << 30
+        | data[at + 1] << 22
+        | (data[at + 2] >> 1) << 15
+        | data[at + 3] << 7
+        | data[at + 4] >> 1
+    )
 
 
 def _write_timestamp(buf: bytearray, at: int, value: int) -> None:
@@ -3720,10 +4223,10 @@ def _shift_packet(buf: bytearray, at: int, offset: int) -> None:
         return
     flags = buf[start + 7] >> 6
     if flags & 2:
-        pts = (_timestamp(bytes(buf[start + 9 : start + 14]), 0) + offset) % _PTS_MODULO
+        pts = (_timestamp(buf, start + 9) + offset) % _PTS_MODULO
         _write_timestamp(buf, start + 9, pts)
         if flags == 3 and start + 19 <= end:
-            dts = (_timestamp(bytes(buf[start + 14 : start + 19]), 0) + offset) % _PTS_MODULO
+            dts = (_timestamp(buf, start + 14) + offset) % _PTS_MODULO
             _write_timestamp(buf, start + 14, dts)
 
 
@@ -3827,6 +4330,8 @@ class CodecRelabeler:
         self._managed = False  # a renaming came: the version_number is this stage's
         self._version: int | None = None  # the last version_number written
         self._written = b""  # the last section written, but for its version and CRC
+        self._last_pat = b""
+        self._last_pmt = b""
         self.renamings: deque[tuple[int, int, int]] = deque(maxlen=_TRIMS_KEPT)  # (PID, from, to)
         self.moves: deque[tuple[int, int]] = deque(maxlen=_TRIMS_KEPT)  # (PID, PID written)
 
@@ -3836,6 +4341,40 @@ class CodecRelabeler:
         out: bytearray | None = None
         n = len(data)
         off = 0
+        whole = n - n % PACKET
+        if (
+            not self._moved
+            and whole >= 4 * PACKET
+            and data[0:whole:PACKET].count(SYNC) == whole // PACKET
+        ):
+            pusi = data[1:whole:PACKET].translate(_PUSI_NOERR_LUT)
+            idx = pusi.find(1, 0)
+            broke = False
+            while idx >= 0:
+                off = idx * PACKET
+                b1 = data[off + 1]
+                pid = ((b1 & 0x1F) << 8) | data[off + 2]
+                if pid in self._declared:
+                    self._sniff(pid, data, off)
+                elif pid == 0:
+                    self._on_pat(data, off)
+                elif pid == self._pmt_pid:
+                    done = self._on_pmt(data, off)
+                    if done is None and n - off <= _RELABEL_HOLD_PACKETS * PACKET:
+                        self._buf = data[off:]
+                        return bytes(out[:off]) if out is not None else data[:off]
+                    if done:
+                        if out is None:
+                            out = bytearray(data)
+                        for at, value in done:
+                            out[at] = value
+                    if self._moved:
+                        off += PACKET
+                        broke = True
+                        break
+                idx = pusi.find(1, idx + 1)
+            if not broke:
+                off = whole
         while off + PACKET <= n:
             if data[off] != SYNC:
                 found = data.find(_SYNC_BYTE, off + 1)
@@ -3882,14 +4421,18 @@ class CodecRelabeler:
 
     def _on_pat(self, data: bytes, off: int) -> None:
         section = _section_at(data, off)
-        if section is None or section[0] != 0x00 or _crc32(section):
+        if section is None or section == self._last_pat:
             return
+        if section[0] != 0x00 or _crc32(section):
+            return
+        self._last_pat = section
         for i in range(8, len(section) - 4 - 3, 4):
             program = (section[i] << 8) | section[i + 1]
             if program:  # program 0 is the network table
                 pmt_pid = ((section[i + 2] & 0x1F) << 8) | section[i + 3]
                 if pmt_pid != self._pmt_pid:
                     self._pmt_pid = pmt_pid
+                    self._last_pmt = b""
                     self._declared.clear()
                     self._renamed.clear()
                     self._streak.clear()
@@ -3905,12 +4448,31 @@ class CodecRelabeler:
     def _on_pmt(self, data: bytes, off: int) -> list[tuple[int, int]] | None:
         """Read the PMT section starting at `off`: its streams' declared types, and the bytes
         to change ((offset in `data`, value)); None while it ends beyond `data`."""
-        places = _section_places(data, off, self._pmt_pid)
-        if places is None:
-            return None
-        section = bytearray(data[at] for at in places)
-        if len(section) < 16 or section[0] != 0x02 or _crc32(bytes(section)):
-            return []
+        raw = _section_at(data, off)
+        if raw is not None:
+            if (
+                raw == self._last_pmt
+                and not self._managed
+                and not self._renamed
+                and not self._move
+                and not self._moved
+            ):
+                return []
+            if len(raw) < 16 or raw[0] != 0x02 or _crc32(raw):
+                return []
+            afc = (data[off + 3] >> 4) & 3
+            start = off + (5 + data[off + 4] if afc & 2 else 4)
+            begin = start + 1 + data[start]
+            places: list[int] | None = None
+            section = bytearray(raw)
+        else:
+            places = _section_places(data, off, self._pmt_pid)
+            if places is None:
+                return None
+            section = bytearray(data[at] for at in places)
+            if len(section) < 16 or section[0] != 0x02 or _crc32(bytes(section)):
+                return []
+            begin = 0
         if self._program is not None and (section[3] << 8) | section[4] != self._program:
             return []  # another program's map on the same PID
         if not section[5] & 1:
@@ -3969,9 +4531,18 @@ class CodecRelabeler:
                 version = self._version
         self._version, self._written = version, written
         if not self._managed:
+            if raw is not None:
+                self._last_pmt = raw
             return []
+        self._last_pmt = b""
         section[5] = (section[5] & 0xC1) | (version << 1)
         section[-4:] = _crc32(bytes(section[:-4])).to_bytes(4, "big")
+        if places is None:
+            return [
+                (begin + k, section[k])
+                for k in range(len(section))
+                if section[k] != data[begin + k]
+            ]
         return [(at, section[k]) for k, at in enumerate(places) if section[k] != data[at]]
 
     def _sniff(self, pid: int, data: bytes, off: int) -> None:
@@ -4205,6 +4776,9 @@ class SoundClock:
         self._pcr: int | None = None  # the latest PCR base
         self._pcrs = 0  # PCRs seen, to tell a PCR that stood still
         self._leads: deque[int] = deque(maxlen=_SOUND_KEEP)  # pictures' stamps less the PCR
+        self._lead_median: int | None = None
+        self._last_pat = b""
+        self._last_pmt = b""
         self._orphans = bytearray()  # waiting sound of a PID the map dropped: it leaves next
         self.restamped: deque[tuple[int, float, float]] = deque(maxlen=_TRIMS_KEPT)
         self.held_lumps = 0  # 2.9.5: times sound came early and waited for its pictures
@@ -4221,6 +4795,90 @@ class SoundClock:
             pieces, self._orphans = [bytes(self._orphans)], bytearray()
         n = len(data)
         off = 0
+        whole = n - n % PACKET
+        fast_video = self._video_pid
+        if (
+            fast_video is not None
+            and whole >= 4 * PACKET
+            and data[0:whole:PACKET].count(SYNC) == whole // PACKET
+        ):
+            n_pkts = whole // PACKET
+            m1 = data[1:whole:PACKET].translate(_NOT_PID_HI_LUT[fast_video >> 8])
+            m2 = data[2:whole:PACKET].translate(_NOT_BYTE_LUT[fast_video & 0xFF])
+            m3 = data[3:whole:PACKET].translate(_AFC_LUT)
+            mask = (
+                int.from_bytes(m1, "little")
+                | int.from_bytes(m2, "little")
+                | int.from_bytes(m3, "little")
+            ).to_bytes(n_pkts, "little")
+            idx = mask.find(1, 0)
+            broke = False
+            while idx >= 0:
+                off = idx * PACKET
+                b1 = data[off + 1]
+                pid = ((b1 & 0x1F) << 8) | data[off + 2]
+                if (
+                    pid == self._pcr_pid
+                    and data[off + 3] & 0x20
+                    and data[off + 4] >= 7
+                    and data[off + 5] & 0x10
+                    and not b1 & 0x80
+                ):
+                    self._pcr = _pcr_base(data, off + 6)
+                    self._pcrs += 1
+                    due = self._release()
+                    if due:
+                        pieces = _cut(pieces, out if out is not None else data, run, off)
+                        pieces.append(due)
+                        run = off
+                if b1 & 0x80:
+                    pass
+                elif pid == 0:
+                    if b1 & 0x40:
+                        self._on_pat(data, off)
+                elif pid == self._pmt_pid:
+                    if b1 & 0x40:
+                        self._on_pmt(data, off)
+                elif pid == self._video_pid:
+                    if b1 & 0x40 and self._pcr is not None:
+                        reference = _reference(_stamps(data, off))
+                        if reference is not None:
+                            self._add_lead(pts_delta(self._pcr, reference[1]))
+                else:
+                    track = self._tracks.get(pid)
+                    if track is not None:
+                        start = bool(b1 & 0x40)
+                        if start and track.held and self._waited_too_long(pid, track):
+                            pieces = _cut(pieces, out if out is not None else data, run, off)
+                            pieces.append(b"".join(bytes(entry[2]) for entry in track.held))
+                            track.held.clear()
+                            run = off
+                        writes = self._on_sound(pid, track, data, off)
+                        if writes or track.dropping:
+                            if out is None:
+                                out = bytearray(data)
+                            for at, value in writes or ():
+                                _write_timestamp(out, off + at, value)
+                            if track.dropping:
+                                out[off + 1] = (out[off + 1] & 0xE0) | 0x1F
+                                out[off + 2] = 0xFF
+                        if not track.dropping and self._waits(pid, track, start):
+                            source = out if out is not None else data
+                            pieces = _cut(pieces, source, run, off)
+                            track.held[-1][2] += source[off : off + PACKET]
+                            run = off + PACKET
+                if self._orphans:
+                    pieces = _cut(pieces, out if out is not None else data, run, off)
+                    pieces.append(bytes(self._orphans))
+                    self._orphans = bytearray()
+                    run = off
+                if self._video_pid != fast_video:
+                    off += PACKET
+                    broke = True
+                    break
+                idx = mask.find(1, idx + 1)
+            if not broke:
+                off = whole
         while off + PACKET <= n:
             if data[off] != SYNC:
                 found = data.find(_SYNC_BYTE, off + 1)
@@ -4254,7 +4912,7 @@ class SoundClock:
                 if b1 & 0x40 and self._pcr is not None:
                     reference = _reference(_stamps(data, off))
                     if reference is not None:
-                        self._leads.append(pts_delta(self._pcr, reference[1]))
+                        self._add_lead(pts_delta(self._pcr, reference[1]))
             else:
                 track = self._tracks.get(pid)
                 if track is not None:
@@ -4316,13 +4974,17 @@ class SoundClock:
             track.unheld = False
         return bytes(out)
 
+    def _add_lead(self, value: int) -> None:
+        self._leads.append(value)
+        leads = sorted(self._leads)
+        self._lead_median = leads[len(leads) // 2]
+
     def _clock(self) -> int | None:
         """The pictures' clock: the latest PCR plus how far the pictures' stamps run ahead of
         it (the median of the latest); None without both."""
-        if self._pcr is None or not self._leads:
+        if self._pcr is None or self._lead_median is None:
             return None
-        leads = sorted(self._leads)
-        return (self._pcr + leads[len(leads) // 2]) % _PTS_MODULO
+        return (self._pcr + self._lead_median) % _PTS_MODULO
 
     def _estimate(self, track: _SoundTrack) -> int | None:
         """The pictures' clock as this sound's PES comes, the clock standing still or not: the
@@ -4389,26 +5051,34 @@ class SoundClock:
 
     def _on_pat(self, data: bytes, off: int) -> None:
         section = _section_at(data, off)
-        if section is None or section[0] != 0x00 or _crc32(section):
+        if section is None or section == self._last_pat:
             return
+        if section[0] != 0x00 or _crc32(section):
+            return
+        self._last_pat = section
         for i in range(8, len(section) - 4 - 3, 4):
             program = (section[i] << 8) | section[i + 1]
             if program:
                 pmt_pid = ((section[i + 2] & 0x1F) << 8) | section[i + 3]
                 if pmt_pid != self._pmt_pid:
                     self._pmt_pid, self._video_pid, self._pcr_pid = pmt_pid, None, None
+                    self._last_pmt = b""
                     self._orphans += self._take_held()
                     self._tracks.clear()
                     self._leads.clear()
+                    self._lead_median = None
                 self._program = program
                 return
 
     def _on_pmt(self, data: bytes, off: int) -> None:
         section = _section_at(data, off)  # (one spanning packets is left as it was)
-        if section is None or section[0] != 0x02 or _crc32(section) or not section[5] & 1:
+        if section is None or section == self._last_pmt:
+            return
+        if section[0] != 0x02 or _crc32(section) or not section[5] & 1:
             return
         if self._program is not None and (section[3] << 8) | section[4] != self._program:
             return
+        self._last_pmt = section
         end = len(section) - 4
         i = 12 + (((section[10] & 0x0F) << 8) | section[11])
         video: int | None = None
@@ -4476,32 +5146,43 @@ class SoundClock:
             start += 9 + data[at + 8]
             if start > PACKET:
                 return writes
-        self._count(track, data[off + start : off + PACKET])
+        self._count(track, data, off + start, off + PACKET)
         return writes
 
     @staticmethod
-    def _count(track: _SoundTrack, payload: bytes) -> None:
-        """Read the frame headers in `payload`, each where the frame before ended."""
+    def _count(track: _SoundTrack, data: bytes, i: int, n: int) -> None:
+        """Read the frame headers in `data[i:n]`, each where the frame before ended."""
         need = _SOUND_HEAD[track.kind]
-        i, n = 0, len(payload)
+        kind = track.kind
         while i < n:
-            if track.skip:
-                take = min(track.skip, n - i)
-                track.skip -= take
-                i += take
+            skip = track.skip
+            if skip:
+                rem = n - i
+                if skip <= rem:
+                    track.skip = 0
+                    i += skip
+                else:
+                    track.skip = skip - rem
+                    return
                 continue
-            piece = payload[i : i + need - len(track.head)]
-            track.head += piece
-            i += len(piece)
-            if len(track.head) < need:
-                return
-            frame = _sound_frame(track.kind, track.head)
+            head = track.head
+            if not head and i + need <= n:
+                chunk = data[i : i + need]
+                i += need
+            else:
+                take = need - len(head)
+                chunk = head + data[i : i + take]
+                i += len(chunk) - len(head)
+                if len(chunk) < need:
+                    track.head = chunk
+                    return
+            frame = _sound_frame(kind, chunk)
             if frame is None:  # not where the frame before ended: looked for from here
                 if track.synced:
                     track.resyncs.append(track.ticks)
                     track.synced = False
-                again = track.head.find(b"\xff", 1)
-                track.head = track.head[again:] if again > 0 else b""
+                again = chunk.find(b"\xff", 1)
+                track.head = chunk[again:] if again > 0 else b""
                 continue
             size, ticks = frame
             track.synced = True
@@ -4732,17 +5413,9 @@ def program_has_audio(data: bytes) -> bool | None:
         pid = ((b1 & 0x1F) << 8) | data[at + 2]
         if not b1 & 0x40 or b1 & 0x80 or (pid != 0 and pid != pmt_pid):
             continue  # not a section start, damaged, or another PID
-        afc = (data[at + 3] >> 4) & 3
-        start = at + (5 + data[at + 4] if afc & 2 else 4)
-        if not afc & 1 or start >= at + PACKET:
+        section = _section_at(data, at)
+        if section is None:
             continue
-        begin = start + 1 + data[start]  # past the pointer field
-        if begin + 3 > at + PACKET:
-            continue
-        end = begin + 3 + (((data[begin + 1] & 0x0F) << 8) | data[begin + 2])
-        if end > at + PACKET or end - begin < 16:  # spans packets, or too short
-            continue
-        section = data[begin:end]
         if pid == 0 and section[0] == 0x00:
             for i in range(8, len(section) - 4 - 3, 4):
                 if (section[i] << 8) | section[i + 1]:  # program 0 is the network table
@@ -4818,8 +5491,7 @@ def _pes_start(pkt: bytes | bytearray) -> tuple[bool, int | None, int]:
         and header_length >= 5
         and start + 14 <= PACKET
     ):
-        b = pkt[start + 9 : start + 14]
-        pts = ((b[0] >> 1) & 7) << 30 | b[1] << 22 | (b[2] >> 1) << 15 | b[3] << 7 | b[4] >> 1
+        pts = _timestamp(pkt, start + 9)
     return rai, pts, start + 9 + header_length
 
 
@@ -4931,23 +5603,12 @@ def _h264_slice_type(pkt: bytes | bytearray, at: int) -> int | None:
     return value if value <= 9 else None
 
 
-def _crc_table() -> tuple[int, ...]:
-    table = []
-    for i in range(256):
-        crc = i << 24
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x04C11DB7) if crc & 0x80000000 else crc << 1
-            crc &= 0xFFFFFFFF
-        table.append(crc)
-    return tuple(table)
-
-
-_CRC_TABLE = _crc_table()
-
-
-def _crc32(data: bytes) -> int:
+def _crc32(data: bytes | bytearray) -> int:
     """MPEG-2 CRC-32; a section including its CRC field yields 0 when intact."""
-    crc = 0xFFFFFFFF
-    for byte in data:
-        crc = ((crc << 8) & 0xFFFFFFFF) ^ _CRC_TABLE[(crc >> 24) ^ byte]
-    return crc
+    crc = zlib.crc32(data.translate(_BITREV)) ^ 0xFFFFFFFF
+    return (
+        (_BITREV[crc & 0xFF] << 24)
+        | (_BITREV[(crc >> 8) & 0xFF] << 16)
+        | (_BITREV[(crc >> 16) & 0xFF] << 8)
+        | _BITREV[crc >> 24]
+    )

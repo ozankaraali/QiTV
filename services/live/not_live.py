@@ -33,7 +33,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Optional
 
-from services.live.ts import PACKET, _pes_start, pts_delta
+from services.live.ts import PACKET, _find_sync, _pes_start, pts_delta
 
 _CLOCK = 90000
 _NOT_LIVE_S = 90.0  # media this far ahead of the time since the connection is no live channel
@@ -102,14 +102,23 @@ class NotLiveGuard:
 
     def _scan(self, data: bytes) -> None:
         buf = self._carry + data
-        end = len(buf) - len(buf) % PACKET
-        self._carry = buf[end:]
+        n = len(buf)
         pids = self._pids
         longest = _STEP_MAX_S * _CLOCK
-        for off in range(0, end, PACKET):
-            if buf[off] != 0x47 or not buf[off + 1] & 0x40:
+        off = 0
+        while off + PACKET <= n:
+            if buf[off] != 0x47:
+                found = _find_sync(buf, off)
+                if found < 0:
+                    off = max(off, n - 2 * PACKET)
+                    break
+                off = found
+                continue
+            if not buf[off + 1] & 0x40:
+                off += PACKET
                 continue
             pkt = buf[off : off + PACKET]
+            off += PACKET
             _, pts, _ = _pes_start(pkt)
             if pts is None:
                 continue
@@ -127,6 +136,7 @@ class NotLiveGuard:
             elif abs(step) > longest:
                 seen[0] = pts  # a jump, either way: measured on from there
             # A small step back: a picture shown before one already counted.
+        self._carry = buf[off:]
 
     def _judge(self) -> list[bytes]:
         held = self._held
