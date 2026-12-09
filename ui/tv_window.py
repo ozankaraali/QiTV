@@ -3066,7 +3066,10 @@ class TVWindow(QMainWindow):
         if player is None or self._floating_captions is not None:
             return
         host = OverlayHost(player, player)
-        host.setWindowFlag(Qt.WindowType.WindowTransparentForInput, True)
+        if host.isWindow():
+            host.setWindowFlag(Qt.WindowType.WindowTransparentForInput, True)
+        else:
+            host.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         overlay = CaptionsOverlay(host)
         host.add_overlay(overlay)
         if self.float_controls is not None:

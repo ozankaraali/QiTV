@@ -5,6 +5,8 @@ page). macOS never repaints under an opaque native view, so an opaque surface wo
 showing whatever the window drew there last (the Library page) until libVLC draws.
 """
 
+import sys
+
 from PySide6.QtCore import QPoint, Qt, Signal
 from PySide6.QtWidgets import QWidget
 
@@ -24,6 +26,9 @@ class VideoSurface(QWidget):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
+        if sys.platform.startswith("linux"):
+            # Keep the native child pure black under qdarktheme when libVLC is not painting.
+            self.setStyleSheet("background-color: #000000;")
         self.setMouseTracking(True)
         self._pointer = PointerInput(self)
         self._pointer.clicked.connect(self.clicked)

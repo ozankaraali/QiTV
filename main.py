@@ -34,9 +34,20 @@ def qt_platform_override(system: str, environ: Mapping[str, str]) -> Optional[st
     """The QT_QPA_PLATFORM to set before Qt starts, or None to leave Qt's choice.
 
     libVLC embeds its video and the overlay host stays glued only on X11. Qt 6 picks
-    Wayland in Wayland sessions, so Linux prefers XWayland when an X display exists.
+    Wayland in Wayland sessions, and many Linux desktops also export QT_QPA_PLATFORM=wayland
+    (or wayland;xcb) globally, so Linux prefers XWayland whenever an X display exists.
+    Set QITV_QT_PLATFORM to force a specific Qt platform for QiTV alone.
     """
-    if system == "Linux" and not environ.get("QT_QPA_PLATFORM") and environ.get("DISPLAY"):
+    forced = environ.get("QITV_QT_PLATFORM", "").strip()
+    if forced:
+        return forced
+    if system != "Linux" or not environ.get("DISPLAY"):
+        return None
+    chosen = environ.get("QT_QPA_PLATFORM", "").strip()
+    if not chosen:
+        return "xcb;wayland"
+    first = chosen.split(";", 1)[0].split(":", 1)[0].strip().lower()
+    if first.startswith("wayland"):
         return "xcb;wayland"
     return None
 
@@ -56,7 +67,7 @@ def wants_splash(argv: Sequence[str], environ: Mapping[str, str]) -> bool:
     """Whether this start shows the splash (ui/splash_helper.py): not the smoke test, not a
     Windows update's copy (`--replace`: it starts while the old QiTV quits), and not a run with
     no screen to draw on (Qt's offscreen or minimal platform, the tests')."""
-    if smoke_arguments(argv, environ) is not None or "--replace" in argv:
+    if smoke_arguments(argv, environ) is not None or "--replace" in argv or "--replacing" in argv:
         return False
     chosen = environ.get("QT_QPA_PLATFORM", "").split(";", 1)[0].split(":", 1)[0].strip()
     return chosen not in ("offscreen", "minimal")
@@ -219,10 +230,12 @@ def replaced_qitv(argv: Sequence[str], not_replaced: Optional[tuple[str, str]]) 
 
 
 def old_qitv_still_runs(argv: Sequence[str], not_replaced: Optional[tuple[str, str]]) -> bool:
-    """Whether this is a Windows update's copy whose old QiTV still runs: its file couldn't be
-    replaced (`handle_replace_flag` waited REPLACE_WAIT_S for it to quit). Once it was, the old
-    QiTV has quit, and this start claims its settings as any start does."""
-    return "--replace" in argv and not_replaced is not None
+    """Whether this is an update's new copy whose old QiTV still runs: on Windows a copy whose
+    file couldn't be replaced (`handle_replace_flag` waited REPLACE_WAIT_S for it to quit), or
+    on Linux a freshly replaced binary started while the old process finishes quitting
+    (`--replacing`). Once the old file was replaced on Windows the old QiTV has quit, and the
+    copy claims as any start does."""
+    return "--replacing" in argv or ("--replace" in argv and not_replaced is not None)
 
 
 def written_dirs(config_dir: str) -> list[str]:
@@ -296,6 +309,16 @@ def main() -> int:
     # It notes a quit request the system sends (2.8), and keeps the files QiTV is asked to
     # open until the window takes them.
     app = QiTVApplication(sys.argv)
+    platform_name = app.platformName()
+    log.info("Qt platform: %s", platform_name)
+    if platform.system() == "Linux":
+        app.setDesktopFileName("qitv")
+        if platform_name.startswith("wayland"):
+            log.warning(
+                "Running on Wayland (%s): libVLC cannot embed video into Qt on Wayland. "
+                "Ensure XWayland (DISPLAY) and libxcb-cursor are available for embedded video.",
+                platform_name,
+            )
     # QiTV's mark, from now until the window opens into it, drawn by a process of its own: this
     # thread builds the window until it shows. It shows while another QiTV is asked, too. Over
     # the bootloader's splash, it begins on that frame, and that one goes once it shows (or

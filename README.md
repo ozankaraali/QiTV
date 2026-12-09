@@ -16,33 +16,29 @@ Download QiTV from [RELEASES](https://github.com/ozankaraali/QiTV/releases):
 
 - **Windows:** `qitv-windows.exe`. Run it; there is nothing to install. QiTV is not signed, so the first time Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**.
 - **macOS:** `qitv-macos-universal.dmg` for Apple silicon Macs, `qitv-macos-intel.dmg` for Intel Macs. Open it and drag QiTV onto Applications (the same app also comes as a `.zip`). To update, Help → Check for Updates downloads the new `.dmg`, opens it and closes QiTV: drag QiTV onto Applications again and choose **Replace**. QiTV needs macOS 13 or newer. QiTV is not notarized by Apple, so the first time macOS may say it cannot check the app: open System Settings → Privacy & Security and choose **Open Anyway**.
-- **Linux:** `qitv-linux`. Make it runnable with `chmod +x qitv-linux`, then start it. QiTV needs glibc 2.38 or newer: Ubuntu 24.04, Debian 13, Fedora 39 or newer.
+- **Linux:** install the latest release with one command (no repo clone or root needed):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/ozankaraali/QiTV/main/scripts/install-linux.sh | bash
+  ```
+  Or download `qitv-linux` from [RELEASES](https://github.com/ozankaraali/QiTV/releases), run `chmod +x qitv-linux`, and start it. QiTV needs glibc 2.38 or newer (Ubuntu 24.04, Debian 13, Fedora 39 or newer) and `x86_64`.
 
 VLC comes inside QiTV: you do not need to install VLC to use it. On macOS and Windows it is VideoLAN's own build of the current VLC 3.0 release, taken when the app is built; on Linux it is the distribution's VLC, the libVLC packages of the Linux system the app is built on.
 
 ### Linux Desktop Integration
 
-After downloading the release binary or cloning the repo, you can install QiTV into your application menu so it persists across reboots:
+The one-line installer above puts `qitv` in `~/.local/bin`, adds the icon and application-menu entry, and updates cleanly in place when run again. You can also:
 
-**Using the release binary:**
-```bash
-chmod +x qitv-linux
-git clone https://github.com/ozankaraali/QiTV/  # needed for install script and icon
-cd QiTV
-./scripts/install-linux.sh /path/to/qitv-linux
-```
+- **Install a specific release:** `curl -fsSL https://raw.githubusercontent.com/ozankaraali/QiTV/main/scripts/install-linux.sh | bash -s -- --version v2.16.0`
+- **Install a downloaded binary:** `./scripts/install-linux.sh /path/to/qitv-linux`
+- **Install from a source checkout** (see [Running from source](#running-from-source)): `./scripts/install-linux.sh`
+- **Uninstall** (keeps `~/.config/qitv`): `curl -fsSL https://raw.githubusercontent.com/ozankaraali/QiTV/main/scripts/install-linux.sh | bash -s -- --uninstall`
 
-**Using the source build** (see [Running from source](#running-from-source)):
-```bash
-./scripts/install-linux.sh
-```
-
-This installs a desktop entry and icon so QiTV appears in your application menu. The desktop entry uses absolute paths, so it works after rebooting without needing to re-activate the virtual environment.
+When installed in a user-writable folder such as `~/.local/bin`, **Help → Check for Updates** updates and relaunches QiTV in place on Linux too.
 
 **Troubleshooting on Linux:**
 - If the release binary does not start and says ``version `GLIBC_2.38' not found``, your Linux is older than the libraries inside QiTV need (glibc 2.38: Ubuntu 24.04, Debian 13, Fedora 39 or newer). On an older one, [run QiTV from source](#running-from-source).
-- If the release binary fails with Qt/xcb plugin errors, install xcb-cursor: `sudo apt install libxcb-cursor0` (Debian/Ubuntu) or `sudo dnf install xcb-util-cursor` (Fedora).
-- Make sure `~/.local/bin` is in your PATH. Add `export PATH="$HOME/.local/bin:$PATH"` to your `~/.bashrc` if needed.
+- On Wayland desktops (KDE Plasma, GNOME, etc.), QiTV automatically prefers XWayland (`xcb`) so libVLC can embed video and overlays stay glued to the window, even if your session exports `QT_QPA_PLATFORM=wayland`. If `xcb` fails to load, install xcb-cursor: `sudo apt install libxcb-cursor0` (Debian/Ubuntu), `sudo dnf install xcb-util-cursor` (Fedora), or `sudo pacman -S xcb-util-cursor` (Arch). Set `QITV_QT_PLATFORM=wayland` only if you specifically want to test without XWayland.
+- Make sure `~/.local/bin` is in your PATH. Add `export PATH="$HOME/.local/bin:$PATH"` to your `~/.bashrc` or `~/.zshrc` if needed.
 
 ## Adding a provider
 

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Name=QiTV
 Comment=A cross-platform IPTV and STB player client
-Exec=qitv-linux
+Exec=qitv-linux %F
 Icon=qitv
 Terminal=false
 Type=Application

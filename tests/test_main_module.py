@@ -563,6 +563,12 @@ class BootloaderSplashTests(unittest.TestCase):
         smoke = block[block.index("if smoke is not None:") :]
         self.assertLess(smoke.index("BootloaderSplash().close("), smoke.index("smoke_main(smoke)"))
 
+    def test_linux_replacing_flag_waits_for_old_instance_and_skips_splash(self):
+        import main
+
+        self.assertTrue(main.old_qitv_still_runs(["qitv", "--replacing"], None))
+        self.assertFalse(main.wants_splash(["qitv", "--replacing"], {}))
+
 
 if __name__ == "__main__":
     unittest.main()

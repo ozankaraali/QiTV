@@ -3379,12 +3379,24 @@ class DiskAmountSettingTests(unittest.TestCase):
 
 class QtPlatformTests(unittest.TestCase):
     def test_linux_with_an_x_display_prefers_xwayland(self):
-        environ = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"}
-        self.assertEqual(qitv_main.qt_platform_override("Linux", environ), "xcb;wayland")
-
-    def test_an_explicit_choice_or_no_x_display_is_left_alone(self):
         override = qitv_main.qt_platform_override
-        self.assertIsNone(override("Linux", {"DISPLAY": ":0", "QT_QPA_PLATFORM": "wayland"}))
+        for environ in (
+            {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0"},
+            {"DISPLAY": ":0", "QT_QPA_PLATFORM": "wayland"},
+            {"DISPLAY": ":0", "QT_QPA_PLATFORM": "wayland;xcb"},
+            {"DISPLAY": ":0", "QT_QPA_PLATFORM": "wayland-egl"},
+        ):
+            with self.subTest(environ=environ):
+                self.assertEqual(override("Linux", environ), "xcb;wayland")
+
+    def test_non_wayland_choice_qitv_override_or_no_x_display(self):
+        override = qitv_main.qt_platform_override
+        self.assertIsNone(override("Linux", {"DISPLAY": ":0", "QT_QPA_PLATFORM": "offscreen"}))
+        self.assertIsNone(override("Linux", {"DISPLAY": ":0", "QT_QPA_PLATFORM": "minimal"}))
+        self.assertIsNone(override("Linux", {"DISPLAY": ":0", "QT_QPA_PLATFORM": "xcb"}))
+        self.assertEqual(
+            override("Linux", {"DISPLAY": ":0", "QITV_QT_PLATFORM": "wayland"}), "wayland"
+        )
         self.assertIsNone(override("Linux", {"WAYLAND_DISPLAY": "wayland-0"}))
         self.assertIsNone(override("Darwin", {"DISPLAY": ":0"}))
         self.assertIsNone(override("Windows", {}))

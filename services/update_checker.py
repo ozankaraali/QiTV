@@ -15,8 +15,11 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
+import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Callable, List, Optional, Protocol, Tuple, TypeAlias
 import weakref
@@ -557,13 +560,75 @@ def _unless_kept_recording(ui: UpdateUI, go: Callable[[], None]) -> None:
     ui.confirm_stop_recordings(question, lambda stop: go() if stop else None)
 
 
+def linux_replace_target(
+    executable: Optional[str] = None, *, frozen: Optional[bool] = None
+) -> Optional[str]:
+    """The installed Linux binary that an in-app update can atomically replace, or None
+    when running from source or from a read-only folder (e.g. /usr/local/bin)."""
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
+    if not is_frozen:
+        return None
+    if executable is None:
+        from services.file_types import own_executable
+
+        executable = own_executable()
+    target = os.path.realpath(executable)
+    parent = os.path.dirname(target) or "."
+    if not os.path.isfile(target) or not os.access(parent, os.W_OK | os.X_OK):
+        return None
+    return target
+
+
+def _replace_linux_binary(downloaded_path: str, target: str) -> None:
+    """Stage `downloaded_path` beside `target` and atomically rename it into place.
+
+    POSIX rename replaces the directory entry while the old inode keeps executing, so the
+    running binary can safely overwrite itself before launching the new copy.
+    """
+    target_path = Path(target)
+    staged = target_path.with_name(f".{target_path.name}.{os.getpid()}.update")
+    try:
+        mode = 0o755
+        try:
+            mode = stat.S_IMODE(os.stat(target).st_mode) | 0o755
+        except OSError:
+            pass
+        shutil.copy2(downloaded_path, staged)
+        os.chmod(staged, mode)
+        os.replace(staged, target)
+    except OSError:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    try:
+        if not os.path.samefile(downloaded_path, target):
+            os.unlink(downloaded_path)
+    except OSError:
+        pass
+
+
+def _linux_relaunch_env() -> dict[str, str]:
+    """Clean environment for the newly replaced Linux binary: strip this PyInstaller run's
+    bundle paths (LD_LIBRARY_PATH, bundled VLC variables, splash IPC) so the new process
+    unpacks cleanly instead of pointing into this process's temp dir."""
+    from services.external_players import player_env
+
+    env = player_env(system="Linux", frozen=True)
+    env.pop("_MEIPASS2", None)
+    env.pop("_PYI_SPLASH_IPC", None)
+    env["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"] = "1"
+    return env
+
+
 def perform_update(
     downloaded_path: str, release_url: str, ui: UpdateUI, *, ask_first: bool = False
 ):
     """Execute platform-specific update process; each question answers through its callback
     (2.13.1), the update going on from the answer. `ask_first`: the download went on unseen
-    (its card taken away), or came in earlier: Windows asks too before QiTV quits for it, as
-    macOS always does."""
+    (its card taken away), or came in earlier: Windows and Linux ask too before QiTV quits
+    for it, as macOS always does."""
     system = platform.system()
 
     if system == "Windows":
@@ -577,6 +642,17 @@ def perform_update(
             ui.confirm_quit_and_install(lambda now: install() if now else None)
         else:
             install()
+    elif system == "Linux" and (linux_target := linux_replace_target()) is not None:
+
+        def install_linux() -> None:
+            _unless_kept_recording(
+                ui, lambda: _perform_linux_update(downloaded_path, release_url, linux_target, ui)
+            )
+
+        if ask_first:
+            ui.confirm_quit_and_install(lambda now: install_linux() if now else None)
+        else:
+            install_linux()
     elif system == "Darwin" and is_disk_image(downloaded_path):
 
         def answered(now: bool) -> None:
@@ -587,7 +663,55 @@ def perform_update(
 
         ui.confirm_quit_and_open(answered)
     else:
-        ui.downloaded(downloaded_path)  # a zip, or Linux: the user replaces the app
+        ui.downloaded(downloaded_path)  # a zip, or an unreplaceable Linux install: by hand
+
+
+def _perform_linux_update(
+    downloaded_path: str, release_url: str, target: str, ui: Optional[UpdateUI] = None
+):
+    """Linux: replace the binary off the GUI thread, launch the new copy with --replacing
+    (so single_instance waits for this process to finish quitting), then quit."""
+    app = QCoreApplication.instance()
+    _run_before_update()  # once: later retries find nothing left to stop
+    if app and has_pending_threads():
+        QTimer.singleShot(
+            25,
+            app,
+            lambda: _perform_linux_update(downloaded_path, release_url, target, ui),
+        )
+        return
+
+    def finish(error: Optional[OSError]) -> None:
+        if error is not None:
+            logger.error("Failed to install update: %s", safe_message(error))
+            _launch_failed(downloaded_path, release_url, ui)
+            return
+        try:
+            subprocess.Popen(
+                [target, "--replacing"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                env=_linux_relaunch_env(),
+            )
+            _close_all_windows(app)
+        except OSError as e:
+            logger.error("Failed to launch update: %s", safe_message(e))
+            _launch_failed(downloaded_path, release_url, ui)
+
+    def worker() -> None:
+        err: Optional[OSError] = None
+        try:
+            _replace_linux_binary(downloaded_path, target)
+        except OSError as e:
+            err = e
+        if app is not None:
+            QTimer.singleShot(0, app, lambda: finish(err))
+        else:
+            finish(err)
+
+    threading.Thread(target=worker, name="qitv-linux-update", daemon=True).start()
 
 
 def _perform_windows_update(downloaded_path: str, release_url: str, ui: Optional[UpdateUI] = None):

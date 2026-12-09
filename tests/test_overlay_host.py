@@ -335,6 +335,32 @@ class OverlayHostTests(HostCase):
         pause(30)
         self.assertEqual(self.host.geometry(), surface_rect(self.surface))
 
+    def test_wayland_embeds_overlay_host_as_a_child_of_the_surface(self):
+        # On Wayland, top-level Tool windows cannot position themselves over the player and
+        # stick at (0, 0) when the window moves: embed OverlayHost inside the surface instead.
+        with mock.patch("ui.overlay_host._embedded_platform", return_value=True):
+            host = OverlayHost(self.window, self.surface)
+        self.addCleanup(lambda: isValid(host) and host.deleteLater())
+        self.assertFalse(host.isWindow())
+        self.assertIs(host.parentWidget(), self.surface)
+        panel = Overlay()
+        host.add_overlay(panel)
+        panel.setGeometry(0, 0, 200, 100)
+        panel.show()
+        pause(20)
+        self.assertTrue(host.isVisible())
+        self.assertEqual(host.geometry(), QRect(QPoint(0, 0), self.surface.size()))
+        self.window.move(260, 220)
+        self.window.resize(960, 540)
+        pause(30)
+        self.assertEqual(host.geometry(), QRect(QPoint(0, 0), self.surface.size()))
+        # A new sibling added to the surface never covers the embedded host.
+        sibling = QWidget(self.surface)
+        sibling.setGeometry(0, 0, 200, 100)
+        sibling.show()
+        pause(20)
+        self.assertIs(self.surface.children()[-1], host)
+
 
 class PlatformReports(QObject):
     """Swallows the platform's reports of window state changes (spontaneous events)."""

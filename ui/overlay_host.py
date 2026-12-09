@@ -3,7 +3,7 @@
 import logging
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
-from PySide6.QtGui import QRegion, QWindow
+from PySide6.QtGui import QGuiApplication, QRegion, QWindow
 from PySide6.QtWidgets import QWidget
 from shiboken6 import isValid
 
@@ -26,6 +26,13 @@ RESTORE_REPORT_MS = 2000
 SETTLE_CHECK_MS = 150  # after a window state change, visibility is checked once more
 
 
+def _embedded_platform() -> bool:
+    """Wayland does not let top-level Tool windows position themselves over the player, and
+    libVLC cannot embed a native video window over Qt widgets there anyway: host overlays as
+    a child of the surface so they stay glued as the window moves."""
+    return QGuiApplication.platformName().startswith("wayland")
+
+
 class OverlayHost(QWidget):
     clicked = Signal()
     doubleClicked = Signal()
@@ -36,16 +43,20 @@ class OverlayHost(QWidget):
     contextRequested = Signal(QPoint)  # 2.9.3: a right-click that reaches the host itself
 
     def __init__(self, window: QWidget, surface: QWidget):
-        flags = (
-            Qt.WindowType.Tool
-            | Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.NoDropShadowWindowHint
-            | Qt.WindowType.WindowDoesNotAcceptFocus
-        )
-        super().__init__(window, flags)
+        self._embedded = _embedded_platform() and window is not surface
+        if self._embedded:
+            super().__init__(surface)
+        else:
+            flags = (
+                Qt.WindowType.Tool
+                | Qt.WindowType.FramelessWindowHint
+                | Qt.WindowType.NoDropShadowWindowHint
+                | Qt.WindowType.WindowDoesNotAcceptFocus
+            )
+            super().__init__(window, flags)
+            self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         # It never takes the focus: its buttons' tooltips show anyway.
         self.setAttribute(Qt.WidgetAttribute.WA_AlwaysShowToolTips)
         self.setMouseTracking(True)
@@ -215,11 +226,13 @@ class OverlayHost(QWidget):
         self._resync.stop()
         self._drift_target = None
         self._in_dock = False
-        if self.isVisible():
+        if self.isVisible() and not self._embedded:
             self.hide()  # macOS drops it from its old parent window; shown again on the new one
         self._update_visibility()
 
     def _surface_rect(self) -> QRect:
+        if self._embedded:
+            return QRect(QPoint(0, 0), self._surface.size())
         return QRect(self._surface.mapToGlobal(QPoint(0, 0)), self._surface.size())
 
     def sync_geometry(self) -> None:
@@ -296,7 +309,9 @@ class OverlayHost(QWidget):
     def _settled(self) -> None:
         if isValid(self) and isValid(self._window) and isValid(self._surface):
             if self.isVisible():
-                self.sync_geometry()
+                target = self._surface_rect()
+                if self._drift_target is None or target != self._drift_target:
+                    self.sync_geometry()
             self._update_visibility()
 
     def _left_dock(self) -> None:
@@ -319,19 +334,25 @@ class OverlayHost(QWidget):
             self.sync_geometry()
             if not self.isVisible():
                 self.show()
-                # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can
-                # synchronously shrink/move its NSWindow back to its creation frame (100×30
-                # centred on the screen). Snap back before attaching and before painting.
-                if self.geometry() != self._surface_rect():
-                    self.sync_geometry()
-                # On every show: macOS drops a child window from its parent when the child
-                # is ordered out. A child is ordered above its parent: no raise there, since
-                # on macOS raise_() activates QiTV, and an overlay shown over the inactive
-                # window (a wheel zap's banner) must not take the focus from another app.
-                if not attach_child_window(self._window, self):
+                if self._embedded:
                     self.raise_()
-                if self.geometry() != self._surface_rect():
-                    self.sync_geometry()
+                else:
+                    # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can
+                    # synchronously shrink/move its NSWindow back to its creation frame (100×30
+                    # centred on the screen). Snap back before attaching and before painting.
+                    if self.geometry() != self._surface_rect():
+                        self.sync_geometry()
+                    # On every show: macOS drops a child window from its parent when the child
+                    # is ordered out. A child is ordered above its parent: no raise there, since
+                    # on macOS raise_() activates QiTV, and an overlay shown over the inactive
+                    # window (a wheel zap's banner) must not take the focus from another app.
+                    if not attach_child_window(self._window, self):
+                        self.raise_()
+                        # X11/XWayland window managers (e.g. KWin) can apply initial placement
+                        # asynchronously right after map: re-check once the WM has settled.
+                        self._settle_check.start()
+                    if self.geometry() != self._surface_rect():
+                        self.sync_geometry()
         elif self.isVisible():
             self._resync.stop()
             self.hide()
@@ -356,10 +377,18 @@ class OverlayHost(QWidget):
             if self.isVisible() or (self._window_shown() and self._surface_shown()):
                 self.sync_geometry()
             self._update_visibility()
-            if obj is self._window and kind in (QEvent.Type.WindowStateChange, QEvent.Type.Show):
-                # X11 window managers can report a restore before the window's state settles:
-                # look once more when the events are through (the Linux smoke's restore check).
+            if (
+                not self._embedded
+                and obj is self._window
+                and kind in (QEvent.Type.WindowStateChange, QEvent.Type.Show, QEvent.Type.Move)
+            ):
+                # X11/XWayland window managers can report a restore or finish moving a window
+                # before the Tool window's state settles: look once more when the events are
+                # through (the Linux smoke's restore check, and KWin drags).
                 self._settle_check.start()
+        elif self._embedded and obj is self._surface and kind == QEvent.Type.ChildAdded:
+            if self.isVisible():
+                self.raise_()
         elif obj in self._overlays and kind == QEvent.Type.Show and self._not_shown_now(obj):
             obj.hide()
         elif obj in self._overlays and kind in (QEvent.Type.Resize, QEvent.Type.Move):

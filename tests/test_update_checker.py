@@ -218,6 +218,102 @@ OLD_RELEASE = release_assets(
 )
 
 
+class LinuxUpdateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        for name in ("_before_update", "_undo_update"):
+            hooks = mock.patch.object(update_checker, name, [])
+            hooks.start()
+            self.addCleanup(hooks.stop)
+        self.calls, self.pending = [], [False]
+        self.ui = mock.Mock()
+
+    def test_replace_target_requires_frozen_writable_binary_and_follows_symlinks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            real_bin = Path(folder, "qitv-linux")
+            real_bin.write_bytes(b"old")
+            real_bin.chmod(0o755)
+            link = Path(folder, "qitv")
+            os.symlink("qitv-linux", link)
+            self.assertIsNone(update_checker.linux_replace_target(str(link), frozen=False))
+            self.assertEqual(
+                update_checker.linux_replace_target(str(link), frozen=True),
+                os.path.realpath(real_bin),
+            )
+            with mock.patch.object(update_checker.os, "access", return_value=False):
+                self.assertIsNone(update_checker.linux_replace_target(str(link), frozen=True))
+
+    def test_frozen_writable_linux_replaces_atomically_and_relaunches_clean(self):
+        with tempfile.TemporaryDirectory() as folder:
+            installed = Path(folder, "qitv-linux")
+            installed.write_bytes(b"old-binary")
+            installed.chmod(0o755)
+            downloaded = Path(folder, "qitv-linux-new")
+            downloaded.write_bytes(b"new-binary")
+            holder = Holder(self.calls, self.pending)
+            update_checker.call_before_update(holder.stop_live)
+            fake_env = {
+                "PATH": os.environ.get("PATH", ""),
+                "LD_LIBRARY_PATH": "/tmp/_MEIold",
+                "LD_LIBRARY_PATH_ORIG": "/usr/local/lib",
+                "PYTHON_VLC_LIB_PATH": "/tmp/_MEIold/libvlc.so.5",
+                "_PYI_SPLASH_IPC": "12345",
+            }
+            with (
+                mock.patch.dict(os.environ, fake_env, clear=False),
+                mock.patch.object(update_checker.platform, "system", return_value="Linux"),
+                mock.patch.object(
+                    update_checker, "linux_replace_target", return_value=str(installed)
+                ),
+                mock.patch.object(update_checker, "has_pending_threads", return_value=False),
+                mock.patch.object(update_checker, "subprocess") as process,
+                mock.patch.object(
+                    self.app, "closeAllWindows", side_effect=lambda: self.calls.append("close")
+                ),
+            ):
+                update_checker.perform_update(str(downloaded), "https://release", self.ui)
+                self.assertTrue(wait_until(lambda: "close" in self.calls, 2000))
+                process.Popen.assert_called_once()
+                cmd = process.Popen.call_args[0][0]
+                kwargs = process.Popen.call_args[1]
+            self.assertEqual(cmd, [str(installed), "--replacing"])
+            self.assertTrue(kwargs["start_new_session"])
+            self.assertEqual(kwargs["env"]["LD_LIBRARY_PATH"], "/usr/local/lib")
+            self.assertNotIn("PYTHON_VLC_LIB_PATH", kwargs["env"])
+            self.assertNotIn("_PYI_SPLASH_IPC", kwargs["env"])
+            self.assertEqual(kwargs["env"]["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"], "1")
+            self.assertEqual(installed.read_bytes(), b"new-binary")
+            self.assertEqual(installed.stat().st_mode & 0o755, 0o755)
+            self.assertFalse(downloaded.exists())
+            self.assertEqual(self.calls, ["stop_live", "close"])
+
+    def test_ask_first_waits_for_confirmation_and_failure_runs_undo(self):
+        answers = []
+        self.ui.confirm_quit_and_install.side_effect = answers.append
+        self.ui.launch_failed.side_effect = lambda *_a: self.calls.append("launch_failed")
+        holder = Holder(self.calls, self.pending)
+        update_checker.call_before_update(holder.stop_live, holder.restart_live)
+        with (
+            mock.patch.object(update_checker.platform, "system", return_value="Linux"),
+            mock.patch.object(
+                update_checker, "linux_replace_target", return_value="/nonexistent/qitv-linux"
+            ),
+            mock.patch.object(update_checker, "has_pending_threads", return_value=False),
+            self.assertLogs("services.update_checker", "ERROR"),
+        ):
+            update_checker.perform_update(
+                "/nonexistent/download", "https://release", self.ui, ask_first=True
+            )
+            self.assertEqual(len(answers), 1)
+            self.assertEqual(self.calls, [])
+            answers.pop()(True)
+            self.assertTrue(wait_until(lambda: "launch_failed" in self.calls, 2000))
+        self.assertEqual(self.calls, ["stop_live", "restart_live", "launch_failed"])
+
+
 class AssetChoiceTests(unittest.TestCase):
     def choose(self, assets, system="Darwin", machine="arm64"):
         with (
