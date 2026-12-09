@@ -46,7 +46,8 @@ a = Analysis(
         (os.path.join(VLC_PATH, 'vlc/plugins/*'), 'vlc/plugins'),
         (os.path.join(VLC_PATH, libvlc_version), '.'),
         (os.path.join(VLC_PATH, libvlccore_version), '.'),
-    ] + xcb_cursor_binaries,
+        *xcb_cursor_binaries,
+    ],
     datas=[
         ('pyproject.toml', '.'),  # Include pyproject.toml so version can be read
         ('assets', 'assets'),  # Include icons and desktop file
