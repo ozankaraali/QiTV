@@ -354,12 +354,82 @@ class OverlayHostTests(HostCase):
         self.window.resize(960, 540)
         pause(30)
         self.assertEqual(host.geometry(), QRect(QPoint(0, 0), self.surface.size()))
-        # A new sibling added to the surface never covers the embedded host.
+        # A new sibling added to the surface (or raising itself) never covers the embedded host.
         sibling = QWidget(self.surface)
         sibling.setGeometry(0, 0, 200, 100)
         sibling.show()
         pause(20)
         self.assertIs(self.surface.children()[-1], host)
+        sibling.raise_()
+        pause(20)
+        self.assertIs(self.surface.children()[-1], host)
+
+    def test_xcb_bypasses_wm_clamping_and_hides_when_window_is_inactive(self):
+        # On X11/XWayland, override-redirect stops KWin from snapping the overlay back into the
+        # work area when the player moves partially off-screen or goes fullscreen, while hiding
+        # on deactivation prevents the overlay from floating over other apps.
+        with mock.patch("ui.overlay_host._x11_bypass_platform", return_value=True):
+            host = OverlayHost(self.window, self.surface)
+        self.addCleanup(lambda: isValid(host) and host.deleteLater())
+        self.assertTrue(bool(host.windowFlags() & Qt.WindowType.X11BypassWindowManagerHint))
+        panel = Overlay()
+        host.add_overlay(panel)
+        panel.setGeometry(0, 0, 200, 100)
+        active = [True]
+        with mock.patch.object(self.window, "isActiveWindow", side_effect=lambda: active[0]):
+            panel.show()
+            pause(20)
+            self.assertTrue(host.isVisible())
+            active[0] = False
+            host.eventFilter(self.window, QEvent(QEvent.Type.WindowDeactivate))
+            self.assertFalse(host.isVisible())
+            active[0] = True
+            host.eventFilter(self.window, QEvent(QEvent.Type.WindowActivate))
+            self.assertTrue(host.isVisible())
+            # Keep-on-top windows (mini player / pinned window) keep overlays when unfocused,
+            # unless a modal dialog (QFileDialog) or native popup menu is open.
+            active[0] = False
+            with mock.patch.object(
+                self.window,
+                "windowFlags",
+                return_value=self.window.windowFlags() | Qt.WindowType.WindowStaysOnTopHint,
+            ):
+                host.eventFilter(self.window, QEvent(QEvent.Type.WindowDeactivate))
+                self.assertTrue(host.isVisible())
+                with mock.patch.object(QApplication, "activeModalWidget", return_value=QWidget()):
+                    host.eventFilter(self.window, QEvent(QEvent.Type.WindowDeactivate))
+                    self.assertFalse(host.isVisible())
+        from ui.overlays.base import dialog_parent
+
+        self.assertIs(dialog_parent(panel), self.window)
+
+    def test_sync_geometry_coalesces_overlay_resize_mask_updates(self):
+        # Overlays that resize themselves inside host resizeEvent should not trigger extra
+        # mid-resize setMask/repaint cycles before sync_geometry's single final mask update.
+        class Following(Overlay):
+            def eventFilter(inner, obj, event):
+                if obj is inner.parentWidget() and event.type() == QEvent.Type.Resize:
+                    inner.setGeometry(0, 0, obj.width(), 120)
+                return False
+
+        bar = Following()
+        self.host.add_overlay(bar)
+        self.host.installEventFilter(bar)
+        bar.setGeometry(0, 0, self.host.width(), 120)
+        bar.show()
+        pause(20)
+        mask_calls = 0
+        real_update = self.host._update_mask
+
+        def count_mask(*args, **kwargs):
+            nonlocal mask_calls
+            mask_calls += 1
+            return real_update(*args, **kwargs)
+
+        with mock.patch.object(self.host, "_update_mask", side_effect=count_mask):
+            self.surface.resize(self.surface.width() + 120, self.surface.height() + 80)
+            pause(20)
+        self.assertEqual(mask_calls, 1)
 
 
 class PlatformReports(QObject):

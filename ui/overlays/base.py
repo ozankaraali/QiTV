@@ -36,6 +36,18 @@ def host_windows(host: QWidget) -> set[QWidget]:
     return ours
 
 
+def dialog_parent(widget: QWidget) -> QWidget:
+    """The real top-level window to parent a modal QFileDialog to: if `widget` lives inside an
+    OverlayHost, returns the window it follows (TVWindow) rather than the Tool/override-redirect
+    host itself."""
+    win = widget.window()
+    followed = getattr(win, "followed", None)
+    owner = followed() if callable(followed) else None
+    if isinstance(owner, QWidget):
+        return owner.window()
+    return win
+
+
 def announce(widget: QWidget, text: str, assertive: bool = False, *, speak: bool = True) -> None:
     """`widget` is named `text` for assistive technology, which says it now (a screen reader
     reads it out): politely, after what it is saying, or at once (`assertive`: an error).

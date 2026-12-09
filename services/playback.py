@@ -255,10 +255,12 @@ MUTE_ENV = "QITV_SMOKE_MUTE"
 
 def display_exists() -> bool:
     """The app runs on a window system VLC can draw into: a GUI application on any Qt
-    platform but a headless one (the offscreen smoke, CI's unit tests)."""
+    platform but a headless one (the offscreen smoke, CI's unit tests) or Wayland (where
+    libVLC cannot embed into Qt)."""
     if not isinstance(QGuiApplication.instance(), QGuiApplication):
         return False
-    return QGuiApplication.platformName() not in _HEADLESS_PLATFORMS
+    name = QGuiApplication.platformName()
+    return name not in _HEADLESS_PLATFORMS and not name.startswith("wayland")
 
 
 def software_options() -> list[str]:
@@ -411,6 +413,7 @@ class PlaybackSession(QObject):
         self._frozen = FrozenPicture()
         self._sound = SoundWatch()
         self._had_vout = False  # VLC made a video output for one of this player's media
+        self._vout_reset_due = False  # X11: next start uses STOP so libVLC builds a fresh vout
         self._player = instance.media_player_new()
         self._player.video_set_mouse_input(False)
         self._player.video_set_key_input(False)
@@ -675,12 +678,31 @@ class PlaybackSession(QObject):
         self._software = software or url == self._froze_url
         self._start_media()
 
-    def reopen(self, start_ms: Optional[int] = None) -> None:
-        """Open what plays again, with its options, from `start_ms` (a cast begins or ends).
-        Nothing opens unless a stream plays here: one stopped (handed to a phone or an outside
-        player, its budget slot given back) or ended stays so; the next play opens anew."""
+    def request_vout_reset(self) -> None:
+        """Tear down libVLC's kept video output (STOP instead of DETACH) on the next open.
+
+        Needed on X11/XWayland when `setWindowFlags` destroys and recreates the native X11
+        window: a reused vout stays bound to the destroyed XID.
+        """
+        self._vout_reset_due = True
+
+    def reopen(
+        self,
+        start_ms: Optional[int] = None,
+        *,
+        reset_vout: bool = False,
+        keep_paused: bool = False,
+    ) -> None:
+        """Open what plays again, with its options, from `start_ms` (a cast begins or ends, or
+        X11 recreated the native window). Nothing opens unless a stream plays here: one stopped
+        (handed to a phone or an outside player, its budget slot given back) or ended stays so;
+        the next play opens anew."""
         if self._released or self._url is None or self._state not in _PLAYS_HERE:
             return
+        if keep_paused:
+            self._paused_open = self._state is PlaybackState.PAUSED
+        if reset_vout:
+            self._vout_reset_due = True
         self._cancel_pending()
         self._start_ms = start_ms if start_ms and start_ms > 0 else None
         self._stalls, self._restarted = 0, False
@@ -729,12 +751,15 @@ class PlaybackSession(QObject):
         self._last_time = -1
         self._audio_due = self._mute_wanted is not None or self._volume_wanted is not None
         self._set_state(PlaybackState.OPENING)
+        reset_vout, self._vout_reset_due = self._vout_reset_due, False
         self._stop_owed = False
         if self._job is not None:
             self._start_wanted = True  # a burst of zaps opens only the newest
-        elif self._has_input:
+            if reset_vout and self._job is _Job.DETACH:
+                self._stop_owed = True
+        elif self._has_input or (reset_vout and self._engaged):
             self._start_wanted = True
-            self._run_job(_Job.DETACH)
+            self._run_job(_Job.STOP if reset_vout else _Job.DETACH)
         elif self._closing_relays:
             self._start_wanted = True  # once the old film relay's connection is closed
         else:
@@ -821,7 +846,10 @@ class PlaybackSession(QObject):
             else:
                 self._release_player()
         elif self._start_wanted:
-            if not self._closing_relays:  # else once they are closed (_watch_relays)
+            if self._stop_owed and job is _Job.DETACH:
+                self._stop_owed = False
+                self._run_job(_Job.STOP)
+            elif not self._closing_relays:  # else once they are closed (_watch_relays)
                 self._start_wanted = False
                 self._open()
         elif self._stop_owed:
@@ -1735,7 +1763,15 @@ class Session(Protocol):
 
     def play_through(self, relay: Any) -> bool: ...
 
-    def reopen(self, start_ms: Optional[int] = None) -> None: ...
+    def request_vout_reset(self) -> None: ...
+
+    def reopen(
+        self,
+        start_ms: Optional[int] = None,
+        *,
+        reset_vout: bool = False,
+        keep_paused: bool = False,
+    ) -> None: ...
 
     def cast_to(self, renderer: Any) -> None: ...
 
@@ -1925,7 +1961,16 @@ class NullSession(QObject):
     def play_through(self, relay: Any) -> bool:
         return False
 
-    def reopen(self, start_ms: Optional[int] = None) -> None:
+    def request_vout_reset(self) -> None:
+        pass
+
+    def reopen(
+        self,
+        start_ms: Optional[int] = None,
+        *,
+        reset_vout: bool = False,
+        keep_paused: bool = False,
+    ) -> None:
         pass
 
     def cast_to(self, renderer: Any) -> None:

@@ -28,6 +28,28 @@ REPLACE_WAIT_S = 30.0
 REPLACE_RETRY_S = 0.5
 # PyInstaller's bootloader puts its splash's port here; 0 where it shows none.
 PYI_SPLASH_IPC = "_PYI_SPLASH_IPC"
+# Saved value of QT_QPA_PLATFORM before qt_platform_override() changed it ("" if unset),
+# so services.external_players.player_env() restores it before spawning xdg-open / players.
+QT_PLATFORM_ORIG_ENV = "QITV_QT_PLATFORM_ORIG"
+
+
+def _init_x11_threads(system: str, environ: Mapping[str, str]) -> bool:
+    """Call libX11's XInitThreads() before Qt or libVLC opens an X11 connection.
+
+    Qt 6's xcb plugin uses libxcb and does not call XInitThreads(), while libVLC 3.0's
+    X11/GLX/VAAPI/VDPAU video modules call libX11 concurrently across threads (PiP,
+    multiview, zapping). Safe no-op when libX11 is absent or offscreen/Wayland-only.
+    """
+    if system != "Linux" or not environ.get("DISPLAY"):
+        return False
+    chosen = environ.get("QT_QPA_PLATFORM", "").split(";", 1)[0].split(":", 1)[0].strip()
+    if chosen in ("offscreen", "minimal"):
+        return False
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+        return bool(x11.XInitThreads())
+    except OSError, AttributeError:
+        return False
 
 
 def qt_platform_override(system: str, environ: Mapping[str, str]) -> Optional[str]:
@@ -301,7 +323,9 @@ def main() -> int:
     QLoggingCategory.setFilterRules("qt.accessibility.*=false\nqt.qpa.fonts.*=false")
     qt_platform = qt_platform_override(platform.system(), os.environ)
     if qt_platform:
+        os.environ.setdefault(QT_PLATFORM_ORIG_ENV, os.environ.get("QT_QPA_PLATFORM", ""))
         os.environ["QT_QPA_PLATFORM"] = qt_platform
+    _init_x11_threads(platform.system(), os.environ)
     # A worker thread busy in Python (a search over 200,000 titles) otherwise keeps the GUI
     # thread waiting up to 5 ms at every callback it makes: a 0.5 ms switch interval keeps
     # the window responsive while it works.
@@ -312,6 +336,10 @@ def main() -> int:
     platform_name = app.platformName()
     log.info("Qt platform: %s", platform_name)
     if platform.system() == "Linux":
+        # Match StartupWMClass=qitv on X11/XWayland (WM_CLASS comes from applicationName) and
+        # app_id on Wayland (desktopFileName) so KDE/GNOME show QiTV's icon and group windows.
+        app.setApplicationName("qitv")
+        app.setApplicationDisplayName("QiTV")
         app.setDesktopFileName("qitv")
         if platform_name.startswith("wayland"):
             log.warning(
@@ -403,7 +431,7 @@ def main() -> int:
     if os.environ.get("QITV_DEBUG_QT", "0") == "1":
         qInstallMessageHandler(_qt_msg_handler)
 
-    icon_path = "assets/qitv.png"
+    icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "qitv.png")
 
     # Resolve icon path for PyInstaller bundles
     if hasattr(sys, "_MEIPASS"):

@@ -497,7 +497,9 @@ class GuideRows(QObject):
     def _pick_file(self) -> None:
         """Guide file: the system's picker (as the old window's Browse), then the guide loads
         again."""
-        path = pick_file(self._drawer.window(), translate(FILE_TEXT), "")
+        from ui.overlays.base import dialog_parent
+
+        path = pick_file(dialog_parent(self._drawer), translate(FILE_TEXT), "")
         if not path or self._window.closing():  # (the window may close while it asks)
             return
         self._window.config_manager.epg_file = path
@@ -663,7 +665,9 @@ class GuideRows(QObject):
         of the list (as the old window's)."""
         if self._importing:
             return
-        path = pick_file(self._drawer.window(), translate(IMPORT_TEXT).rstrip("… ."), "")
+        from ui.overlays.base import dialog_parent
+
+        path = pick_file(dialog_parent(self._drawer), translate(IMPORT_TEXT).rstrip("… ."), "")
         if not path or self._window.closing():
             return
         self._importing = True
@@ -684,7 +688,9 @@ class GuideRows(QObject):
         then the list written on a worker."""
         if self._exporting:
             return
-        path = pick_save_file(self._drawer.window(), translate(EXPORT_TEXT).rstrip("… ."), "")
+        from ui.overlays.base import dialog_parent
+
+        path = pick_save_file(dialog_parent(self._drawer), translate(EXPORT_TEXT).rstrip("… ."), "")
         if not path or self._window.closing():
             return
         if not path.endswith(".json"):

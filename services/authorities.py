@@ -22,6 +22,7 @@ import ssl
 from typing import MutableMapping, Optional
 
 ENV_FILE = "SSL_CERT_FILE"
+ADDED = False  # True when use_bundled_authorities() added ENV_FILE to os.environ
 
 
 def use_bundled_authorities(
@@ -29,6 +30,8 @@ def use_bundled_authorities(
     paths: Optional[ssl.DefaultVerifyPaths] = None,
 ) -> Optional[str]:
     """certifi's file when it was named (the computer had none of its own), else None."""
+    global ADDED
+    is_os = environ is None
     environ = os.environ if environ is None else environ
     if environ.get(ENV_FILE):
         return None  # the user's own choice
@@ -42,4 +45,6 @@ def use_bundled_authorities(
     except Exception:  # no certifi: as before
         return None
     environ[ENV_FILE] = bundled
+    if is_os:
+        ADDED = True
     return bundled

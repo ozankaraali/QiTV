@@ -2052,12 +2052,15 @@ class LiveSession(QObject):
         borrowed session: its owner records it)."""
         return self._phase is _Phase.PIPELINE and self._sid is not None and self._borrowed is None
 
-    def reopen_player(self) -> bool:
+    def reopen_player(self, *, reset_vout: bool = False) -> bool:
         """VLC opens the channel again from the buffer where it played (2.8: a cast begins or
-        ends, so the picture goes to its new output); False when it plays without the buffer
-        (the caller reopens the stream itself)."""
-        if not self.recordable():
+        ends, or X11 recreated the native window, so the picture goes to its new output); False
+        when it plays without the buffer (the caller reopens the stream itself). Works on
+        borrowed time-shift slots too so PiP/multiview never opens an extra provider stream."""
+        if self._phase is not _Phase.PIPELINE or self._sid is None:
             return False
+        if reset_vout and hasattr(self._playback, "request_vout_reset"):
+            self._playback.request_vout_reset()
         self._reopen_at_position()
         return True
 

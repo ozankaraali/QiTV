@@ -3402,5 +3402,74 @@ class QtPlatformTests(unittest.TestCase):
         self.assertIsNone(override("Windows", {}))
 
 
+class X11RebindVideoTests(unittest.TestCase):
+    def _stub_window(self, handle=200, bound=100, *, seekable=False, time_ms=0, live_reopen=False):
+        window = SimpleNamespace()
+        window.surface = mock.Mock()
+        window.surface.native_handle.return_value = handle
+        window._bound_handle = bound
+        window._bound = {}
+        window.surfaces = {"main": window.surface}
+        window.session = mock.Mock()
+        window.session.casting.return_value = False
+        window.session.state.return_value = PlaybackState.PLAYING
+        window.session.is_seekable.return_value = seekable
+        window.session.time_ms.return_value = time_ms
+        live = mock.Mock()
+        live.reopen_player.return_value = live_reopen
+        slot = SimpleNamespace(name="main", playback=window.session, live=live)
+        window.sessions = mock.Mock()
+        window.sessions.slots.return_value = [slot]
+        window._players = lambda: [("main", window.session)]
+        window._reopen_x11_output = lambda name, player: TVWindow._reopen_x11_output(
+            window, name, player
+        )
+        return window, live
+
+    def test_xcb_rebind_reopens_time_shift_buffer_locally(self):
+        window, live = self._stub_window(handle=200, bound=100, live_reopen=True)
+        with (
+            mock.patch("ui.tv_window._native_video_handles", return_value=True),
+            mock.patch("ui.tv_window.QGuiApplication.platformName", return_value="xcb"),
+        ):
+            TVWindow._bind_video(window, recreated=True)
+        window.session.set_window.assert_called_once_with(200)
+        live.reopen_player.assert_called_once_with(reset_vout=True)
+        window.session.reopen.assert_not_called()
+
+    def test_xcb_rebind_reopens_vod_at_current_position_even_if_xid_reused(self):
+        window, live = self._stub_window(
+            handle=100, bound=100, seekable=True, time_ms=42_000, live_reopen=False
+        )
+        with (
+            mock.patch("ui.tv_window._native_video_handles", return_value=True),
+            mock.patch("ui.tv_window.QGuiApplication.platformName", return_value="xcb"),
+        ):
+            TVWindow._bind_video(window, recreated=True)
+        window.session.set_window.assert_called_once_with(100)
+        window.session.reopen.assert_called_once_with(42_000, reset_vout=True, keep_paused=True)
+
+    def test_xcb_initial_bind_and_casting_do_not_reopen(self):
+        # First bind (bound=None): nothing to reopen.
+        window, _live = self._stub_window(handle=100, bound=None)
+        with (
+            mock.patch("ui.tv_window._native_video_handles", return_value=True),
+            mock.patch("ui.tv_window.QGuiApplication.platformName", return_value="xcb"),
+        ):
+            TVWindow._bind_video(window, recreated=True)
+        window.session.set_window.assert_called_once_with(100)
+        window.session.reopen.assert_not_called()
+        # Casting: skip reopen even when recreated.
+        window, live = self._stub_window(handle=200, bound=100, live_reopen=True)
+        window.session.casting.return_value = True
+        with (
+            mock.patch("ui.tv_window._native_video_handles", return_value=True),
+            mock.patch("ui.tv_window.QGuiApplication.platformName", return_value="xcb"),
+        ):
+            TVWindow._bind_video(window, recreated=True)
+        live.reopen_player.assert_not_called()
+        window.session.reopen.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

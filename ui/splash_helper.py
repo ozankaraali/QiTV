@@ -675,6 +675,9 @@ def run_splash(conn: Connection, geometry: Geometry, lit: bool = False) -> None:
         if sys.platform == "darwin":
             os.environ[_MAC_NO_FOREGROUND] = "1"  # it becomes an accessory app instead
         application = QApplication.instance() or QApplication(["qitv-splash"])
+        if sys.platform.startswith("linux"):
+            application.setApplicationName("qitv")
+            application.setDesktopFileName("qitv")
         window = _SplashWindow(conn, geometry, application.quit, lit=lit)
         if window.begin():
             application.exec()
@@ -733,7 +736,7 @@ class _SplashWindow(OpeningMark):
         self._limit_set = False  # its own end, HANDOVER_LIMIT_MS after its first glide
         self._ended = False
         self._painted = False
-        self.setWindowFlags(
+        flags = (
             Qt.WindowType.SplashScreen
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
@@ -741,6 +744,10 @@ class _SplashWindow(OpeningMark):
             | Qt.WindowType.WindowTransparentForInput
             | Qt.WindowType.NoDropShadowWindowHint
         )
+        if _platform_name() == "xcb":
+            # Stop KWin/X11 WMs from overriding centred_on_primary() or fighting handover glides.
+            flags |= Qt.WindowType.X11BypassWindowManagerHint
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         # macOS: a splash screen is a panel, which an app that is never active would hide.

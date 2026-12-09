@@ -217,7 +217,7 @@ class SettingsController(QObject):
         key (SettingsDrawer.set_sections); `renamed` (old key → new) says which keys are the
         same lines under a new name, so that a provider renamed here keeps the viewer in it."""
         self._sections = self._make_sections()
-        if self._drawer.isVisible():
+        if not self._drawer.isHidden():
             self._drawer.set_sections(self._sections, renamed=renamed)
 
     def show_section(self, section_key: str, row: str = "") -> None:

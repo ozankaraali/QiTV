@@ -611,13 +611,21 @@ def _replace_linux_binary(downloaded_path: str, target: str) -> None:
 
 def _linux_relaunch_env() -> dict[str, str]:
     """Clean environment for the newly replaced Linux binary: strip this PyInstaller run's
-    bundle paths (LD_LIBRARY_PATH, bundled VLC variables, splash IPC) so the new process
-    unpacks cleanly instead of pointing into this process's temp dir."""
+    bundle paths (LD_LIBRARY_PATH, bundled VLC/CA variables, PyInstaller 6.9+ parent-process
+    tracking, splash IPC) so the new process unpacks fresh instead of reusing this process's
+    temp dir."""
     from services.external_players import player_env
 
     env = player_env(system="Linux", frozen=True)
-    env.pop("_MEIPASS2", None)
-    env.pop("_PYI_SPLASH_IPC", None)
+    for var in (
+        "_MEIPASS2",
+        "_PYI_SPLASH_IPC",
+        "_PYI_ARCHIVE_FILE",
+        "_PYI_APPLICATION_HOME_DIR",
+        "_PYI_PARENT_PROCESS_LEVEL",
+    ):
+        env.pop(var, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
     env["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"] = "1"
     return env
 

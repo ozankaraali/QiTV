@@ -260,10 +260,17 @@ class LinuxUpdateTests(unittest.TestCase):
                 "LD_LIBRARY_PATH": "/tmp/_MEIold",
                 "LD_LIBRARY_PATH_ORIG": "/usr/local/lib",
                 "PYTHON_VLC_LIB_PATH": "/tmp/_MEIold/libvlc.so.5",
+                "SSL_CERT_FILE": "/tmp/_MEIold/certifi/cacert.pem",
+                "QITV_QT_PLATFORM_ORIG": "wayland",
+                "QT_QPA_PLATFORM": "xcb;wayland",
                 "_PYI_SPLASH_IPC": "12345",
+                "_PYI_ARCHIVE_FILE": str(installed),
+                "_PYI_APPLICATION_HOME_DIR": "/tmp/_MEIold",
+                "_PYI_PARENT_PROCESS_LEVEL": "1",
             }
             with (
                 mock.patch.dict(os.environ, fake_env, clear=False),
+                mock.patch("services.authorities.ADDED", True),
                 mock.patch.object(update_checker.platform, "system", return_value="Linux"),
                 mock.patch.object(
                     update_checker, "linux_replace_target", return_value=str(installed)
@@ -282,8 +289,15 @@ class LinuxUpdateTests(unittest.TestCase):
             self.assertEqual(cmd, [str(installed), "--replacing"])
             self.assertTrue(kwargs["start_new_session"])
             self.assertEqual(kwargs["env"]["LD_LIBRARY_PATH"], "/usr/local/lib")
+            self.assertEqual(kwargs["env"]["QT_QPA_PLATFORM"], "wayland")
+            self.assertNotIn("QITV_QT_PLATFORM_ORIG", kwargs["env"])
             self.assertNotIn("PYTHON_VLC_LIB_PATH", kwargs["env"])
+            self.assertNotIn("SSL_CERT_FILE", kwargs["env"])
             self.assertNotIn("_PYI_SPLASH_IPC", kwargs["env"])
+            self.assertNotIn("_PYI_ARCHIVE_FILE", kwargs["env"])
+            self.assertNotIn("_PYI_APPLICATION_HOME_DIR", kwargs["env"])
+            self.assertNotIn("_PYI_PARENT_PROCESS_LEVEL", kwargs["env"])
+            self.assertEqual(kwargs["env"]["PYINSTALLER_RESET_ENVIRONMENT"], "1")
             self.assertEqual(kwargs["env"]["PYINSTALLER_SUPPRESS_SPLASH_SCREEN"], "1")
             self.assertEqual(installed.read_bytes(), b"new-binary")
             self.assertEqual(installed.stat().st_mode & 0o755, 0o755)

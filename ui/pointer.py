@@ -5,7 +5,7 @@ pointer that hides over the video with the player controls."""
 from typing import Callable, Sequence
 
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QMouseEvent, QWheelEvent, QWindow
+from PySide6.QtGui import QCursor, QGuiApplication, QMouseEvent, QWheelEvent, QWindow
 from PySide6.QtWidgets import QApplication, QWidget
 
 from ui.macos_window import hide_pointer_until_moved, reclaim_first_responder
@@ -193,6 +193,7 @@ class PointerHider(QObject):
         self._controls_hold = controls_hold
         self._may_hide = may_hide
         self._cursor_pos = cursor_pos
+        self._event_pos: QPoint | None = None  # Wayland: QCursor.pos() returns (0, 0)
         self._rest: QPoint | None = None  # where the last real move left the pointer
         self._signalled: QPoint | None = None  # where the last `realMoved` was
         self._hidden = False
@@ -217,11 +218,20 @@ class PointerHider(QObject):
         if self._hidden and not hide_pointer_until_moved():
             widget.setCursor(Qt.CursorShape.BlankCursor)
 
+    def _where(self) -> QPoint:
+        if (
+            self._cursor_pos is QCursor.pos
+            and QGuiApplication.platformName().startswith("wayland")
+            and self._event_pos is not None
+        ):
+            return self._event_pos
+        return self._cursor_pos()
+
     def moved(self) -> None:
         """A move over the video or the host (their mouseMoved): `realMoved` past the jitter
         (counted apart: an overlay that lets a move through has counted it already)."""
         self._move()
-        where, last = self._cursor_pos(), self._signalled
+        where, last = self._where(), self._signalled
         if last is None or (where - last).manhattanLength() >= self.JITTER_PX:
             self._signalled = where
             self.realMoved.emit()
@@ -229,7 +239,7 @@ class PointerHider(QObject):
     def _move(self) -> bool:
         """A move: True for a real one (the pointer shows, the wait starts again); False for
         jitter (on macOS, where it showed the pointer, it hides it again)."""
-        where = self._cursor_pos()
+        where = self._where()
         rest = self._rest
         if rest is not None and (where - rest).manhattanLength() < self.JITTER_PX:
             if self._hidden:
@@ -255,8 +265,14 @@ class PointerHider(QObject):
         kind = event.type()
         if watched is self._controls and kind == QEvent.Type.Hide:
             self._try_hide()
-        elif kind == QEvent.Type.MouseMove and watched not in self._widgets:
-            if isinstance(watched, QWidget) and not watched.isWindow():
+        elif kind == QEvent.Type.MouseMove:
+            if isinstance(event, QMouseEvent):
+                self._event_pos = event.globalPosition().toPoint()
+            if (
+                watched not in self._widgets
+                and isinstance(watched, QWidget)
+                and not watched.isWindow()
+            ):
                 self._move()  # over an overlay (the controls, a list): it shows the pointer
         elif kind == QEvent.Type.ChildAdded and watched in self._widgets:
             child = getattr(event, "child", lambda: None)()
@@ -270,7 +286,7 @@ class PointerHider(QObject):
         if self._idle.isActive():
             return  # a move came since
         if self._controls.isVisible():
-            hold = self._controls_hold(self._cursor_pos()) if self._controls_hold else None
+            hold = self._controls_hold(self._where()) if self._controls_hold else None
             if hold is None:
                 return  # the controls show: their hiding tries again
             if hold:

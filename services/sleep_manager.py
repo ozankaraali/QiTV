@@ -111,6 +111,8 @@ def _screensaver_interface():
 
 def prevent_sleep_linux():
     global linux_cookie
+    if linux_cookie is not None:
+        return
     screensaver_interface = _screensaver_interface()
     if screensaver_interface.isValid():
         reply = screensaver_interface.call("Inhibit", "QiTV", "Playing video")
@@ -122,7 +124,9 @@ def prevent_sleep_linux():
 
 
 def allow_sleep_linux():
-    if linux_cookie:
+    global linux_cookie
+    if linux_cookie is not None:
+        cookie, linux_cookie = linux_cookie, None
         screensaver_interface = _screensaver_interface()
         if screensaver_interface.isValid():
-            screensaver_interface.call("UnInhibit", linux_cookie)
+            screensaver_interface.call("UnInhibit", cookie)

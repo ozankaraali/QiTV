@@ -19,24 +19,23 @@ APP_VERSION = read_version()
 
 VLC_PATH = '/usr/lib/x86_64-linux-gnu'  # Default path on Ubuntu
 
-# Find the exact versions of libvlc and libvlccore
-libvlc_version = "libvlc.so"
-libvlccore_version = "libvlccore.so"
+# Find the exact SONAME versions of libvlc and libvlccore deterministically (e.g. libvlc.so.5).
+def _find_soname(directory, prefix):
+    matches = sorted(f for f in os.listdir(directory) if f.startswith(prefix))
+    sonames = [f for f in matches if re.fullmatch(re.escape(prefix) + r'\.\d+', f)]
+    return sonames[0] if sonames else (matches[0] if matches else prefix)
 
-# Check if versioned libraries exist; use `ls` to find versions if not directly known
-for file in os.listdir(VLC_PATH):
-    if file.startswith("libvlc.so"):
-        libvlc_version = file
-    if file.startswith("libvlccore.so"):
-        libvlccore_version = file
 
-# Find libxcb-cursor (required by Qt xcb platform plugin on many distros)
-xcb_cursor_binaries = []
-for file in os.listdir(VLC_PATH):
-    if file.startswith("libxcb-cursor.so"):
-        xcb_cursor_binaries.append(
-            (file, os.path.join(VLC_PATH, file), "BINARY")
-        )
+libvlc_version = _find_soname(VLC_PATH, "libvlc.so")
+libvlccore_version = _find_soname(VLC_PATH, "libvlccore.so")
+
+# Find libxcb-cursor (required by Qt xcb platform plugin on many distros); pass through
+# Analysis(binaries=...) so PyInstaller also scans and bundles its transitive xcb deps.
+xcb_cursor_binaries = [
+    (os.path.join(VLC_PATH, file), '.')
+    for file in sorted(os.listdir(VLC_PATH))
+    if file.startswith("libxcb-cursor.so")
+]
 
 a = Analysis(
     ['main.py'],
@@ -45,7 +44,9 @@ a = Analysis(
         # libVLC 3 on Linux looks for plugins in <libvlccore's directory>/vlc/plugins, and
         # the bundled libvlccore sits at the bundle's top (VLC's own layout under VLC_PATH).
         (os.path.join(VLC_PATH, 'vlc/plugins/*'), 'vlc/plugins'),
-    ],
+        (os.path.join(VLC_PATH, libvlc_version), '.'),
+        (os.path.join(VLC_PATH, libvlccore_version), '.'),
+    ] + xcb_cursor_binaries,
     datas=[
         ('pyproject.toml', '.'),  # Include pyproject.toml so version can be read
         ('assets', 'assets'),  # Include icons and desktop file
@@ -90,14 +91,17 @@ a = Analysis(
 )
 
 # Qt's PDF library comes in only with Qt's image plugin for PDF files (imageformats/qpdf), and
-# QiTV opens no PDF: neither ships (8 MB in the macOS app). Qt's web engine, a wheel of its own
-# from PySide6 6.12, is never imported, so PyInstaller leaves it out by itself.
-QT_PDF = re.compile(r'QtPdf\.framework/|Qt6Pdf|imageformats/(lib)?qpdf\.', re.IGNORECASE)
+# QiTV opens no PDF: neither ships (8 MB in the macOS app). Also exclude VLC's Qt 5 GUI plugin
+# (gui/libqt_plugin.so) so Ubuntu's Qt 5 never loads inside our Qt 6 process.
+EXCLUDED_LIBS = re.compile(
+    r'QtPdf\.framework/|Qt6Pdf|imageformats/(lib)?qpdf\.|vlc/plugins/gui/libqt_plugin\.so',
+    re.IGNORECASE,
+)
 
 
 def ships(entry):
-    """False for Qt's PDF library and plugin, and for the links PyInstaller makes to them."""
-    return not any(QT_PDF.search(str(part).replace('\\', '/')) for part in entry[:2])
+    """False for excluded libraries/plugins and for the links PyInstaller makes to them."""
+    return not any(EXCLUDED_LIBS.search(str(part).replace('\\', '/')) for part in entry[:2])
 
 
 a.binaries = [entry for entry in a.binaries if ships(entry)]
@@ -126,10 +130,7 @@ exe = EXE(
     a.scripts,
     splash,
     splash.binaries,
-    a.binaries + [
-        (libvlc_version, os.path.join(VLC_PATH, libvlc_version), "BINARY"),
-        (libvlccore_version, os.path.join(VLC_PATH, libvlccore_version), "BINARY"),
-    ] + xcb_cursor_binaries,
+    a.binaries,
     a.datas,
     [],
     name='qitv',

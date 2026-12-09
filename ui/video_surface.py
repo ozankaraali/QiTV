@@ -8,6 +8,7 @@ showing whatever the window drew there last (the Library page) until libVLC draw
 import sys
 
 from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QWidget
 
 from ui.pointer import PointerInput
@@ -24,10 +25,13 @@ class VideoSurface(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
-        self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
+        # Wayland has no native libVLC window handle; setting WA_NativeWindow there creates a
+        # wl_subsurface stacked above the non-native embedded OverlayHost (covering all overlays).
+        if not QGuiApplication.platformName().startswith("wayland"):
+            self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+            self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
         if sys.platform.startswith("linux"):
-            # Keep the native child pure black under qdarktheme when libVLC is not painting.
+            # Keep the surface pure black under qdarktheme when libVLC is not painting.
             self.setStyleSheet("background-color: #000000;")
         self.setMouseTracking(True)
         self._pointer = PointerInput(self)

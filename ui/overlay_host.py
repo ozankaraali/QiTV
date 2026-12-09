@@ -4,7 +4,7 @@ import logging
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QRegion, QWindow
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 from shiboken6 import isValid
 
 from ui.macos_window import animates_restore, attach_child_window
@@ -33,6 +33,15 @@ def _embedded_platform() -> bool:
     return QGuiApplication.platformName().startswith("wayland")
 
 
+def _x11_bypass_platform() -> bool:
+    """On X11/XWayland, window managers such as KWin clamp managed Tool/Utility windows back
+    inside the screen work area when the player is dragged partially off-screen or goes
+    fullscreen (snapping overlays away and flickering on fullscreen transitions). Using an
+    override-redirect window keeps exact pixel alignment everywhere; visibility follows the
+    followed window's activation so overlays never float over other apps."""
+    return QGuiApplication.platformName() == "xcb"
+
+
 class OverlayHost(QWidget):
     clicked = Signal()
     doubleClicked = Signal()
@@ -44,6 +53,7 @@ class OverlayHost(QWidget):
 
     def __init__(self, window: QWidget, surface: QWidget):
         self._embedded = _embedded_platform() and window is not surface
+        self._bypass_wm = not self._embedded and _x11_bypass_platform()
         if self._embedded:
             super().__init__(surface)
         else:
@@ -53,6 +63,8 @@ class OverlayHost(QWidget):
                 | Qt.WindowType.NoDropShadowWindowHint
                 | Qt.WindowType.WindowDoesNotAcceptFocus
             )
+            if self._bypass_wm:
+                flags |= Qt.WindowType.X11BypassWindowManagerHint
             super().__init__(window, flags)
             self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
@@ -103,6 +115,10 @@ class OverlayHost(QWidget):
         self._pointer.forwardPressed.connect(self.forwardPressed)
         window.installEventFilter(self)
         surface.installEventFilter(self)
+        if self._embedded:
+            for sibling in surface.children():
+                if isinstance(sibling, QWidget) and sibling is not self:
+                    sibling.installEventFilter(self)
         self._watch_platform()
 
     def add_overlay(self, widget: QWidget) -> None:
@@ -242,6 +258,16 @@ class OverlayHost(QWidget):
     def sync_geometry(self) -> None:
         self._resync.stop()
         rect = self._surface_rect()
+        if not self._embedded:
+            win_handle = self._window.windowHandle()
+            host_handle = self.windowHandle()
+            if (
+                win_handle is not None
+                and host_handle is not None
+                and win_handle.screen() is not None
+                and host_handle.screen() is not win_handle.screen()
+            ):
+                host_handle.setScreen(win_handle.screen())
         resized = rect.size() != self.size()
         if rect != self.geometry():
             self._syncing = True
@@ -291,12 +317,28 @@ class OverlayHost(QWidget):
         if region.isEmpty():
             return
         changed = region != self.mask()
-        self.setMask(region)
+        if changed:
+            self.setMask(region)
         if (changed or repaint) and self.isVisible():
             self.repaint(region)
 
     def _window_shown(self) -> bool:
-        return isValid(self._window) and self._window.isVisible() and not self._window.isMinimized()
+        if not (
+            isValid(self._window) and self._window.isVisible() and not self._window.isMinimized()
+        ):
+            return False
+        if self._bypass_wm:
+            # Never float an override-redirect host above a modal QFileDialog or native QMenu.
+            if (
+                QApplication.activeModalWidget() is not None
+                or QApplication.activePopupWidget() is not None
+            ):
+                return False
+            if not self._window.isActiveWindow() and not bool(
+                self._window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
+            ):
+                return False
+        return True
 
     def _surface_shown(self) -> bool:
         """The video is on screen: not on another page of the window (the Library)."""
@@ -339,7 +381,7 @@ class OverlayHost(QWidget):
             self._in_dock = False
             self._update_visibility()
 
-    def _update_visibility(self) -> None:
+    def _update_visibility(self, *, synced: bool = False) -> None:
         wanted = bool(self.visible_overlays()) and self._window_shown() and self._surface_shown()
         # Qt says restored, macOS has not: it reports a restore once the window has landed,
         # but Qt reports one it asked for (showNormal()) at once. Shown now, the overlays sat
@@ -350,7 +392,10 @@ class OverlayHost(QWidget):
         elif not self._report_wait.isActive():
             self._report_wait.start()
         if wanted and not waiting:
-            self.sync_geometry()
+            if not synced and not (
+                self._bypass_wm and self.isVisible() and self._resync.isActive()
+            ):
+                self.sync_geometry()
             if not self.isVisible():
                 self.show()
                 if self._embedded:
@@ -385,6 +430,12 @@ class OverlayHost(QWidget):
             # The platform's report (spontaneous): the window has left the Dock.
             if event.spontaneous() and not (obj.windowStates() & Qt.WindowState.WindowMinimized):
                 self._left_dock()
+        elif (
+            self._bypass_wm
+            and obj is self._window
+            and kind in (QEvent.Type.WindowActivate, QEvent.Type.WindowDeactivate)
+        ):
+            self._update_visibility()
         elif obj in (self._window, self._surface) and kind in _TRACKED:
             if obj is self._window:
                 self._watch_platform()
@@ -394,9 +445,22 @@ class OverlayHost(QWidget):
             # square, a caption tiny, once the window had changed size with no overlay up: an
             # overlay lays itself out against the host as it opens, before the host shows).
             self._drift_target = None
-            if self.isVisible() or (self._window_shown() and self._surface_shown()):
+            synced = False
+            if (
+                self._bypass_wm
+                and self.isVisible()
+                and (
+                    (obj is self._window and kind == QEvent.Type.WindowStateChange)
+                    or self._resync.isActive()
+                )
+            ):
+                # Coalesce WindowStateChange with the menu bar hide/show and WM resize on X11
+                # so fullscreen transitions do not repaint at intermediate sizes.
+                self._resync.start()
+            elif self.isVisible() or (self._window_shown() and self._surface_shown()):
                 self.sync_geometry()
-            self._update_visibility()
+                synced = True
+            self._update_visibility(synced=synced)
             if (
                 not self._embedded
                 and obj is self._window
@@ -411,12 +475,25 @@ class OverlayHost(QWidget):
                 if self.isVisible():
                     self._move_settle.start()
         elif self._embedded and obj is self._surface and kind == QEvent.Type.ChildAdded:
+            child = getattr(event, "child", lambda: None)()
+            if isinstance(child, QWidget) and child is not self:
+                child.installEventFilter(self)
+            if self.isVisible():
+                self.raise_()
+        elif (
+            self._embedded
+            and isinstance(obj, QWidget)
+            and obj is not self
+            and obj.parentWidget() is self._surface
+            and kind == QEvent.Type.ZOrderChange
+        ):
             if self.isVisible():
                 self.raise_()
         elif obj in self._overlays and kind == QEvent.Type.Show and self._not_shown_now(obj):
             obj.hide()
         elif obj in self._overlays and kind in (QEvent.Type.Resize, QEvent.Type.Move):
-            self._update_mask()
+            if not self._syncing:
+                self._update_mask()
         elif (
             obj in self._overlays
             and kind == QEvent.Type.ZOrderChange

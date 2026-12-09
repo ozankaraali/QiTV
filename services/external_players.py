@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any, Mapping, Optional, Tuple
 
-from services import vlc_bundle
+from services import authorities, vlc_bundle
 from services.i18n import N_, tr, translate
 from services.stream_address import NO_STREAM_MESSAGE, playable, shape
 from services.vlc_bundle import ENV_LIB, ENV_MODULES, ENV_PLUGINS
@@ -72,9 +72,17 @@ def player_env(
     system = system or platform.system()
     frozen = bool(getattr(sys, "frozen", False)) if frozen is None else frozen
     env = {k: v for k, v in environ.items() if k not in (ENV_LIB, ENV_MODULES, ENV_PLUGINS)}
+    if "QITV_QT_PLATFORM_ORIG" in env:
+        orig_qt = env.pop("QITV_QT_PLATFORM_ORIG")
+        if orig_qt:
+            env["QT_QPA_PLATFORM"] = orig_qt
+        else:
+            env.pop("QT_QPA_PLATFORM", None)
     if system == "Linux" and frozen:
         for name in vlc_bundle.ADDED:
             env.pop(name, None)
+        if authorities.ADDED:
+            env.pop(authorities.ENV_FILE, None)
         original = env.get("LD_LIBRARY_PATH_ORIG")
         if original is not None:
             env["LD_LIBRARY_PATH"] = original

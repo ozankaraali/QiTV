@@ -138,7 +138,7 @@ def _system_for(window_id: int) -> Optional[System]:
         from services.media_keys_windows import WindowsMediaControls
 
         return WindowsMediaControls(window_id)
-    if platform not in ("xcb", "wayland"):
+    if platform != "xcb" and not platform.startswith("wayland"):
         return None
     from services.media_keys_linux import Mpris
 

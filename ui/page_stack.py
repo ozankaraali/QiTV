@@ -202,6 +202,15 @@ class PageStack(QWidget):
             return False
         if mode != self.CORNER or event.type() not in _MOUSE_EVENTS:
             return False
+        # On Wayland, OverlayHost is embedded inside player_page: let clicks on its overlays
+        # (CornerControls: Mute, Expand, Close) reach the overlay instead of dragging the thumb.
+        from ui.overlay_host import OverlayHost
+
+        cursor: Optional[QWidget] = watched if isinstance(watched, QWidget) else None
+        while cursor is not None and cursor is not self._player:
+            if isinstance(cursor, OverlayHost):
+                return False
+            cursor = cursor.parentWidget()
         if isinstance(event, QMouseEvent):
             self._mouse(event)
         return True  # the corner player is a thumbnail: no pause, drawer, zap or volume

@@ -671,6 +671,8 @@ class TVWindow(QMainWindow):
         self._subtitles_wait.timeout.connect(self._load_due_subtitles)
 
         self.setWindowTitle("QiTV")
+        if not app.windowIcon().isNull():
+            self.setWindowIcon(app.windowIcon())
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         # Media, subtitle and playlist files or provider links dropped on it.
         self.setAcceptDrops(True)
@@ -2628,6 +2630,9 @@ class TVWindow(QMainWindow):
         added = bool(read or links or streams)
         if kinds.media or subtitles or added:
             event.acceptProposedAction()
+            if QGuiApplication.platformName() == "xcb":
+                self.raise_()
+                self.activateWindow()
         else:
             event.ignore()
 
@@ -2741,6 +2746,15 @@ class TVWindow(QMainWindow):
             if self._dragged or delta.manhattanLength() >= QApplication.startDragDistance():
                 self._dragged = True
                 self._click_on_release = False  # a drag, not a click
+                handle = small.windowHandle()
+                if (
+                    small is self
+                    and handle is not None
+                    and QGuiApplication.platformName() in ("xcb", "wayland", "wayland-egl")
+                    and handle.startSystemMove()
+                ):
+                    self._drag = None
+                    return
                 small.move(origin + delta)
         elif kind == QEvent.Type.MouseButtonRelease and event.button() == left:
             drag, self._pressed, self._drag = self._drag, False, None
@@ -2860,8 +2874,9 @@ class TVWindow(QMainWindow):
         self.setWindowState(Qt.WindowState.WindowNoState)
         self.setGeometry(self._mini_rect())
         self._show_again()
-        if maximized:
-            # macOS applies the end of the zoomed state on show, over the geometry set above.
+        if maximized or QGuiApplication.platformName() == "xcb":
+            # macOS applies the end of the zoomed state on show; KWin can apply its own
+            # placement policy on a newly recreated X11 window after setWindowFlags.
             self.setGeometry(self._mini_rect())
 
     def _float_mini(self) -> None:
@@ -2950,7 +2965,11 @@ class TVWindow(QMainWindow):
         """setWindowFlags hides the window: show it again and keep the video bound."""
         self._update_menu_bar()
         self.show()
-        self._bind_video()
+        is_xcb = QGuiApplication.platformName() == "xcb"
+        if is_xcb:
+            self.raise_()
+            self.activateWindow()
+        self._bind_video(recreated=is_xcb)
 
     def _may_float_picture(self) -> bool:
         """The large picture may float on another desktop now: fullscreen, the setting on, one
@@ -3689,7 +3708,9 @@ class TVWindow(QMainWindow):
         Run once shown, when the frame margins are known; on the screen under the window's
         centre, else the one Qt put it on.
         """
-        if self.windowState() & (Qt.WindowState.WindowFullScreen | Qt.WindowState.WindowMaximized):
+        if self.windowState() & (
+            Qt.WindowState.WindowFullScreen | Qt.WindowState.WindowMaximized
+        ) or QGuiApplication.platformName().startswith("wayland"):
             return
         geometry = self.geometry()
         screen = (
@@ -3704,11 +3725,13 @@ class TVWindow(QMainWindow):
             logger.info("Moved the restored window onto the screen: %s", fitted.getRect())
             self.setGeometry(fitted)
 
-    def _bind_video(self) -> None:
+    def _bind_video(self, *, recreated: bool = False) -> None:
         """Hand libVLC each surface's native window; again only if its id changed.
 
         Each player draws into its own surface for good: a PiP swap moves the surfaces, never
-        the players. On macOS a window flag change (the mini player) keeps the same views.
+        the players. On macOS a window flag change (the mini player) keeps the same views; on
+        X11/XWayland (`xcb`), `setWindowFlags` tears down the native X11 windows so libVLC's
+        running vout must be reopened onto the new handle (`recreated`).
         """
         if not _native_video_handles():
             if self._bound_handle is None:
@@ -3718,17 +3741,44 @@ class TVWindow(QMainWindow):
                     QGuiApplication.platformName(),
                 )
             return
+        is_xcb = QGuiApplication.platformName() == "xcb"
         handle = self.surface.native_handle()
-        if handle != self._bound_handle:
+        had_main = self._bound_handle not in (None, 0)
+        if handle != self._bound_handle or (recreated and had_main):
             self._bound_handle = handle
             self.session.set_window(handle)
+            if is_xcb and had_main:
+                self._reopen_x11_output("main", self.session)
         for name, player in self._players():
             if name == "main":
                 continue
             handle = self.surfaces[name].native_handle()
-            if handle != self._bound.get(name):
+            had = self._bound.get(name) not in (None, 0)
+            if handle != self._bound.get(name) or (recreated and had):
                 self._bound[name] = handle
                 player.set_window(handle)
+                if is_xcb and had:
+                    self._reopen_x11_output(name, player)
+
+    def _reopen_x11_output(self, name: str, player: Session) -> None:
+        """X11: libVLC 3.0's active vout stays attached to a destroyed XID after
+        `setWindowFlags` (mini player, Keep on Top) until the vout is torn down (STOP) and
+        reopened on the new handle."""
+        active_states = (PlaybackState.OPENING, *_OPENED_STATES)
+        if player.casting() or player.state() not in active_states:
+            return
+        slot = (
+            next((s for s in self.sessions.slots() if s.name == name), None)
+            if self.sessions is not None
+            else None
+        )
+        if slot is not None and slot.live is not None and slot.live.reopen_player(reset_vout=True):
+            return  # time-shift buffer: reopens locally without touching the provider
+        if player.is_seekable():
+            pos = player.time_ms()
+            player.reopen(pos if pos > 0 else None, reset_vout=True, keep_paused=True)
+        else:
+            player.reopen(None, reset_vout=True, keep_paused=True)
 
     def _come_forward(self) -> None:
         """The window in front, not minimized, its picture back from the desktop's."""

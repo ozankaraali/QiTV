@@ -626,7 +626,9 @@ class ProviderCards(QObject):
 
     def _pick_file(self) -> None:
         """M3U file…: the system's file picker (as the old window's Load File)."""
-        path = pick_file(self.form.window(), self.form.title(), "")
+        from ui.overlays.base import dialog_parent
+
+        path = pick_file(dialog_parent(self.form), self.form.title(), "")
         if not path or self.form.isHidden():
             return  # none picked, or the card went meanwhile (the picker waits for its answer)
         self._values[URL] = path
