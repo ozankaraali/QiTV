@@ -81,6 +81,10 @@ class OverlayHost(QWidget):
         self._settle_check.setSingleShot(True)
         self._settle_check.setInterval(SETTLE_CHECK_MS)
         self._settle_check.timeout.connect(self._settled)
+        self._move_settle = QTimer(self)
+        self._move_settle.setSingleShot(True)
+        self._move_settle.setInterval(SETTLE_CHECK_MS)
+        self._move_settle.timeout.connect(self._settled_geometry)
         # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can reset its
         # NSWindow back to its creation frame (e.g. Qt's initial 100×30 centred on the screen).
         # _syncing distinguishes our own setGeometry from platform drift; _resync snaps back on
@@ -306,6 +310,21 @@ class OverlayHost(QWidget):
             handle.installEventFilter(self)
             self._platform = handle
 
+    def _settled_geometry(self) -> None:
+        """Re-check geometry once an X11/XWayland WM settles after map or drag, without ever
+        re-showing a host that was hidden meanwhile."""
+        if (
+            isValid(self)
+            and isValid(self._window)
+            and isValid(self._surface)
+            and self.isVisible()
+            and self._window_shown()
+            and self._surface_shown()
+        ):
+            target = self._surface_rect()
+            if self._drift_target is None or target != self._drift_target:
+                self.sync_geometry()
+
     def _settled(self) -> None:
         if isValid(self) and isValid(self._window) and isValid(self._surface):
             if self.isVisible():
@@ -350,11 +369,12 @@ class OverlayHost(QWidget):
                         self.raise_()
                         # X11/XWayland window managers (e.g. KWin) can apply initial placement
                         # asynchronously right after map: re-check once the WM has settled.
-                        self._settle_check.start()
+                        self._move_settle.start()
                     if self.geometry() != self._surface_rect():
                         self.sync_geometry()
         elif self.isVisible():
             self._resync.stop()
+            self._move_settle.stop()
             self.hide()
 
     def eventFilter(self, obj, event):
@@ -380,12 +400,16 @@ class OverlayHost(QWidget):
             if (
                 not self._embedded
                 and obj is self._window
-                and kind in (QEvent.Type.WindowStateChange, QEvent.Type.Show, QEvent.Type.Move)
+                and kind in (QEvent.Type.WindowStateChange, QEvent.Type.Show)
             ):
-                # X11/XWayland window managers can report a restore or finish moving a window
-                # before the Tool window's state settles: look once more when the events are
-                # through (the Linux smoke's restore check, and KWin drags).
+                # X11 window managers can report a restore before the window's state settles:
+                # look once more when the events are through (the Linux smoke's restore check).
                 self._settle_check.start()
+            elif not self._embedded and obj is self._window and kind == QEvent.Type.Move:
+                # X11/XWayland window managers (e.g. KWin) can finish placing a Tool window
+                # asynchronously after a drag: re-check geometry only if still visible.
+                if self.isVisible():
+                    self._move_settle.start()
         elif self._embedded and obj is self._surface and kind == QEvent.Type.ChildAdded:
             if self.isVisible():
                 self.raise_()
@@ -403,6 +427,11 @@ class OverlayHost(QWidget):
 
     def _not_shown_now(self, widget: QWidget) -> bool:
         return self._only is not None and widget is not self._only and widget not in self._also
+
+    def hideEvent(self, event) -> None:
+        self._resync.stop()
+        self._move_settle.stop()
+        super().hideEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
