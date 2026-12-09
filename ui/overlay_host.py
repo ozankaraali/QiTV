@@ -334,9 +334,13 @@ class OverlayHost(QWidget):
                 or QApplication.activePopupWidget() is not None
             ):
                 return False
-            if not self._window.isActiveWindow() and not bool(
-                self._window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint
-            ):
+            stays_on_top = getattr(self._window, "stays_on_top", None)
+            pinned = (
+                bool(stays_on_top())
+                if callable(stays_on_top)
+                else bool(self._window.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+            )
+            if not self._window.isActiveWindow() and not pinned:
                 return False
         return True
 

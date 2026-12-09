@@ -44,6 +44,14 @@ class VideoSurface(QWidget):
     def native_handle(self) -> int:
         return int(self.winId())
 
+    def recreate_native(self) -> int:
+        """Force Qt to allocate a fresh native child window handle after an ancestor
+        `setWindowFlags()` destroyed its X11 parent (prevents returning a stale dead XID)."""
+        handle = self.windowHandle()
+        if handle is not None:
+            handle.destroy()
+        return int(self.winId())
+
     def mousePressEvent(self, event):
         self._pointer.press(event.button())
         if event.button() == Qt.MouseButton.RightButton:

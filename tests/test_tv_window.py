@@ -3471,5 +3471,84 @@ class X11RebindVideoTests(unittest.TestCase):
         window.session.reopen.assert_not_called()
 
 
+class X11InPlaceHintsTests(unittest.TestCase):
+    def test_set_window_hints_sends_motif_and_ewmh_state_and_closes_display(self):
+        from ui import x11_window
+
+        fake_x11 = mock.MagicMock()
+        fake_x11.XOpenDisplay.return_value = 0x1234
+        fake_x11.XDefaultRootWindow.return_value = 0x99
+        fake_x11.XInternAtom.side_effect = lambda _dpy, name, _only: {
+            b"_MOTIF_WM_HINTS": 101,
+            b"_NET_WM_STATE": 102,
+            b"_NET_WM_STATE_ABOVE": 103,
+        }[name]
+        widget = mock.Mock()
+        widget.isVisible.return_value = True
+        widget.winId.return_value = 0x4400010
+
+        with (
+            mock.patch.object(x11_window, "is_xcb", return_value=True),
+            mock.patch.object(x11_window, "_load_x11", return_value=fake_x11),
+        ):
+            ok = x11_window.set_window_hints(widget, frameless=True, on_top=True)
+        self.assertTrue(ok)
+        fake_x11.XChangeProperty.assert_called_once()
+        prop_args = fake_x11.XChangeProperty.call_args[0]
+        self.assertEqual(prop_args[:6], (0x1234, 0x4400010, 101, 101, 32, 0))
+        self.assertEqual(prop_args[7], 5)
+        fake_x11.XSendEvent.assert_called_once()
+        send_args = fake_x11.XSendEvent.call_args[0]
+        self.assertEqual(send_args[:4], (0x1234, 0x99, 0, (1 << 20) | (1 << 19)))
+        fake_x11.XSync.assert_called_once_with(0x1234, 0)
+        fake_x11.XCloseDisplay.assert_called_once_with(0x1234)
+
+    def test_set_window_hints_returns_false_off_xcb(self):
+        from ui import x11_window
+
+        widget = mock.Mock()
+        widget.isVisible.return_value = True
+        with mock.patch.object(x11_window, "is_xcb", return_value=False):
+            self.assertFalse(x11_window.set_window_hints(widget, frameless=True, on_top=True))
+
+    def test_enter_and_leave_mini_use_in_place_x11_without_set_window_flags(self):
+        from PySide6.QtCore import QRect
+
+        win = SimpleNamespace()
+        win.isMaximized = lambda: False
+        win.normalGeometry = lambda: QRect(50, 50, 1280, 720)
+        win.geometry = lambda: QRect(50, 50, 1280, 720)
+        win.windowFlags = lambda: Qt.WindowType.Window
+        win._x11_on_top = None
+        win.stays_on_top = lambda: TVWindow.stays_on_top(win)
+        win._mini_restore = None
+        win._mini_rect = lambda: QRect(1400, 760, 480, 270)
+        win._update_menu_bar = mock.Mock()
+        win.setGeometry = mock.Mock()
+        win.setWindowFlags = mock.Mock()
+        win._show_again = mock.Mock()
+        win.raise_ = mock.Mock()
+        win.activateWindow = mock.Mock()
+        win.host = mock.Mock()
+        win.window_cards = mock.Mock()
+
+        with (
+            mock.patch("ui.tv_window._macos_desktops", return_value=False),
+            mock.patch("ui.tv_window.x11_window.set_window_hints", return_value=True) as hints,
+        ):
+            TVWindow._enter_mini(win)
+            self.assertTrue(win.stays_on_top())
+            win.setWindowFlags.assert_not_called()
+            win._show_again.assert_not_called()
+            hints.assert_called_once_with(win, frameless=True, on_top=True)
+            TVWindow._leave_mini(win)
+            self.assertFalse(win.stays_on_top())
+            win.setWindowFlags.assert_not_called()
+            win._show_again.assert_not_called()
+            self.assertEqual(
+                hints.call_args_list[-1], mock.call(win, frameless=False, on_top=False)
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

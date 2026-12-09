@@ -158,7 +158,7 @@ from services.track_memory import FILE_NAME as TRACKS_FILE, TrackMemory
 from services.update_checker import call_before_update, set_quit_note
 from services.watch_state import WatchState
 from services.zapping import ZapController
-from ui import item_provider, macos_window, provider_drop, quit_reason
+from ui import item_provider, macos_window, provider_drop, quit_reason, x11_window
 from ui.bottom_band import BottomBand
 from ui.captions_controller import CaptionsController
 from ui.desktop_pip import COVERED, DESKTOP, DesktopPip, corner_rect
@@ -612,6 +612,8 @@ class TVWindow(QMainWindow):
         # (normal geometry, window flags, maximized) to restore when the mini player ends
         self._mini_restore: Optional[tuple[QRect, Qt.WindowType, bool]] = None
         self._mini_waiting = False  # for the fullscreen exit before entering the mini player
+        # X11/XWayland: live Keep on Top state when toggled via EWMH without setWindowFlags.
+        self._x11_on_top: Optional[bool] = None
         # Leaving fullscreen: the normal geometry to return to, fitted to the screen. The
         # second is remembered on entry, for an exit the window did not ask for (the green
         # button), after which the platform may restore another frame.
@@ -2859,12 +2861,38 @@ class TVWindow(QMainWindow):
         if not self._closing and not self.isFullScreen():
             self._enter_mini()
 
+    def stays_on_top(self) -> bool:
+        """Whether this window currently stays above other windows (including in-place X11)."""
+        if self._x11_on_top is not None:
+            return self._x11_on_top
+        return bool(self.windowFlags() & Qt.WindowType.WindowStaysOnTopHint)
+
     def _enter_mini(self) -> None:
         maximized = self.isMaximized()
         restore = self.normalGeometry() if maximized else self.geometry()
-        self._mini_restore = (restore, self.windowFlags(), maximized)
+        hint = Qt.WindowType.WindowStaysOnTopHint
+        saved_flags = (
+            self.windowFlags() | hint if self.stays_on_top() else self.windowFlags() & ~hint
+        )
+        self._mini_restore = (restore, saved_flags, maximized)
         if _macos_desktops():
             self._float_mini()
+            return
+        if x11_window.set_window_hints(self, frameless=True, on_top=True):
+            # In-place X11 hints keep the existing X11 window and VideoSurface XIDs intact so
+            # libVLC never detaches into a standalone window.
+            self._x11_on_top = True
+            self._update_menu_bar()
+            if maximized:
+                self.setWindowState(Qt.WindowState.WindowNoState)
+            self.setGeometry(self._mini_rect())
+            if maximized:
+                QTimer.singleShot(
+                    50,
+                    self,
+                    lambda: self._mini_restore is not None and self.setGeometry(self._mini_rect()),
+                )
+            self.host.sync_geometry()
             return
         self.setWindowFlags(
             self.windowFlags()
@@ -2918,6 +2946,17 @@ class TVWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
             self._arm_desktop_pip()  # (the covered window's watch, with its setting)
+        elif x11_window.set_window_hints(
+            self, frameless=False, on_top=bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+        ):
+            self._x11_on_top = bool(flags & Qt.WindowType.WindowStaysOnTopHint)
+            self._update_menu_bar()
+            self.setGeometry(geometry)
+            if maximized:
+                self.setWindowState(Qt.WindowState.WindowMaximized)
+            self.raise_()
+            self.activateWindow()
+            self.host.sync_geometry()
         else:
             self.setWindowFlags(flags)
             self.setGeometry(geometry)
@@ -2948,10 +2987,13 @@ class TVWindow(QMainWindow):
             return  # applied once fullscreen ends (`_fit_to_screen`)
         if self.isMinimized():
             return  # showing it again would bring the window back: applied when it is back
-        if bool(self.windowFlags() & hint) == on:
+        if self.stays_on_top() == on:
             return
         if not self.isVisible():
             self.setWindowFlag(hint, on)  # before the first show: nothing to show again
+            return
+        if x11_window.set_window_hints(self, on_top=on):
+            self._x11_on_top = on
             return
         maximized = self.isMaximized()
         geometry = self.normalGeometry() if maximized else self.geometry()
@@ -2967,6 +3009,11 @@ class TVWindow(QMainWindow):
         self.show()
         is_xcb = QGuiApplication.platformName() == "xcb"
         if is_xcb:
+            # Fallback when libX11 in-place hints were unavailable: recreate child native
+            # surfaces and flush XCB before libVLC touches the new XIDs.
+            for surface in self.surfaces.values():
+                surface.recreate_native()
+            QGuiApplication.sync()
             self.raise_()
             self.activateWindow()
         self._bind_video(recreated=is_xcb)
