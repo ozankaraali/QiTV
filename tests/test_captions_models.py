@@ -458,9 +458,7 @@ class InstalledTierTests(DownloadTestCase):
             extract=models.EXTRACT_WHEEL,
         )
         vad = self.remote("silero_vad.onnx", blob(400, seed=14))
-        turkish = (self.remote("tokens.txt", blob(300, seed=15)),)  # 2.9.1: ufakzeka-kulak's
-        self.lm_body = blob(500, seed=18)  # 2.12.1: the Turkish model's LM, in its lm/ folder
-        self.lm = self.remote("lm/lm.int8.onnx", self.lm_body)
+        turkish = (self.remote("tokens.txt", blob(300, seed=15)),)
         european = (self.remote("joiner.int8.onnx", blob(300, seed=16)),)  # 2.9.3: Parakeet's
         cohere_files = {"top/tokens.txt": blob(200, seed=17)}  # 2.9.3: Cohere's archive
         cohere = self.remote(
@@ -470,7 +468,6 @@ class InstalledTierTests(DownloadTestCase):
             mock.patch.dict(models.TIERS, {"small": tiny}),
             mock.patch.object(models, "VAD", vad),
             mock.patch.object(models, "TURKISH_FILES", turkish),
-            mock.patch.object(models, "TURKISH_LM", self.lm),
             mock.patch.object(models, "EUROPEAN_FILES", european),
             mock.patch.object(models, "COHERE_FILE", cohere),
             mock.patch.object(models, "COHERE_CONTENTS", (("tokens.txt", 200),)),
@@ -574,26 +571,11 @@ class InstalledTierTests(DownloadTestCase):
             turkish = [d.file.path for d in models.needed("turkish", self.root)]
             cohere = [d.file.path for d in models.needed("cohere", self.root)]
         self.assertEqual(names, ["silero_vad.onnx", "model.tar.bz2"])  # the VAD, the tier's
-        # 2.9.6: each language's own model comes once that language is wanted (2.12.1: the
-        # Turkish one with its LM, last)
-        self.assertEqual((turkish, cohere), (["tokens.txt", "lm/lm.int8.onnx"], ["cohere.tar.bz2"]))
+        # 2.9.6: each language's own model comes once that language is wanted
+        self.assertEqual((turkish, cohere), (["tokens.txt"], ["cohere.tar.bz2"]))
 
-    def turkish_without_its_lm(self) -> None:
-        """An install from before 2.12.1: the Turkish model's own files, downloaded, checked."""
-        before = [d for d in models.needed("turkish", self.root) if d.file is not self.lm]
-        job = CaptionsDownload(root=self.root, plan=lambda _key: before)
-        seen = _Recorder(job)
-        job.start("turkish")
-        self.wait_until(seen.ended)
-        self.assertEqual(seen.failed, [])
-
-    def test_the_turkish_model_downloads_with_its_lm_counted_in_its_size(self):
-        # 2.12.1: the question's size and what captions may come to count it; it comes last,
-        # after the model's own files, into the model's folder as the repository has it (lm/)
+    def test_the_turkish_model_downloads_whole_and_counts_in_full_size(self):
         downloads = models.needed("turkish", self.root)
-        self.assertEqual(downloads[-1].file, self.lm)
-        lm = self.root / models.TURKISH_FOLDER / "lm" / "lm.int8.onnx"
-        self.assertEqual(downloads[-1].target, lm)
         self.assertEqual(
             models.download_size("turkish", self.root), sum(d.file.size for d in downloads)
         )
@@ -606,44 +588,7 @@ class InstalledTierTests(DownloadTestCase):
         self.wait_until(seen.ended)
         self.assertEqual(seen.failed, [])
         self.assertTrue(models.installed("turkish", self.root))
-        self.assertTrue(models.installed(models.TURKISH_LM_KEY, self.root))
-        self.assertEqual(models.model_paths("small", self.root).turkish_lm, lm)
-        self.assertEqual(lm.read_bytes(), self.lm_body)
-
-    def test_an_install_from_before_the_lm_is_the_turkish_model_and_gets_only_the_lm(self):
-        self.turkish_without_its_lm()
-        self.assertTrue(models.installed("turkish", self.root))  # Beam reads Turkish meanwhile
-        self.assertFalse(models.installed(models.TURKISH_LM_KEY, self.root))
-        self.assertEqual(
-            [d.file for d in models.missing(models.TURKISH_LM_KEY, self.root)], [self.lm]
-        )
-        self.assertEqual(models.download_size(models.TURKISH_LM_KEY, self.root), self.lm.size)
-        self.assertEqual(models.download_size("turkish", self.root), self.lm.size)
-        asked = len(self.server.requests)
-        job = CaptionsDownload(root=self.root)
-        seen = _Recorder(job)
-        job.start(models.TURKISH_LM_KEY)
-        self.wait_until(seen.ended)
-        self.assertEqual(seen.failed, [])
-        self.assertEqual([path for path, _ in self.server.requests[asked:]], ["/lm/lm.int8.onnx"])
-        self.assertTrue(models.installed(models.TURKISH_LM_KEY, self.root))
         self.assertEqual(models.download_size("turkish", self.root), 0)
-
-    def test_an_lm_not_as_pinned_is_not_there_and_the_model_still_is(self):
-        job = CaptionsDownload(root=self.root)
-        seen = _Recorder(job)
-        job.start("turkish")
-        self.wait_until(seen.ended)
-        lm = models.model_paths("small", self.root).turkish_lm
-        lm.write_bytes(b"cut")
-        self.assertFalse(models.installed(models.TURKISH_LM_KEY, self.root))
-        self.assertTrue(models.installed("turkish", self.root))
-        lm.write_bytes(self.lm_body)
-        self.assertTrue(models.installed(models.TURKISH_LM_KEY, self.root))
-        # checked against another sha256 than the one pinned now
-        models.mark_verified(self.root, f"{models.TURKISH_FOLDER}/lm/lm.int8.onnx", "ab" * 32)
-        self.assertFalse(models.installed(models.TURKISH_LM_KEY, self.root))
-        self.assertTrue(models.installed("turkish", self.root))
 
     def test_without_a_runtime_for_this_computer_nothing_is_installed(self):
         with mock.patch.object(models, "runtime_files", side_effect=models.Unsupported("x")):
@@ -720,38 +665,34 @@ class PinnedFilesTests(unittest.TestCase):
     def test_the_runtime_folder_names_its_version_and_python(self):
         self.assertEqual(models.runtime_folder_name("cp314"), "runtime-2.0.1-cp314")
 
-    def test_the_turkish_lm_is_pinned_in_the_model_s_repository(self):
-        # 2.12.1: lm/lm.int8.onnx of the Turkish model's own repository at the revision that
-        # added it, by its size and sha256; the model's files stay at their revision
-        lm = models.TURKISH_LM
-        self.assertEqual(
-            (lm.path, lm.size, lm.sha256, lm.extract),
-            (
-                "lm/lm.int8.onnx",
-                38648607,
-                "440f7dba99f592de1b1ce7d47e28bd5d68652ae606cc70fd94c7c5bddb13bbd4",
-                "",
-            ),
+    def test_the_turkish_parakeet_is_pinned_in_its_repository(self):
+        repository = (
+            "https://huggingface.co/ozankaraali/qitv-asr-tr-parakeet/resolve/"
+            "a7b708b9776dad18bb00ada4b087a243e99b9544/"
         )
-        repository = "https://huggingface.co/ozankaraali/qitv-asr-tr-moonshine-mid/resolve/"
+        names = [file.path for file in models.TURKISH_FILES]
         self.assertEqual(
-            lm.url, repository + "ed8d50119886bd96f0437d49b84b58551ddb886d/lm/lm.int8.onnx"
+            names,
+            [
+                "encoder.int8.onnx",
+                "decoder.int8.onnx",
+                "joiner.int8.onnx",
+                "tokens.txt",
+                "config.json",
+            ],
         )
         for file in models.TURKISH_FILES:
-            self.assertTrue(
-                file.url.startswith(repository + "d81f33cbdc992b78b7dd9e4a949f2862bd47f62c/")
-            )
-        self.assertEqual(models.TURKISH_LM_KEY, "turkish_lm")
-        self.assertNotIn(models.TURKISH_LM_KEY, models.SPECIALISTS)  # never asked for alone
+            self.assertTrue(file.url.startswith(repository))
+            self.assertRegex(file.sha256, "^[0-9a-f]{64}$")
+            self.assertGreater(file.size, 0)
+            self.assertEqual(file.extract, "")
         root = Path("/captions")
-        self.assertEqual(
-            models.model_paths("small", root).turkish_lm,
-            root / "qitv-asr-tr-moonshine-mid" / "lm" / "lm.int8.onnx",
-        )
-        [download] = models.needed(models.TURKISH_LM_KEY, root)
-        self.assertEqual(download.file, lm)
-        self.assertEqual(download.contents, (("lm/lm.int8.onnx", 38648607),))
-        self.assertEqual(models.needed("turkish", root)[-1], download)
+        paths = models.model_paths("small", root)
+        folder = root / "qitv-asr-tr-parakeet"
+        self.assertEqual(paths.turkish, folder)
+        self.assertEqual(paths.turkish_encoder, folder / "encoder.int8.onnx")
+        self.assertEqual(paths.turkish_decoder, folder / "decoder.int8.onnx")
+        self.assertEqual(paths.turkish_joiner, folder / "joiner.int8.onnx")
 
 
 class TranslationDownloadTests(unittest.TestCase):
@@ -1019,7 +960,11 @@ class TranslationGraphUpdateTests(DownloadTestCase):
 
 
 REPO = models.TURKISH_REPO_ID
-ENCODER, DECODER = models.TURKISH_ENCODER, models.TURKISH_DECODER
+ENCODER, DECODER, JOINER = (
+    models.TURKISH_ENCODER,
+    models.TURKISH_DECODER,
+    models.TURKISH_JOINER,
+)
 
 
 class HubTests(DownloadTestCase):
@@ -1032,14 +977,13 @@ class HubTests(DownloadTestCase):
         self.bodies = {
             ENCODER: blob(700, seed=31),
             DECODER: blob(600, seed=32),
+            JOINER: blob(500, seed=34),
             "tokens.txt": blob(300, seed=33),
-            "lm/lm.int8.onnx": blob(500, seed=34),
         }
         pins = {name: self.remote(name, body) for name, body in self.bodies.items()}
-        turkish = (pins[ENCODER], pins[DECODER], pins["tokens.txt"])
+        turkish = (pins[ENCODER], pins[DECODER], pins[JOINER], pins["tokens.txt"])
         for patch in (
             mock.patch.object(models, "TURKISH_FILES", turkish),
-            mock.patch.object(models, "TURKISH_LM", pins["lm/lm.int8.onnx"]),
             mock.patch.object(models, "HUB_SITE", self.server.url + "/"),
         ):
             patch.start()
@@ -1048,16 +992,19 @@ class HubTests(DownloadTestCase):
 
     def commit(self, seed: int, **bodies: bytes) -> str:
         """A commit on the "Hub" with these files changed (by their names here, the encoder,
-        decoder or lm); the record says so, as hub.check would write it."""
+        decoder or joiner); the record says so, as hub.check would write it."""
         commit = hashlib.sha1(str(seed).encode()).hexdigest()
-        paths = {ENCODER: "onnx/" + ENCODER, DECODER: "onnx/" + DECODER, "lm": "lm/lm.int8.onnx"}
+        paths = {
+            ENCODER: "onnx/" + ENCODER,
+            DECODER: "onnx/" + DECODER,
+            JOINER: "onnx/" + JOINER,
+        }
         files = {}
         for name, body in {**{n: b for n, b in self.bodies.items()}, **bodies}.items():
-            key = "lm" if name == "lm/lm.int8.onnx" else name
-            if key not in paths:
+            if name not in paths:
                 continue
-            files[paths[key]] = (len(body), sha(body))
-            self.server.add(f"/{REPO}/resolve/{commit}/{paths[key]}", body)
+            files[paths[name]] = (len(body), sha(body))
+            self.server.add(f"/{REPO}/resolve/{commit}/{paths[name]}", body)
         models.record_hub(self.root, time.time(), {REPO: {"commit": commit, "files": files}})
         return commit
 
@@ -1070,37 +1017,36 @@ class HubTests(DownloadTestCase):
 
     def paths(self) -> tuple[Path, Path, Path]:
         read = models.model_paths("small", self.root)
-        return read.turkish_encoder, read.turkish_decoder, read.turkish_lm
+        return read.turkish_encoder, read.turkish_decoder, read.turkish_joiner
 
     def test_without_a_record_the_pins_are_read_as_before(self):
         self.assertEqual(self.fetch("turkish").failed, [])
         self.assertEqual(
             self.paths(),
-            (self.folder / ENCODER, self.folder / DECODER, self.folder / "lm/lm.int8.onnx"),
+            (self.folder / ENCODER, self.folder / DECODER, self.folder / JOINER),
         )
         self.assertFalse((self.folder / "hub").exists())
         self.assertEqual(models.needed(models.TURKISH_UPDATE_KEY, self.root), [])
         self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
 
     def test_a_fresh_download_fetches_the_latest_commit_s_files_in_place_of_the_pins(self):
-        new_decoder, new_lm = blob(610, seed=41), blob(520, seed=42)
-        commit = self.commit(1, **{DECODER: new_decoder, "lm": new_lm})
+        new_decoder, new_joiner = blob(610, seed=41), blob(520, seed=42)
+        commit = self.commit(1, **{DECODER: new_decoder, JOINER: new_joiner})
         self.assertEqual(
             models.download_size("turkish", self.root), sum(map(len, self.bodies.values())) + 30
         )
         self.assertEqual(self.fetch("turkish").failed, [])
         asked = {path for path, _ in self.server.requests}
         self.assertIn(f"/{REPO}/resolve/{commit}/onnx/{DECODER}", asked)
-        self.assertIn(f"/{REPO}/resolve/{commit}/lm/lm.int8.onnx", asked)
+        self.assertIn(f"/{REPO}/resolve/{commit}/onnx/{JOINER}", asked)
         self.assertNotIn("/" + DECODER, asked)  # the pin it replaces: not fetched
-        encoder, decoder, lm = self.paths()
+        encoder, decoder, joiner = self.paths()
         self.assertEqual(encoder, self.folder / ENCODER)  # unchanged on the Hub: the pin's
         self.assertEqual(decoder, self.folder / "hub" / sha(new_decoder)[:16] / DECODER)
-        self.assertEqual((decoder.read_bytes(), lm.read_bytes()), (new_decoder, new_lm))
+        self.assertEqual((decoder.read_bytes(), joiner.read_bytes()), (new_decoder, new_joiner))
         self.assertTrue(models.installed("turkish", self.root))
-        self.assertTrue(models.installed(models.TURKISH_LM_KEY, self.root))
         self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
-        self.assertEqual(set(models.read_hub(self.root)["kept"]), {"turkish", "turkish_lm"})
+        self.assertEqual(set(models.read_hub(self.root)["kept"]), {"turkish"})
 
     def test_an_install_with_the_pins_reads_them_till_all_the_newer_files_came(self):
         self.assertEqual(self.fetch("turkish").failed, [])
@@ -1110,7 +1056,7 @@ class HubTests(DownloadTestCase):
         self.assertTrue(models.installed("turkish", self.root))  # the pins meanwhile
         self.assertEqual(self.paths(), before)
         update = models.needed(models.TURKISH_UPDATE_KEY, self.root)
-        self.assertEqual([d.file.size for d in update], [720, 630])  # the LM didn't change
+        self.assertEqual([d.file.size for d in update], [720, 630])  # the joiner didn't change
         self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
         # one of the two came: the encoder alone isn't read with the old decoder
         first = CaptionsDownload(root=self.root, plan=lambda _key: update[:1])
@@ -1119,9 +1065,9 @@ class HubTests(DownloadTestCase):
         self.wait_until(seen.ended)
         self.assertEqual(self.paths(), before)
         self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
-        encoder, decoder, lm = self.paths()
+        encoder, decoder, joiner = self.paths()
         self.assertEqual((encoder.read_bytes(), decoder.read_bytes()), (new_encoder, new_decoder))
-        self.assertEqual(lm, before[2])
+        self.assertEqual(joiner, before[2])
         for name in (ENCODER, DECODER):  # the pins stay, as they were, for an older QiTV
             self.assertEqual((self.folder / name).read_bytes(), self.bodies[name])
         self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
@@ -1150,32 +1096,15 @@ class HubTests(DownloadTestCase):
 
     def test_a_commit_back_at_the_pins_reads_them_and_hub_s_files_go(self):
         self.assertEqual(self.fetch("turkish").failed, [])
-        self.commit(5, lm=blob(530, seed=47))
+        self.commit(5, **{JOINER: blob(530, seed=47)})
         self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
         hubbed = self.paths()[2]
         self.commit(6)  # the Hub's files are the pins again
-        self.assertEqual(self.paths()[2], self.folder / "lm/lm.int8.onnx")
+        self.assertEqual(self.paths()[2], self.folder / JOINER)
         self.assertEqual(models.needed(models.TURKISH_UPDATE_KEY, self.root), [])
         models.settle_hub(self.root)
         self.assertFalse(hubbed.exists())
         self.assertEqual(models.read_hub(self.root)["kept"], {})
-
-    def test_a_fresh_install_whose_lm_failed_keeps_its_files_when_a_newer_commit_comes(self):
-        # the review: nothing said C's files were here, so a newer record made the model "not
-        # here" (its question again) and the next download removed them
-        new_decoder = blob(660, seed=51)
-        c = self.commit(9, **{DECODER: new_decoder, "lm": blob(560, seed=52)})
-        self.server.routes.pop(f"/{REPO}/resolve/{c}/lm/lm.int8.onnx")  # the LM doesn't come
-        with self.assertLogs("services.captions", "WARNING"):
-            self.assertEqual(len(self.fetch("turkish").failed), 1)
-        self.assertTrue(models.installed("turkish", self.root))
-        c_decoder = self.paths()[1]
-        self.commit(10, **{DECODER: blob(670, seed=53)})  # D
-        self.assertTrue(models.installed("turkish", self.root))
-        self.assertEqual(self.paths()[1], c_decoder)
-        models.settle_hub(self.root)
-        models.settle_hub(self.root)
-        self.assertEqual(c_decoder.read_bytes(), new_decoder)
 
     def test_files_that_came_whole_before_a_newer_commit_are_kept_by_theirs(self):
         # a download ended (QiTV closed) after its files landed, before it could say so
@@ -1195,17 +1124,17 @@ class HubTests(DownloadTestCase):
     def test_a_file_not_as_the_record_says_fails_and_the_pins_still_read(self):
         self.assertEqual(self.fetch("turkish").failed, [])
         before = self.paths()
-        commit = self.commit(7, lm=blob(540, seed=48))
-        self.server.routes[f"/{REPO}/resolve/{commit}/lm/lm.int8.onnx"].body = blob(540, seed=49)
+        commit = self.commit(7, **{JOINER: blob(540, seed=48)})
+        self.server.routes[f"/{REPO}/resolve/{commit}/onnx/{JOINER}"].body = blob(540, seed=49)
         with self.assertLogs("services.captions", "WARNING"):
             seen = self.fetch(models.TURKISH_UPDATE_KEY)
         self.assertIn("sha256", seen.failed[0])
         self.assertEqual(self.paths(), before)
-        self.assertTrue(models.installed(models.TURKISH_LM_KEY, self.root))
+        self.assertTrue(models.installed("turkish", self.root))
 
     def test_a_partly_downloaded_newer_file_is_kept_to_resume(self):
         self.assertEqual(self.fetch("turkish").failed, [])
-        self.commit(8, lm=blob(550, seed=50))
+        self.commit(8, **{JOINER: blob(550, seed=50)})
         [update] = models.needed(models.TURKISH_UPDATE_KEY, self.root)
         update.target.parent.mkdir(parents=True)
         part = update.target.with_name(update.target.name + ".part")
@@ -1215,23 +1144,23 @@ class HubTests(DownloadTestCase):
 
     def test_a_missing_hub_file_whose_record_stays_in_verified_is_fetched_again(self):
         self.assertEqual(self.fetch("turkish").failed, [])
-        new_lm = blob(555, seed=56)
-        self.commit(13, lm=new_lm)
+        new_joiner = blob(555, seed=56)
+        self.commit(13, **{JOINER: new_joiner})
         self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
-        hub_lm = self.paths()[2]
-        self.assertEqual(hub_lm.read_bytes(), new_lm)
-        hub_lm.unlink()  # gone from disk while verified.json still names it
+        hub_joiner = self.paths()[2]
+        self.assertEqual(hub_joiner.read_bytes(), new_joiner)
+        hub_joiner.unlink()  # gone from disk while verified.json still names it
         self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
         self.assertEqual(
-            [d.target for d in models.needed(models.TURKISH_UPDATE_KEY, self.root)], [hub_lm]
+            [d.target for d in models.needed(models.TURKISH_UPDATE_KEY, self.root)], [hub_joiner]
         )
         self.assertEqual(self.fetch(models.TURKISH_UPDATE_KEY).failed, [])
-        self.assertEqual(hub_lm.read_bytes(), new_lm)
+        self.assertEqual(hub_joiner.read_bytes(), new_joiner)
         self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
 
     def test_the_record_keeps_only_well_formed_entries_of_known_repositories(self):
         self.assertEqual(models.read_hub(self.root), {"checked": 0, "repos": {}, "kept": {}})
-        good = {"commit": "a" * 40, "files": {"lm/lm.int8.onnx": [5, "b" * 64]}}
+        good = {"commit": "a" * 40, "files": {"onnx/" + JOINER: [5, "b" * 64]}}
         body = {
             "version": 1,
             "checked": 7,
@@ -1247,7 +1176,8 @@ class HubTests(DownloadTestCase):
         hub = models.read_hub(self.root)
         self.assertEqual(hub["checked"], 7)
         self.assertEqual(
-            hub["repos"], {REPO: {"commit": "a" * 40, "files": {"lm/lm.int8.onnx": (5, "b" * 64)}}}
+            hub["repos"],
+            {REPO: {"commit": "a" * 40, "files": {"onnx/" + JOINER: (5, "b" * 64)}}},
         )
         self.assertEqual(hub["kept"], {"turkish": {"commit": "c" * 40, "files": {}}})
         (self.root / models.HUB_FILE).write_text(json.dumps({**body, "version": 2}))
@@ -1268,7 +1198,7 @@ class HubCheckTests(unittest.TestCase):
     FILES = {
         "onnx/" + ENCODER: (70, "5" * 64),
         "onnx/" + DECODER: (60, "6" * 64),
-        "lm/lm.int8.onnx": (40, "2" * 64),
+        "onnx/" + JOINER: (40, "2" * 64),
     }
 
     @classmethod
@@ -1290,14 +1220,14 @@ class HubCheckTests(unittest.TestCase):
     def test_only_qitv_s_files_kept_in_lfs_are_recorded(self):
         from services.captions import hub
 
-        answer = self.answer(**{"lm/other.onnx": (5, "3" * 64)})
+        answer = self.answer(**{"onnx/other.onnx": (5, "3" * 64)})
         self.assertEqual(hub.parse(REPO, answer), {"commit": "1" * 40, "files": self.FILES})
         for bad in (None, [], {"sha": "nope"}, {"siblings": []}):
             self.assertIsNone(hub.parse(REPO, bad))
         # the review: an answer without a file QiTV reads (moved, not in LFS, a sha that isn't
         # one) is not "back to the pins": it changes nothing
-        self.assertIsNone(hub.parse(REPO, self.answer(**{"lm/lm.int8.onnx": None})))
-        self.assertIsNone(hub.parse(REPO, self.answer(**{"lm/lm.int8.onnx": (40, "not a sha")})))
+        self.assertIsNone(hub.parse(REPO, self.answer(**{"onnx/" + JOINER: None})))
+        self.assertIsNone(hub.parse(REPO, self.answer(**{"onnx/" + JOINER: (40, "not a sha")})))
 
     def test_a_check_records_the_answer_and_says_when_files_changed(self):
         from services.captions import hub

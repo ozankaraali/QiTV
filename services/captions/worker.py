@@ -57,6 +57,7 @@ from services.captions import guards, numbers_tr, text_language
 from services.captions.growing import GrowingWriter
 from services.captions.languages import COHERE, EUROPEAN, QWEN_LANGUAGES, iso_code
 from services.captions.mt_languages import needs_context, source_for, words_in
+from services.captions.parakeet_reading import ParakeetReader, load_transducer
 from services.captions.parts import parts_of
 from services.captions.pieces import END_PAUSE_S, MAX_PIECE_S, Cutter, Piece
 from services.captions.stream_clock import StreamClock, TsTimes
@@ -65,6 +66,7 @@ from services.captions.streaming import (
     HELD_AFTER_S,
     TRANSLATE_LEAD_S,
     TRANSLATE_LEAD_STEP_S,
+    Word,
     time_left,
 )
 
@@ -116,7 +118,7 @@ _COHERE, _EUROPEAN = "cohere", "european"  # 2.9.3: the specialists (their spec 
 _QWEN, _TURKISH_ROLE = "qwen", "turkish"
 _NAMES = {  # ... when its folder says nothing
     _QWEN: "Qwen3-ASR",
-    _TURKISH_ROLE: "the Turkish Moonshine",
+    _TURKISH_ROLE: "the Turkish Parakeet",
     _COHERE: "Cohere Transcribe",
     _EUROPEAN: "Parakeet",
 }
@@ -202,28 +204,26 @@ class _Model:
         self.turkish: Any = None
         self.moonshine = False
         self.beam = None
-        if paths and turkish:
-            # 2.10: QiTV's own Turkish Moonshine medium (models.TURKISH_FILES), read with our
-            # 4-path beam alone (no n-gram), as its model card's beam numbers were read; one
-            # that does not load leaves Turkish to Qwen (the final review: it failed the whole
-            # process, every language). 2.12.1: with its LSTM language model when the load names
-            # it (models.TURKISH_LM); one that won't load or fails leaves the beam alone, never
-            # Qwen
-            folder = Path(turkish)
-            self.names[_TURKISH_ROLE] = _folder_name(folder)
+        parakeet_tr = os.environ.get("QITV_TURKISH_PARAKEET_DIR", "").strip()
+        turkish_folder = Path(parakeet_tr) if parakeet_tr else (Path(turkish) if turkish else None)
+        if paths and turkish_folder is not None:
+            # QiTV's own Turkish Parakeet TDT 0.6B (models.TURKISH_FILES), read via sherpa-onnx's
+            # NeMo transducer with native 80 ms word timestamps; one that does not load leaves
+            # Turkish to Qwen (never failing the whole process).
+            self.names[_TURKISH_ROLE] = _folder_name(turkish_folder)
             try:
-                from services.captions.moon_beam import BeamReader
-                from services.captions.moon_reading import TurkishReader
-
-                lm = spec.get("turkish_lm")
-                # 2.16: its encoder and decoder where the load names them (the Hub's newer ones)
-                files = {
-                    part: spec[f"turkish_{part}"]
-                    for part in ("encoder", "decoder")
-                    if spec.get(f"turkish_{part}")
-                }
-                beam = BeamReader(folder, None, threads=min(2, threads), files=files)
-                self.beam = self.turkish = TurkishReader(beam, Path(lm) if lm else None)
+                files = (
+                    {}
+                    if parakeet_tr
+                    else {
+                        part: spec[f"turkish_{part}"]
+                        for part in ("encoder", "decoder", "joiner")
+                        if spec.get(f"turkish_{part}")
+                    }
+                )
+                self.beam = self.turkish = ParakeetReader(
+                    sherpa_onnx, turkish_folder, threads=min(2, threads), files=files
+                )
                 self.moonshine = True
             except Exception as error:
                 self.drop_turkish("did not load", error)
@@ -263,15 +263,8 @@ class _Model:
                 except Exception as error:
                     self.drop_turkish("did not load", error)
 
-    def use_turkish_lm(self, path: str) -> None:
-        """2.12.1: the Turkish model's language model, downloaded since the load: Turkish is read
-        with it from the next piece."""
-        use = getattr(self.beam, "use_lm", None)
-        if callable(use):
-            use(path)
-
     def drop_turkish(self, what: str, error: BaseException) -> None:
-        """Our Turkish Moonshine writes no more, for the process's life: Qwen writes Turkish."""
+        """Our Turkish Parakeet writes no more, for the process's life: Qwen writes Turkish."""
         logger.warning(
             "AI captions: the Turkish model %s (%s: %s); Qwen writes Turkish",
             what,
@@ -355,14 +348,7 @@ class _Model:
                     use_punct=True,
                 )
             else:
-                recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
-                    encoder=str(folder / "encoder.int8.onnx"),
-                    decoder=str(folder / "decoder.int8.onnx"),
-                    joiner=str(folder / "joiner.int8.onnx"),
-                    tokens=str(folder / "tokens.txt"),
-                    num_threads=self._threads,
-                    model_type="nemo_transducer",
-                )
+                recognizer = load_transducer(sherpa_onnx, folder, threads=self._threads)
             stream = recognizer.create_stream()  # warm up, as the others at load
             stream.accept_waveform(16000, array("f", bytes(16000 * 4)))
             recognizer.decode_stream(stream)
@@ -386,6 +372,19 @@ class _Model:
         if language not in QWEN_LANGUAGES or not self.has_qwen():
             self._loading[name].wait(_LOAD_WAIT_S)
         return getattr(self, name)
+
+    def decode_words(
+        self, samples: array, offset: float, language: str, fast: bool = False
+    ) -> list[Word]:
+        """Like `decode`, returning native timed `Word` items when the Turkish model supports it."""
+        beam = self.beam
+        if language == TURKISH and beam is not None:
+            transcribe_words = getattr(beam, "transcribe_words", None)
+            if callable(transcribe_words):
+                self._wrote.name = self.name(_TURKISH_ROLE)
+                width = 1 if fast else None
+                return list(transcribe_words(samples, offset=offset, width=width))
+        return []
 
     def decode(self, samples: array, language: str, fast: bool = False) -> str:
         """`samples` read by the model that writes `language` (`wrote` names it after); `fast`
@@ -579,9 +578,25 @@ class _Run:
         if not getattr(self.model, "moonshine", False):
             return
         self.blocks = queue.Queue()  # its own: none of the sound of a writer before it
-        self.writer = GrowingWriter(
-            self._moon_reading, self.model.is_speech, self.model.is_voiced, self.viewer
+        has_timestamps = callable(
+            getattr(getattr(self.model, "beam", None), "transcribe_words", None)
         )
+        if has_timestamps:
+            # Parakeet TDT gives native 80 ms word timestamps and emits blanks on silence/music
+            # instead of hallucinating, so we keep quiet drama lines (lower min_speech_share).
+            self.writer = GrowingWriter(
+                self._moon_reading,
+                self.model.is_speech,
+                self.model.is_voiced,
+                self.viewer,
+                decode_words=self._parakeet_reading,
+                min_speech_share=0.05,
+                margin_s=2.5,
+            )
+        else:
+            self.writer = GrowingWriter(
+                self._moon_reading, self.model.is_speech, self.model.is_voiced, self.viewer
+            )
         threading.Thread(target=self._stream, name="qitv-captions-stream", daemon=True).start()
 
     def set_language(self, language: str) -> None:
@@ -610,6 +625,16 @@ class _Run:
         if text and not text_language.written_in(text, TURKISH):
             return ""  # in another language's letters: not what the channel says
         return text
+
+    def _parakeet_reading(self, samples: array, offset: float) -> list[Word]:
+        """Parakeet TDT's timed word reading of a stretch of sound starting at `offset`."""
+        words = self.model.decode_words(samples, offset, TURKISH, fast=self.fast())
+        text = " ".join(w.text for w in words)
+        if text and getattr(self, "guessed", False):
+            self._check_guess(text)
+        if text and not text_language.written_in(text, TURKISH):
+            return []  # in another language's letters: not what the channel says
+        return words
 
     def _check_guess(self, text: str) -> None:
         """A run in a language guessed from the channel's title: its readings vote on the
@@ -1466,9 +1491,6 @@ def _serve(link: _Link) -> None:
             translation.set(message[1], message[2] if len(message) > 2 else None)
         elif kind == "translate_lead":  # 2.13.1: the GUI's lead for a line's translation
             translation.set_lead(message[1])
-        elif kind == "turkish_lm":  # 2.12.1: downloaded since the load
-            if model is not None:
-                model.use_turkish_lm(str(message[1]))
         elif kind == "stop":
             if run is not None:
                 run.stop()

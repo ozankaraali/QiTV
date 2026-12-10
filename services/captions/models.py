@@ -1,9 +1,9 @@
 """What AI captions download, where it goes, and whether it's in place. No Qt.
 
 Nothing ships with QiTV: the first time AI captions are turned on, the viewer downloads a
-speech model tier, the Silero VAD, the Turkish model (2.10: QiTV's own Turkish Moonshine medium,
-278 MB, read with our beam search; 2.12.1: with its language model, 39 MB more; 2.9.2 to 2.9.10
-used ufakzeka-kulak) and (unless this Python already has it) the sherpa-onnx runtime, all pinned
+speech model tier, the Silero VAD, the Turkish model (QiTV's own Turkish Parakeet TDT 0.6B,
+647 MB int8; 2.10 to 2.16 used qitv-asr-tr-moonshine-mid; 2.9.2 to 2.9.10 used ufakzeka-kulak)
+and (unless this Python already has it) the sherpa-onnx runtime, all pinned
 below by size and sha256. They live in `captions_root()`:
 
     ai-captions/
@@ -11,9 +11,8 @@ below by size and sha256. They live in `captions_root()`:
                                out in site-packages (put on the captions process's sys.path)
         qwen3-asr-0.6b/        conv_frontend.onnx, encoder.int8.onnx, decoder.int8.onnx,
         qwen3-asr-1.7b/        tokenizer/ (both tiers alike)
-        qitv-asr-tr-moonshine-mid/  encoder_model_quantized.onnx,
-                               decoder_model_merged_quantized.onnx, tokens.txt (Moonshine v2 files)
-            lm/lm.int8.onnx    (2.12.1) its LSTM language model (TURKISH_LM)
+        qitv-asr-tr-parakeet/  encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx,
+                               tokens.txt, config.json (NeMo Parakeet TDT int8 files)
             hub/<sha256's first 16>/<name>  (2.16) a newer file of it, from the Hub's latest commit
         qitv-mt-milmmt-46-1b/  model.onnx, model.onnx.data, tokenizer.json, config.json
                                (2.10: translation)
@@ -116,14 +115,14 @@ class ModelPaths:
     decoder: Path
     tokenizer: Path  # a folder
     vad: Path
-    turkish: Path  # the Turkish Moonshine's folder (TURKISH_FILES)
+    turkish: Path  # the Turkish Parakeet's folder (TURKISH_FILES)
     european: Path  # 2.9.3: Parakeet TDT 0.6B v3's folder (EUROPEAN_FILES)
     cohere: Path  # 2.9.3: Cohere Transcribe's folder (COHERE_FILE, unpacked)
     translation: Path  # 2.10: the translator's folder (TRANSLATION_FILES, and site/)
-    turkish_lm: Path  # 2.12.1: the Turkish Moonshine's language model (TURKISH_LM), in its folder
-    # 2.16: the Turkish Moonshine's encoder and decoder as read (the Hub's newer ones: HUB_FILES)
+    # 2.16: the Turkish model's ONNX files as read (the Hub's newer ones: HUB_FILES)
     turkish_encoder: Path
     turkish_decoder: Path
+    turkish_joiner: Path
 
 
 # ---- what is downloaded -------------------------------------------------------------------
@@ -231,58 +230,47 @@ VAD = RemoteFile(
     "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
 )
 
-# 2.10: QiTV's own Turkish model, qitv-asr-tr-moonshine-mid (CC BY 4.0; Moonshine Streaming Medium
-# trained further on Turkish), its 8-bit sherpa-onnx Moonshine v2 files, read with our beam search
-# (services.captions.moon_beam). Its top-level config.json comes too (1.8 KB, unused here): the Hub
-# counts a model's downloads by that file. Revision d81f33cb stores the decoder's weights unsigned,
-# so processors without VNNI read it exactly (the signed int8 weights looped on AVX2 kernels).
+# QiTV's own Turkish model, qitv-asr-tr-parakeet (CC BY 4.0; NVIDIA Parakeet TDT 0.6B v3
+# trained further on Turkish + English speech), its 8-bit sherpa-onnx NeMo TDT files with
+# unsigned QUInt8 weights and fp32 depthwise convolutions for non-VNNI x86 parity. Its top-level
+# config.json comes too (414 B, unused here): the Hub counts a model's downloads by that file.
 _TURKISH_REVISION = (
-    "https://huggingface.co/ozankaraali/qitv-asr-tr-moonshine-mid/resolve/"
-    "d81f33cbdc992b78b7dd9e4a949f2862bd47f62c/"
+    "https://huggingface.co/ozankaraali/qitv-asr-tr-parakeet/resolve/"
+    "a7b708b9776dad18bb00ada4b087a243e99b9544/"
 )
 _TURKISH_REPO = _TURKISH_REVISION + "onnx/"
-TURKISH_FOLDER = "qitv-asr-tr-moonshine-mid"
+TURKISH_FOLDER = "qitv-asr-tr-parakeet"
 TURKISH_FILES = (
     RemoteFile(
-        _TURKISH_REPO + "encoder_model_quantized.onnx",
-        "encoder_model_quantized.onnx",
-        142363625,
-        "39e7e9a74bbe8152021fa8a926c8a51845546359e31984a903314ec4fe0ea920",
+        _TURKISH_REPO + "encoder.int8.onnx",
+        "encoder.int8.onnx",
+        667923028,
+        "c497a03ee7b54470abc69f09b4885292a6dde2d16f2b887fc7219166f496367b",
     ),
     RemoteFile(
-        _TURKISH_REPO + "decoder_model_merged_quantized.onnx",
-        "decoder_model_merged_quantized.onnx",
-        135617948,
-        "0e90f98f754053dd13cc39594f64a85ec92cce71ef5c8e1063b2caddb7b46322",
+        _TURKISH_REPO + "decoder.int8.onnx",
+        "decoder.int8.onnx",
+        7913112,
+        "732acc29c3b08860e0f1487da8f85fa28cf09f6166033d980cb26d16a309b369",
+    ),
+    RemoteFile(
+        _TURKISH_REPO + "joiner.int8.onnx",
+        "joiner.int8.onnx",
+        2418000,
+        "80669894f8de7957dc1cba8542e7cc68a94b2fee0e9c3f9587a5a933a34370f8",
     ),
     RemoteFile(
         _TURKISH_REPO + "tokens.txt",
         "tokens.txt",
-        179159,
-        "8766e1592373d47ea3f7e52975840a96c51f8d0b4b8619c7bdb951f650eb21ba",
+        24800,
+        "726bb9cd3a5ee313d4c6386900655bb5e8441a90cd245a138c5ddbc89c8c49d0",
     ),
     RemoteFile(
         _TURKISH_REVISION + "config.json",
         "config.json",
-        1856,
-        "0a8950a8ea8b41c43413921beff70f8d9655278fa9ad2cb07dc5609e138c604c",
+        414,
+        "e8194df793edfd8e90557a28d9750ad1ad789fc33bc078d4c79644866dd514b3",
     ),
-)
-# 2.12.1: its language model, an LSTM over the model's pieces with 8-bit weights, trained on
-# Turkish text and then TV transcripts; our beam reads Turkish with it (services.captions.
-# moon_reading). It is in the same repository (lm/), added in revision ed8d5011 (the model's
-# files, pinned at d81f33cb above, are the same there). It downloads with the model (last, and
-# counted in what the question says), but the model runs without it: installed() doesn't wait for
-# it, and an install from before it gets it alone (TURKISH_LM_KEY).
-_TURKISH_LM_REVISION = (
-    "https://huggingface.co/ozankaraali/qitv-asr-tr-moonshine-mid/resolve/"
-    "ed8d50119886bd96f0437d49b84b58551ddb886d/"
-)
-TURKISH_LM = RemoteFile(
-    _TURKISH_LM_REVISION + "lm/lm.int8.onnx",
-    "lm/lm.int8.onnx",
-    38648607,
-    "440f7dba99f592de1b1ce7d47e28bd5d68652ae606cc70fd94c7c5bddb13bbd4",
 )
 
 
@@ -598,9 +586,9 @@ def model_paths(tier: str, root: Optional[Path] = None) -> ModelPaths:
         european=base / EUROPEAN_FOLDER,
         cohere=base / COHERE_FOLDER,
         translation=base / TRANSLATION_FOLDER,
-        turkish_lm=_read(TURKISH_LM_KEY, base).get(TURKISH_LM.path, folder_tr / TURKISH_LM.path),
         turkish_encoder=turkish.get(TURKISH_ENCODER, folder_tr / TURKISH_ENCODER),
         turkish_decoder=turkish.get(TURKISH_DECODER, folder_tr / TURKISH_DECODER),
+        turkish_joiner=turkish.get(TURKISH_JOINER, folder_tr / TURKISH_JOINER),
     )
 
 
@@ -677,11 +665,9 @@ SPECIALISTS = (TURKISH_KEY, EUROPEAN_KEY, COHERE_KEY)
 # 2.10: caption translation, downloaded once translating is wanted (not a speech specialist:
 # `full_size` leaves it out)
 TRANSLATION_KEY = "translation"
-# 2.12.1: the Turkish model's language model alone (TURKISH_LM: an install from before it)
-TURKISH_LM_KEY = "turkish_lm"
 # 2.12.1: what a specialist's download brings beside its model, which the model runs without:
 # `needed` lists it after the model's files, `installed` doesn't wait for it
-EXTRAS = {TURKISH_KEY: TURKISH_LM_KEY}
+EXTRAS: dict[str, str] = {}
 # 2.13.2: the translation model's model.onnx alone (an install from before 2.13.2 has 2.10's:
 # SUPERSEDED)
 TRANSLATION_UPDATE_KEY = "translation_update"
@@ -712,7 +698,7 @@ HUB_FILE = "hub.json"
 HUB_VERSION = 1
 HUB_FOLDER = "hub"
 HUB_SITE = "https://huggingface.co/"
-TURKISH_REPO_ID = "ozankaraali/qitv-asr-tr-moonshine-mid"
+TURKISH_REPO_ID = "ozankaraali/qitv-asr-tr-parakeet"
 
 
 @dataclass(frozen=True)
@@ -725,24 +711,25 @@ class HubFile:
     local: str
 
 
-TURKISH_ENCODER = "encoder_model_quantized.onnx"
-TURKISH_DECODER = "decoder_model_merged_quantized.onnx"
-# By download key; a key's files change together (the Moonshine's encoder and decoder are read
-# as one model; its LM reads beside any of them).
+TURKISH_ENCODER = "encoder.int8.onnx"
+TURKISH_DECODER = "decoder.int8.onnx"
+TURKISH_JOINER = "joiner.int8.onnx"
+# By download key; a key's files change together (Parakeet's encoder, decoder and joiner are read
+# as one model).
 HUB_FILES: dict[str, tuple[HubFile, ...]] = {
     TURKISH_KEY: (
         HubFile(TURKISH_REPO_ID, "onnx/" + TURKISH_ENCODER, TURKISH_ENCODER),
         HubFile(TURKISH_REPO_ID, "onnx/" + TURKISH_DECODER, TURKISH_DECODER),
+        HubFile(TURKISH_REPO_ID, "onnx/" + TURKISH_JOINER, TURKISH_JOINER),
     ),
-    TURKISH_LM_KEY: (HubFile(TURKISH_REPO_ID, "lm/lm.int8.onnx", "lm/lm.int8.onnx"),),
 }
-HUB_UPDATES = {TURKISH_UPDATE_KEY: (TURKISH_KEY, TURKISH_LM_KEY)}  # what each update key fetches
-_HUB_FOLDERS = {TURKISH_KEY: TURKISH_FOLDER, TURKISH_LM_KEY: TURKISH_FOLDER}
+HUB_UPDATES = {TURKISH_UPDATE_KEY: (TURKISH_KEY,)}  # what each update key fetches
+_HUB_FOLDERS = {TURKISH_KEY: TURKISH_FOLDER}
 
 
 def _pins(key: str) -> tuple[RemoteFile, ...]:
     """Every file of a HUB_FILES key, as pinned."""
-    return TURKISH_FILES if key == TURKISH_KEY else (TURKISH_LM,)
+    return TURKISH_FILES if key == TURKISH_KEY else ()
 
 
 def hub_repos() -> tuple[str, ...]:
@@ -1028,8 +1015,6 @@ def needed(key: str, root: Optional[Path] = None) -> list[Download]:
         return [d for d in _translation_files(base) if d.key(base) in SUPERSEDED]
     if key in HUB_UPDATES:
         return _hub_update(key, base)
-    if key == TURKISH_LM_KEY:
-        return _latest(TURKISH_LM_KEY, base, read_hub(base))
     if key in SPECIALISTS:
         extra = EXTRAS.get(key)
         return _specialist(key, base) + (needed(extra, base) if extra else [])

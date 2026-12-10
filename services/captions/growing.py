@@ -256,8 +256,14 @@ class GrowingWriter:
         viewer: list,
         *,
         clock: Callable[[], float] = time.monotonic,
+        decode_words: Optional[Callable[[array, float], list[Word]]] = None,
+        min_speech_share: float = MIN_SPEECH_SHARE,
+        margin_s: float = MARGIN_S,
     ) -> None:
         self.decode = decode  # whole sound -> the model's text, already cleaned (guards)
+        self._decode_words = decode_words  # optional: whole sound + offset -> native timed Words
+        self._min_speech_share = min_speech_share
+        self._margin_s = margin_s
         self.cutter = Cutter(is_speech, is_voiced, longest=LONGEST_S, lookback=LOOKBACK_S)
         self.viewer = viewer  # [position], the picture's timeline second
         self.clock = clock
@@ -345,6 +351,21 @@ class GrowingWriter:
         self.read_s += len(samples) / RATE
         return words_of(text)
 
+    def _read_timed(self, samples: array, offset: float) -> list[Word]:
+        assert self._decode_words is not None
+        started = self.clock()
+        try:
+            words = self._decode_words(samples, offset)
+        except Exception as error:
+            logger.warning("AI captions: a reading failed: %s", type(error).__name__)
+            words = []
+        took = self.clock() - started
+        length = max(1.0, len(samples) / RATE)
+        self.cost = 0.7 * self.cost + 0.3 * (took / length)
+        self.readings += 1
+        self.read_s += len(samples) / RATE
+        return words
+
     def _estimate(self, seconds: float) -> float:
         return self.cost * max(1.0, seconds)
 
@@ -355,11 +376,14 @@ class GrowingWriter:
             utterance = self._new_utterance(piece)
         self._utterance = None
         passed = piece.end + PASSED_S < float(self.viewer[0])
-        if piece.speech_share < MIN_SPEECH_SHARE or passed:
+        if piece.speech_share < self._min_speech_share or passed:
             return self._close(final=not piece.split)
-        new = self._new_words(utterance, piece)
-        at, voiced = utterance.unwritten(piece)
-        placed = place(new, at, voiced)
+        if self._decode_words is not None:
+            placed = self._new_timed_words(utterance, piece)
+        else:
+            new = self._new_words(utterance, piece)
+            at, voiced = utterance.unwritten(piece)
+            placed = place(new, at, voiced)
         if piece.overlap:
             # Split with no pause between words: its last word may be the one cut in two, so it
             # is left to the next part, which reads OVERLAP_S of this one again; the words it
@@ -404,9 +428,10 @@ class GrowingWriter:
         reading = self._estimate(min(length, piece.end - at + CONTEXT_S + 0.6))
         step = max(STEP_S, STEP_SHARE * reading)
         left = self.time_left(shows)
-        last = left <= reading + MARGIN_S  # no time for another reading after the next
+        margin = self._margin_s
+        last = left <= reading + margin  # no time for another reading after the next
         # two readings a step apart before that (unless the utterance ends first: read whole)
-        due = left <= 2 * reading + step + MARGIN_S
+        due = left <= 2 * reading + step + margin
         fresh = piece.end - utterance.read_to >= (STEP_S / 2 if last else step)
         pause = None
         if due:
@@ -416,13 +441,13 @@ class GrowingWriter:
             lo = max(at, piece.start) + FIRST_READ_S
             pause = self.cutter.pause_between(lo, piece.end - 0.2, SPLIT_PAUSE_S)
             # (a reading's time more: one going on when the time comes delays it that much)
-            if pause is not None and left <= 2 * reading + MARGIN_S + SPLIT_SLACK_S:
+            if pause is not None and left <= 2 * reading + margin + SPLIT_SLACK_S:
                 part = self.cutter.split_at(pause)
                 return [] if part is None else self._finish(part)
         if length >= FIRST_READ_S and fresh and due and pause is None:
             if not utterance.sure or not last:
                 self._read_again(utterance, piece, at, voiced)
-        if utterance.ready and self.time_left(shows) <= reading + MARGIN_S:
+        if utterance.ready and self.time_left(shows) <= reading + margin:
             taken, utterance.ready, utterance.sure = utterance.ready, [], False
             # and the last reading's words after it that would come late by the next time
             # (readings that agree on a word at a time fell behind the picture on a shouted
@@ -444,10 +469,14 @@ class GrowingWriter:
         """A reading of the utterance so far: the first line of what it agrees on with the
         reading before is ready to write (or, alone, of what it heard but its last half second)."""
         self.partial_readings += 1
-        new = self._new_words(utterance, piece)
+        if self._decode_words is not None:
+            placed = self._new_timed_words(utterance, piece)
+            new = [w.text for w in placed]
+        else:
+            new = self._new_words(utterance, piece)
+            placed = place(new, at, voiced)
         before, utterance.heard, utterance.read_to = utterance.heard, new, piece.end
         same = agreed(before, new)
-        placed = place(new, at, voiced)
         utterance.sure = same > 0
         # never a reading's last word, nor the words of its last half second (as far as their
         # guessed times tell), agreed on or not: a word both readings' ends cut in two comes out
@@ -496,6 +525,34 @@ class GrowingWriter:
                 new = [rest] + new
         return new
 
+    def _new_timed_words(self, utterance: _Utterance, piece: Piece) -> list[Word]:
+        """Like `_new_words`, keeping native acoustic word timestamps from `decode_words`."""
+        skip = 0
+        if utterance.written:
+            step = WINDOW / RATE
+            aim = round((utterance.written[-1].end - CONTEXT_S - piece.start) / step)
+            if aim > round(1.0 / step):
+                skip = pause_in(piece.voiced, aim - round(0.6 / step), aim + round(0.4 / step))
+        begins = piece.start + skip * WINDOW / RATE
+        heard_words = self._read_timed(piece.samples[skip * WINDOW :], begins)
+        for word in heard_words:
+            word.start = max(begins, min(piece.end, word.start))
+            word.end = max(word.start, min(piece.end, word.end))
+        heard = [w.text for w in heard_words]
+        told = utterance.carried + utterance.written
+        held = [w.text for w in utterance.carried] + [
+            w.text for w in utterance.written if w.end > begins - HELD_S
+        ]
+        expect = len([w for w in told if w.end > begins + 0.15])
+        j = continues(held, heard, expect)
+        new_words = heard_words[j:]
+        if held and j:
+            rest = joined_rest(held[-1], heard[j - 1], utterance.heard or utterance.left)
+            if rest is not None:
+                prev = heard_words[j - 1]
+                new_words = [Word(rest, prev.first, prev.last, prev.start, prev.end)] + new_words
+        return new_words
+
     def _new_utterance(self, piece: Piece) -> _Utterance:
         """The utterance of a piece that has begun; one that reads the end of a split part
         again carries that part's words."""
@@ -541,10 +598,16 @@ class GrowingWriter:
             # (a short end, cut off on its own). Two lines never start or end alike (the
             # captions take a line with another's start or end for the same line again).
             first, previous_end = line[0].start, self._last[1]
-            goes_on = first - previous_end <= JOIN_GAP_S
-            start = max(first if goes_on else first - FIRST_WORD_S, previous_end)
-            start = max(start, self._last[0] + 0.05)
-            end = max(line[-1].end, start + 0.5, previous_end + 0.05)
+            if self._decode_words is not None:
+                # Native acoustic word onsets: always lead by FIRST_WORD_S so captions_controller
+                # (which displays at cue.start + FIRST_WORD_S) lands right on the spoken word.
+                start = max(first - FIRST_WORD_S, self._last[0] + 0.05)
+                end = max(line[-1].end, start + FIRST_WORD_S + 0.2, previous_end + 0.05)
+            else:
+                goes_on = first - previous_end <= JOIN_GAP_S
+                start = max(first if goes_on else first - FIRST_WORD_S, previous_end)
+                start = max(start, self._last[0] + 0.05)
+                end = max(line[-1].end, start + 0.5, previous_end + 0.05)
             self._last = (start, end)
             out.append((text, start, end))
         if not self._pending:

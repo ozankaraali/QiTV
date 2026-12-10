@@ -1571,20 +1571,20 @@ class TranslationTests(unittest.TestCase):
         self.captions._start_run()
         self.assertEqual(started, ["translation_update"])  # not again while QiTV runs
 
-    def test_the_new_graph_then_the_turkish_lm_one_after_the_other(self):
-        # an install from before 2.12.1: both come unasked as Turkish is translated
+    def test_the_new_graph_then_the_turkish_update_one_after_the_other(self):
+        # both automatic updates come unasked, one after the other, as Turkish is translated
         from services.captions import models
 
         started = self.graph_started()
-        self.disk["turkish_lm"] = False
+        self.disk["turkish_update"] = False
         self.captions.set_translate_to("English")
-        self.captions._download = object()  # (the graph's: the LM waits for it)
+        self.captions._download = object()  # (the graph's: the Turkish update waits for it)
         self.captions._start_run()
         self.assertEqual(started, [models.TRANSLATION_UPDATE_KEY])
         download = self.captions._download
         self.disk["translation_update"] = True
         self.captions._on_downloaded(download)
-        self.assertEqual(started, [models.TRANSLATION_UPDATE_KEY, models.TURKISH_LM_KEY])
+        self.assertEqual(started, [models.TRANSLATION_UPDATE_KEY, models.TURKISH_UPDATE_KEY])
 
     def test_the_load_and_the_command_name_one_folder(self):
         from ui.captions_controller import CaptionsController

@@ -636,14 +636,13 @@ class LookbackTest(unittest.TestCase):
 
 
 class ModelLoadTest(unittest.TestCase):
-    """The captions process loads Qwen at once and, with its files given, our Turkish Moonshine
-    read with our beam (2.10); the log names the model each language is written by."""
+    """The captions process loads Qwen at once and, with its files given, our Turkish Parakeet
+    TDT reader; the log names the model each language is written by."""
 
-    def load(self, beam: Any, loaded: list, factory: Any = None, **extra: Any) -> Any:
-        """worker._Model with a fake sherpa-onnx (Qwen says "Good evening.") and `beam` for
-        moon_beam.BeamReader; the Turkish model's folder is named as its own. `factory`: the
-        Turkish LM's loader (moon_reading's), `extra`: more of the load's spec."""
-        from contextlib import nullcontext
+    def load(self, reader_cls: Any, loaded: list, **extra: Any) -> Any:
+        """worker._Model with a fake sherpa-onnx (Qwen says "Good evening.") and `reader_cls` for
+        ParakeetReader; the Turkish model's folder is named as its own."""
+        import os
         import shutil
         import sys
         import tempfile
@@ -682,127 +681,41 @@ class ModelLoadTest(unittest.TestCase):
         spec = {"model": dict.fromkeys(("conv_frontend", "encoder", "decoder", "tokenizer"), "x")}
         spec.update(vad="vad.onnx", turkish=folder, **extra)
         with (
+            mock.patch.dict(os.environ, {"QITV_TURKISH_PARAKEET_DIR": ""}),
             mock.patch.dict(sys.modules, {"sherpa_onnx": fake}),
-            mock.patch("services.captions.moon_beam.BeamReader", beam),
-            (
-                mock.patch("services.captions.moon_reading._lstm", factory)
-                if factory
-                else nullcontext()
-            ),
+            mock.patch.object(worker, "ParakeetReader", reader_cls),
         ):
             return worker._Model(spec)
 
-    class _Beam:
-        """moon_beam.BeamReader: the beam alone writes "iyi akşamlar"; its model is
-        test_captions_reading's, where the beam with an LM that prefers it writes "11"."""
+    class _Parakeet:
+        """Fake ParakeetReader capturing folder and Hub file overrides."""
 
-        def __init__(self, folder, lm, threads=2, files=None):
-            from test_captions_reading import FakeModel
-
-            self.model = FakeModel()
-            self.widths: list = []
-            self.files = files  # 2.16: its encoder and decoder named by the load
+        def __init__(self, sherpa_onnx, folder, threads=2, files=None):
+            self.folder = folder
+            self.threads = threads
+            self.files = files or {}
 
         def warm(self):
             pass
 
         def transcribe(self, samples, width=None):
-            self.widths.append(width)
             return " iyi akşamlar "
 
-    def test_turkish_is_read_with_the_lm_the_load_names(self) -> None:
-        # 2.12.1: the GUI names the Turkish model's LM once it is here beside the model
-        from pathlib import Path
-
-        from test_captions_reading import PrefersEleven, lm_file
-
-        from services.captions import worker
-
-        path, made = lm_file(self), []
-
-        def factory(where, api):
-            made.append(Path(where))
-            return PrefersEleven()
-
-        model = self.load(self._Beam, [], factory, turkish_lm=str(path))
-        self.assertEqual(made, [path])  # loaded with the model (its warm-up)
-        sound = array("f", bytes(4 * 1600))
-        self.assertEqual(model.decode(sound, worker.TURKISH), "11")
-        self.assertEqual(model.wrote(), model.name(worker._TURKISH_ROLE))  # named as before
-        self.assertEqual(model.decode(sound, worker.TURKISH, fast=True), "iyi akşamlar")
-        self.assertEqual(model.beam.beam.widths, [1])  # at 2x its best path alone, no LM
-        self.assertEqual(made, [path])
-
-    def test_without_the_lm_turkish_is_read_as_in_2_12_0(self) -> None:
-        from services.captions import worker
-
-        made: list = []
-        model = self.load(self._Beam, [], lambda where, api: made.append(where))
-        sound = array("f", bytes(4 * 1600))
-        self.assertEqual(model.decode(sound, worker.TURKISH), "iyi akşamlar")
-        self.assertEqual(model.beam.beam.widths, [None])  # the beam's own reading
-        self.assertEqual(made, [])
-
-    def test_the_encoder_and_decoder_the_load_names_are_read(self) -> None:
+    def test_the_encoder_decoder_and_joiner_the_load_names_are_read(self) -> None:
         # 2.16: the Hub's newer files of the model, in hub/ beside its pinned ones
-        model = self.load(self._Beam, [], turkish_encoder="hub/a/e.onnx", turkish_decoder="d.onnx")
-        self.assertEqual(model.beam.beam.files, {"encoder": "hub/a/e.onnx", "decoder": "d.onnx"})
-        model = self.load(self._Beam, [])  # a load from before 2.16: the folder's own
-        self.assertEqual(model.beam.beam.files, {})
-
-    def test_an_lm_that_does_not_load_never_hands_turkish_to_qwen(self) -> None:
-        from test_captions_reading import lm_file
-
-        from services.captions import worker
-
-        def broken(where, api):
-            raise OSError("lm.int8.onnx is damaged")
-
-        with self.assertLogs("services.captions.moon_reading", "WARNING") as logs:
-            model = self.load(self._Beam, [], broken, turkish_lm=str(lm_file(self)))
-        self.assertEqual(len(logs.records), 1)
-        self.assertTrue(model.moonshine)
-        self.assertEqual(model.decode(array("f", bytes(4 * 1600)), worker.TURKISH), "iyi akşamlar")
-        self.assertNotEqual(model.writes(worker.TURKISH), "Qwen3-ASR")
-
-    def test_an_lm_downloaded_since_the_load_is_read_with_from_the_next_piece(self) -> None:
-        from test_captions_reading import PrefersEleven, lm_file
-
-        from services.captions import worker
-
-        model = self.load(self._Beam, [], lambda where, api: PrefersEleven())
-        sound = array("f", bytes(4 * 1600))
-        self.assertEqual(model.decode(sound, worker.TURKISH), "iyi akşamlar")
-        model.use_turkish_lm(str(lm_file(self)))
-        self.assertEqual(model.decode(sound, worker.TURKISH), "11")
-
-    def test_a_turkish_lm_message_reaches_the_model(self) -> None:
-        from types import SimpleNamespace
-        from unittest import mock
-
-        from services.captions import worker
-
-        used: list = []
-
-        class Model:
-            def __init__(self, spec):
-                pass
-
-            def use_turkish_lm(self, path):
-                used.append(path)
-
-        messages: list = [
-            ("turkish_lm", "/early/lm.int8.onnx"),
-            ("load", {}),
-            ("turkish_lm", "/ai-captions/lm/lm.int8.onnx"),
-            ("quit",),
-        ]
-        sent: list = []
-        link = SimpleNamespace(conn=SimpleNamespace(recv=lambda: messages.pop(0)), send=sent.append)
-        with mock.patch.object(worker, "_Model", Model):
-            worker._serve(link)
-        self.assertEqual(used, ["/ai-captions/lm/lm.int8.onnx"])  # before the load: no model
-        self.assertIn(("ready",), sent)
+        model = self.load(
+            self._Parakeet,
+            [],
+            turkish_encoder="hub/a/e.onnx",
+            turkish_decoder="hub/b/d.onnx",
+            turkish_joiner="hub/c/j.onnx",
+        )
+        self.assertEqual(
+            model.beam.files,
+            {"encoder": "hub/a/e.onnx", "decoder": "hub/b/d.onnx", "joiner": "hub/c/j.onnx"},
+        )
+        model = self.load(self._Parakeet, [])  # no overrides: the folder's own
+        self.assertEqual(model.beam.files, {})
 
     def test_a_turkish_model_that_does_not_load_leaves_turkish_to_qwen(self) -> None:
         # the final review: it made the whole process fail ("Couldn't start AI captions"), in
@@ -810,85 +723,43 @@ class ModelLoadTest(unittest.TestCase):
         from services.captions import worker
 
         class Fails:
-            def __init__(self, folder, lm, threads=2, files=None):
+            def __init__(self, sherpa_onnx, folder, threads=2, files=None):
                 raise OSError("model.onnx is damaged")
 
         class WarmFails:
-            def __init__(self, folder, lm, threads=2, files=None):
+            def __init__(self, sherpa_onnx, folder, threads=2, files=None):
                 pass
 
             def warm(self):
                 raise RuntimeError("bad allocation")
 
-        for beam, said in ((Fails, "OSError: model.onnx"), (WarmFails, "RuntimeError: bad")):
-            with self.subTest(beam=beam.__name__):
+        for reader_cls, said in (
+            (Fails, "OSError: model.onnx"),
+            (WarmFails, "RuntimeError: bad"),
+        ):
+            with self.subTest(reader=reader_cls.__name__):
                 loaded: list = []
                 with self.assertLogs("services.captions.worker", "WARNING") as logs:
-                    model = self.load(beam, loaded)
+                    model = self.load(reader_cls, loaded)
                 self.assertIn(said, logs.records[0].getMessage())
                 self.assertEqual((model.beam, model.turkish, model.moonshine), (None, None, False))
                 turkish = model.decode(array("f", bytes(4 * 1600)), worker.TURKISH)
                 self.assertEqual(turkish, "Good evening.")  # Qwen's
                 self.assertEqual(model.writes(worker.TURKISH), "Qwen3-ASR")
 
-    def test_qwen_and_the_turkish_moonshine_load_at_once(self) -> None:
-        import os
-        import shutil
-        import sys
-        import tempfile
-        from types import SimpleNamespace
-        from unittest import mock
-
+    def test_qwen_and_the_turkish_parakeet_load_at_once(self) -> None:
         from services.captions import worker
 
-        loaded: list[str] = []
+        loaded: list = []
 
-        class Recognizer:
-            def create_stream(self):
-                class Stream:
-                    result = SimpleNamespace(text="Good evening.")
+        class Reader(self._Parakeet):
+            def __init__(self, sherpa_onnx, folder, threads=2, files=None):
+                super().__init__(sherpa_onnx, folder, threads=threads, files=files)
+                loaded.append(("parakeet", folder.name))
 
-                    def set_option(self, key, value):
-                        pass
-
-                    def accept_waveform(self, rate, samples):
-                        pass
-
-                return Stream()
-
-            def decode_stream(self, stream):
-                pass
-
-        def qwen(**_):
-            loaded.append("qwen")
-            return Recognizer()
-
-        class Beam:
-            def __init__(self, folder, lm, threads=2, files=None):
-                loaded.append(("beam", folder.name, lm))
-
-            def warm(self):
-                pass
-
-            def transcribe(self, samples, width=None):
-                return " iyi akşamlar "
-
-        fake = SimpleNamespace(
-            OfflineRecognizer=SimpleNamespace(from_qwen3_asr=qwen),
-            VadModelConfig=lambda: SimpleNamespace(silero_vad=SimpleNamespace()),
-            VadModel=SimpleNamespace(create=lambda config: SimpleNamespace(is_speech=bool)),
-        )
-        folder = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, folder, True)
-        spec = {"model": dict.fromkeys(("conv_frontend", "encoder", "decoder", "tokenizer"), "x")}
-        spec.update(vad="vad.onnx", turkish=folder)
-        with (
-            mock.patch.dict(sys.modules, {"sherpa_onnx": fake}),
-            mock.patch("services.captions.moon_beam.BeamReader", Beam),
-        ):
-            model = worker._Model(spec)
-        name = os.path.basename(folder)
-        self.assertEqual(loaded, ["qwen", ("beam", name, None)])  # the beam alone, no n-gram
+        model = self.load(Reader, loaded)
+        name = model.beam.folder.name
+        self.assertEqual(loaded, ["qwen", ("parakeet", name)])
         self.assertIsNotNone(model.recognizer)
         self.assertEqual(model.decode(array("f", bytes(4 * 1600)), worker.TURKISH), "iyi akşamlar")
         self.assertEqual(model.wrote(), name)

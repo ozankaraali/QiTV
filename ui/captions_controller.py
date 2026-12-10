@@ -1336,16 +1336,12 @@ class CaptionsController(QObject):
             return
 
     def _extra_arrived(self) -> None:
-        """The Turkish LM came: the captions process reads Turkish with it from the next piece,
-        without starting again. 2.13.2: the translation model's new graph came: the translator
-        reads it at its next load (nothing starts again for it). What was wanted meanwhile (a
-        translation's model, a language's own) is asked for, or comes, now."""
+        """An automatic model update arrived: the model reads it at its next load (nothing
+        starts again for it). What was wanted meanwhile (a translation's model, a language's own)
+        is asked for, or comes, now."""
         from services.captions import models
 
-        if self._fetching == models.TURKISH_LM_KEY:
-            if self._enabled and self._process.running():
-                self._process.send("turkish_lm", str(models.model_paths(self._tier).turkish_lm))
-        elif self._fetching == models.TURKISH_UPDATE_KEY:
+        if self._fetching == models.TURKISH_UPDATE_KEY:
             logger.info(
                 "AI captions: the Turkish model's newest files are here (from its next load)"
             )
@@ -1354,7 +1350,7 @@ class CaptionsController(QObject):
                 "AI captions: the translation model's new graph is here (from its next load)"
             )
         self._offer_translation()
-        self._offer_specialist()  # (the Turkish LM came: its model's newer files may come next)
+        self._offer_specialist()
         self.changed.emit()
 
     def _extra_failed(self, reason: str) -> bool:
@@ -1473,16 +1469,11 @@ class CaptionsController(QObject):
                 },
                 "vad": str(paths.vad),
                 # the specialists that are here (2.9.6: each comes once its language is wanted)
-                "turkish": self._folder("turkish", paths.turkish),  # 2.10: our Turkish Moonshine
-                # 2.16: its encoder and decoder as read (the Hub's newer ones once all came)
+                "turkish": self._folder("turkish", paths.turkish),  # our Turkish Parakeet TDT
+                # 2.16: its ONNX files as read (the Hub's newer ones once all came)
                 "turkish_encoder": self._folder("turkish", paths.turkish_encoder),
                 "turkish_decoder": self._folder("turkish", paths.turkish_decoder),
-                # 2.12.1: its language model, once here beside it (an older child ignores it)
-                "turkish_lm": (
-                    self._folder(models.TURKISH_LM_KEY, paths.turkish_lm)
-                    if self._here(models.TURKISH_KEY)
-                    else None
-                ),
+                "turkish_joiner": self._folder("turkish", paths.turkish_joiner),
                 "european": self._folder("european", paths.european),  # 2.9.3: Parakeet
                 "cohere": self._folder("cohere", paths.cohere),  # 2.9.3: Cohere Transcribe
                 # 2.10: the language they are translated into, and its model once it is here

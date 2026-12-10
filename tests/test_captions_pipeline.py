@@ -1600,25 +1600,6 @@ class StreamClockTests(unittest.TestCase):
         model.decode(array("f"), worker.TURKISH, fast=slow.fast())
         self.assertEqual(widths, [1, None])
 
-    def test_a_beam_read_narrowed_for_once(self):
-        from services.captions import moon_beam
-
-        reader: Any = object.__new__(moon_beam.BeamReader)
-        reader.settings, reader.scores = moon_beam.Settings(), None
-
-        class Model:
-            def steps(self, encoded):
-                return mock.MagicMock()
-
-        reader.model = Model()
-        seen = []
-        with mock.patch.object(
-            moon_beam, "search", lambda st, cap, settings, lm: seen.append(settings.width)
-        ):
-            reader.decode(SimpleNamespace(silent=False, frames=40), width=1)
-            reader.decode(SimpleNamespace(silent=False, frames=40))
-        self.assertEqual(seen, [1, moon_beam.WIDTH])
-
     def test_a_radio_channel_is_timed_by_its_sound(self):
         # The helper cuts and times an audio-only channel by its sound (services.live.ts).
         pmt_pid = 0x100
@@ -2539,9 +2520,7 @@ class StepDownTests(unittest.TestCase):
         self.disk["turkish"] = True
         self.captions._on_downloaded(download)
         self.assertEqual(self.stopped, [True])  # the captions process again ...
-        self.assertTrue(
-            self.loaded[-1]["turkish"].endswith("qitv-asr-tr-moonshine-mid")
-        )  # ... with it
+        self.assertTrue(self.loaded[-1]["turkish"].endswith("qitv-asr-tr-parakeet"))  # ... with it
         self.assertEqual(self.captions._tier, "large")  # the same Qwen
 
     def test_after_the_first_questions_yes_a_languages_model_comes_unasked(self):
@@ -2557,75 +2536,6 @@ class StepDownTests(unittest.TestCase):
         with mock.patch("services.captions.models.download_size", return_value=1_700_000_000):
             self.captions._offer_specialist()
         self.assertEqual((self.card.asked, started), ([], ["cohere"]))
-
-    # ---- 2.12.1: the Turkish model's LM ------------------------------------------------------
-    def lm_started(self) -> list:
-        """The Turkish model here without its LM (an install from before 2.12.1), Turkish
-        playing; the downloads started, by what they fetch."""
-        self.disk["turkish_lm"] = False
-        self.captions._language = ("Turkish", "")
-        started: list = []
-        self.captions._start_download = lambda: started.append(self.captions._fetching)
-        return started
-
-    def test_an_install_from_before_the_lm_fetches_it_unasked_once(self):
-        from unittest import mock
-
-        started = self.lm_started()
-        with mock.patch(
-            "services.captions.models.download_size", side_effect=AssertionError("asked")
-        ):
-            self.captions._offer_specialist()
-            self.captions._offer_specialist()  # once while QiTV runs
-        self.assertEqual((self.card.asked, started), ([], ["turkish_lm"]))  # no question
-        download = object()
-        self.captions._download = download
-        self.disk["turkish_lm"] = True
-        self.sent.clear()
-        self.captions._on_downloaded(download)
-        self.assertEqual((self.stopped, self.loaded), ([], []))  # no restart for it ...
-        [told] = [message for message in self.sent if message[0] == "turkish_lm"]
-        lm = os.path.join("qitv-asr-tr-moonshine-mid", "lm", "lm.int8.onnx")
-        self.assertTrue(told[1].endswith(lm))  # ... read with it from the next piece
-        self.assertEqual(self.toasts, [])
-
-    def test_while_the_lm_downloads_the_captions_say_what_they_would_say(self):
-        # the review: the Subtitles note and the phones said "Downloading N%" for the 39 MB
-        started = self.lm_started()
-        before = self.captions.status_text()
-        self.captions._offer_specialist()
-        self.assertEqual(started, ["turkish_lm"])
-        self.captions._download = object()
-        self.captions._percent = 40
-        self.assertEqual(self.captions.status_text(), before)
-        self.assertNotIn("Downloading", self.captions.status_text())
-        self.assertFalse(self.captions.downloading())
-        self.captions._fetching = "turkish"  # a language's own model: said, as before
-        self.assertEqual(self.captions.status_text(), "Downloading 40%")
-        self.assertTrue(self.captions.downloading())
-
-    def test_the_lm_waits_while_another_question_shows_or_a_download_runs(self):
-        started = self.lm_started()
-        self.captions._asking = True
-        self.captions._offer_specialist()
-        self.captions._asking = False
-        self.captions._download = object()
-        self.captions._offer_specialist()
-        self.assertEqual(started, [])
-        self.captions._download = None
-        self.captions._offer_specialist()  # the next start
-        self.assertEqual(started, ["turkish_lm"])
-
-    def test_an_lm_that_does_not_download_is_only_logged_and_not_fetched_again(self):
-        started = self.lm_started()
-        self.captions._offer_specialist()
-        download = object()
-        self.captions._download = download
-        with self.assertLogs("ui.captions_controller", "WARNING"):
-            self.captions._on_download_failed(download, "Download failed: 404 Client Error")
-        self.assertEqual((self.toasts, self.stopped, self.card.asked), ([], [], []))
-        self.captions._offer_specialist()
-        self.assertEqual(started, ["turkish_lm"])  # not again while QiTV runs
 
     # ---- 2.16: our models' newest files, from the Hub --------------------------------------
     def test_the_hub_is_asked_once_while_qitv_runs_on_a_thread_of_its_own(self):
@@ -2714,51 +2624,22 @@ class StepDownTests(unittest.TestCase):
         self.assertFalse(self.captions._hub_asked)
         self.assertEqual(self.captions._offered, set())
 
-    def test_the_load_names_the_encoder_and_decoder_read(self):
+    def test_the_load_names_the_encoder_decoder_and_joiner_read(self):
         self.captions._load_model()
         spec = self.loaded[-1]
-        self.assertTrue(spec["turkish_encoder"].endswith("encoder_model_quantized.onnx"))
-        self.assertTrue(spec["turkish_decoder"].endswith("decoder_model_merged_quantized.onnx"))
+        self.assertTrue(spec["turkish_encoder"].endswith("encoder.int8.onnx"))
+        self.assertTrue(spec["turkish_decoder"].endswith("decoder.int8.onnx"))
+        self.assertTrue(spec["turkish_joiner"].endswith("joiner.int8.onnx"))
         self.disk["turkish"] = False
         self.captions._load_model()
         spec = self.loaded[-1]
-        self.assertEqual((spec["turkish_encoder"], spec["turkish_decoder"]), (None, None))
-
-    def test_the_load_names_the_lm_once_it_is_here_beside_the_model(self):
-        self.captions._load_model()
-        lm = os.path.join("qitv-asr-tr-moonshine-mid", "lm", "lm.int8.onnx")
-        self.assertTrue(self.loaded[-1]["turkish_lm"].endswith(lm))
-        self.disk["turkish_lm"] = False
-        self.captions._load_model()
-        self.assertIsNone(self.loaded[-1]["turkish_lm"])
-        self.disk.update(turkish=False, turkish_lm=True)
-        self.captions._load_model()
-        self.assertEqual((self.loaded[-1]["turkish"], self.loaded[-1]["turkish_lm"]), (None, None))
-
-    def test_a_turkish_download_whose_lm_failed_still_brings_the_model(self):
-        # its own files came, then the LM failed: the model writes Turkish, not Qwen
-        from unittest import mock
-
-        started = self.lm_started()
-        self.disk["turkish"] = False
-        self.config["ai_captions_language_models"] = True
-        with mock.patch("services.captions.models.download_size", return_value=317_000_000):
-            self.captions._offer_specialist()
-        self.assertEqual(started, ["turkish"])
-        download = object()
-        self.captions._download = download
-        self.disk["turkish"] = True
-        with self.assertLogs("ui.captions_controller", "WARNING"):
-            self.captions._on_download_failed(download, "Download failed: 404 Client Error")
-        self.assertEqual(self.toasts, [])
-        self.assertEqual(self.stopped, [True])  # the captions process again, with the model
-        self.assertTrue(self.loaded[-1]["turkish"].endswith("qitv-asr-tr-moonshine-mid"))
-        self.assertIsNone(self.loaded[-1]["turkish_lm"])
-        self.captions._offer_specialist()
-        self.assertEqual(started, ["turkish"])  # its LM not again while QiTV runs
+        self.assertEqual(
+            (spec["turkish_encoder"], spec["turkish_decoder"], spec["turkish_joiner"]),
+            (None, None, None),
+        )
 
     def test_a_turkish_download_that_failed_before_the_model_came_says_so_as_before(self):
-        self.disk.update(turkish=False, turkish_lm=False)
+        self.disk.update(turkish=False)
         self.captions._fetching = "turkish"
         download = object()
         self.captions._download = download
