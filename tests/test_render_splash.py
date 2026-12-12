@@ -10,6 +10,7 @@ and CI renders it (and checks for Tcl/Tk) before packaging."""
 import ast
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -195,19 +196,43 @@ STILL_AT = (910, 490)
 
 
 def run_in_tcl(script: str, before: str = "") -> list[tuple[str, ...]]:
-    """The calls `script` makes of Tk, run by a real Tcl over FAKE_TK. A Python with no Tcl
-    (tkinter) skips the test, but in CI, whose Python packages the app with it."""
+    """The calls `script` makes of Tk, run by a real Tcl over FAKE_TK: Python's own (tkinter),
+    else the system's tclsh (the Python of CI's tests has no tkinter). With neither, the test
+    is skipped."""
     try:
         import tkinter
     except ImportError:
-        if os.environ.get("CI"):
-            raise
-        raise unittest.SkipTest("this Python has no Tcl (tkinter)") from None
-
+        return run_in_tclsh(FAKE_TK + before + "\n" + script)
     tcl = tkinter.Tcl()
     tcl.eval(FAKE_TK + before)
     tcl.eval(script)
     return [tuple(tcl.splitlist(call)) for call in tcl.splitlist(tcl.eval("set calls"))]
+
+
+# Each call's words with a unit separator between them, the calls with a record separator.
+TELL_CALLS = """
+set told {}
+foreach call $calls { lappend told [join $call \\037] }
+puts -nonewline [join $told \\036]
+"""
+
+
+def run_in_tclsh(source: str) -> list[tuple[str, ...]]:
+    """The calls `source` makes of Tk, run by the system's tclsh."""
+    tclsh = shutil.which("tclsh")
+    if tclsh is None:
+        raise unittest.SkipTest("no Tcl here (neither tkinter nor tclsh)")
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "splash.tcl"
+        path.write_text(source + TELL_CALLS, encoding="utf-8")
+        done = subprocess.run(
+            [tclsh, str(path)], capture_output=True, text=True, timeout=60, check=False
+        )
+    if done.returncode != 0:
+        raise AssertionError(f"tclsh failed: {done.stderr.strip()}")
+    if not done.stdout:
+        return []
+    return [tuple(record.split("\x1f")) for record in done.stdout.split("\x1e")]
 
 
 def options(words: tuple[str, ...]) -> dict[str, str]:
