@@ -48,6 +48,12 @@ end, two rows at most, six seconds at most).
 - 2026-12-11: a word or two said alone ("Peki.", "Tamam.") is read without the silence after
   it, twice, and written when the readings agree (`short_lines`, with a model that gives word
   times; the measurements are at SHORT_LEADS_S).
+- 2026-12-12: an utterance going on is read again only when new sound has come, and an HLS
+  channel's comes a segment at a time. What a reading heard clear after the line it wrote is
+  the next line, written when its time comes if no reading came in between (`_grow`). Measured
+  on a drama's quarrel, 6 s segments, the picture 10 s behind: of 158 lines 15 came after
+  their words had ended, none after the change; with sound that comes all the time, none either
+  way.
 """
 
 from __future__ import annotations
@@ -610,7 +616,15 @@ class GrowingWriter:
                 if self.time_left(word.start - FIRST_WORD_S) > reading + step + MARGIN_S:
                     break
                 taken.append(word)
-            utterance.clear = []
+            # 2026-12-12: what that reading heard clear after them is the next line, written
+            # when its time comes if no reading has come since. A reading waits for new sound,
+            # and an HLS channel's comes a segment at a time: a quarrel with no pause between
+            # the words, 6 s segments, and the lines after a reading's first came once the
+            # picture had passed them (of 158 lines 15 never showed).
+            rest = utterance.clear[len(taken) :]
+            cut = line_end(rest, True) if rest else None
+            utterance.ready = rest[: len(rest) if cut is None else cut + 1]
+            utterance.clear = rest
             utterance.written += taken
             utterance.heard = utterance.heard[len(taken) :]
             self._pending += taken

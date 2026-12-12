@@ -13,7 +13,7 @@ from services.captions.growing import (
     words_of,
 )
 from services.captions.pieces import RATE, WINDOW
-from services.captions.streaming import TRANSLATE_LEAD_S
+from services.captions.streaming import TRANSLATE_LEAD_S, Word
 
 STEP = 0.1  # the test's blocks of sound
 
@@ -67,23 +67,47 @@ class Script:
             out[-1] += "."
         return " ".join(out)
 
+    def decode_words(self, samples: array, offset: float) -> list[Word]:
+        """The same reading with each word's own times, as a model that gives them does."""
+        first, last = float(samples[0]), float(samples[-1]) + 1.0 / RATE
+        said = [w for w in self.words if first <= w[1] < last]
+        return [
+            Word(text, i, i, start, min(end, last))
+            for i, (text, (_, start, end)) in enumerate(zip(self.decode(samples).split(), said))
+        ]
+
 
 class Run:
     """A writer fed the script's sound in real time, the picture `lead` seconds behind it (or
     waiting where it is, `held`)."""
 
-    def __init__(self, script: Script, lead: float, held: bool = False, late: float = 0.4):
+    def __init__(
+        self,
+        script: Script,
+        lead: float,
+        held: bool = False,
+        late: float = 0.4,
+        timed: bool = False,
+    ):
         self.script = script
         self.lead = lead
         self.held = held
         self.viewer = [0.0]
         self.late = late  # the detector says speech this long after the voice starts
+        # `timed`: a model that gives each word's time, set up as the worker sets up the
+        # Turkish Parakeet's writer (services.captions.worker._Run._maybe_stream)
+        how: dict[str, Any] = (
+            {"decode_words": script.decode_words, "min_speech_share": 0.05, "margin_s": 2.5}
+            if timed
+            else {}
+        )
         self.writer = GrowingWriter(
             script.decode,
             lambda window: script.voiced(float(window[0]) - self.late),
             lambda window: script.voiced(float(window[0])),
             self.viewer,
             clock=lambda: script.clock[0],
+            **how,
         )
         self.lines: list[tuple[str, float, float, float]] = []  # text, start, end, when out
         self.t = 0.0
@@ -99,6 +123,26 @@ class Run:
             for text, start, end in self.writer.feed(self.t, samples):
                 self.lines.append((text, start, end, clock[0]))
             self.t += STEP
+        return self
+
+    def play_segments(self, until: float, segment: float) -> "Run":
+        """The sound comes a segment at a time, each once it is whole (an HLS channel's), the
+        picture `lead` behind the moment: a word has from `lead - segment` to `lead` seconds
+        before the picture gets to it. Between two segments the writer looks at the picture
+        with no new sound, as the worker's thread does."""
+        clock = self.script.clock
+        n = round(STEP * RATE)
+        now = 0.0
+        while now < until - 1e-9:
+            now += STEP
+            clock[0] = max(clock[0], now)
+            self.viewer[0] = max(0.0, clock[0] - self.lead)
+            whole = int(now / segment + 1e-9) * segment  # the segments that have ended
+            while self.t < whole - 1e-9:
+                self.writer.push(self.t, array("f", (self.t + i / RATE for i in range(n))))
+                self.t += STEP
+            for text, start, end in self.writer.work():
+                self.lines.append((text, start, end, clock[0]))
         return self
 
     def end(self) -> "Run":
@@ -307,6 +351,24 @@ class GrowingWriterTest(unittest.TestCase):
             run = Run(script, lead=lead).play(30.0).end()
             self.assertEqual(run.words(), words, lead)
             self.assertTrue(run.on_time(), lead)
+
+    def test_sound_that_comes_a_segment_at_a_time_gets_each_line_out_in_time(self) -> None:
+        # 2026-12-12, a drama's quarrel on an HLS channel (6 s segments, no pause between the
+        # words): a reading's first line went out and the rest of what it had heard waited for
+        # the next reading, which waits for new sound, which came a segment later, after the
+        # picture had passed those words. Of 158 lines 15 came after they were said.
+        words = LEXICON[:60]
+        for timed in (False, True):
+            for lead, segment in ((10.0, 6.0), (8.0, 6.0), (10.0, 2.0), (10.0, 4.0)):
+                script = Script(sentence(" ".join(words), 1.0, gap=0.0), cost=0.05)
+                run = Run(script, lead=lead, timed=timed).play_segments(42.0, segment).end()
+                self.assertEqual(run.words(), words, (timed, lead, segment))
+                late = [
+                    (text, start, out - lead)
+                    for text, start, _, out in run.lines
+                    if out > start + lead
+                ]
+                self.assertEqual(late, [], (timed, lead, segment))
 
     def test_words_whose_times_were_guessed_wrong_are_still_written_once(self) -> None:
         # The words' times are spread by their letters: here they are spoken at uneven speeds,
