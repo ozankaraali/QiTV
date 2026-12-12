@@ -53,7 +53,7 @@ import time
 from typing import Any, Optional, Sequence
 import urllib.request
 
-from services.captions import guards, numbers_tr, text_language
+from services.captions import guards, known_words, numbers_tr, text_language
 from services.captions.growing import LITTLE_SPEECH, NOTHING_WRITTEN, PASSED, GrowingWriter
 from services.captions.languages import COHERE, EUROPEAN, QWEN_LANGUAGES, iso_code
 from services.captions.mt_languages import needs_context, source_for, words_in
@@ -240,8 +240,13 @@ class _Model:
                         if spec.get(f"turkish_{part}")
                     }
                 )
+                # 2026-12-12: with the Turkish word list, a word nobody has is read again
                 self.beam = self.turkish = ParakeetReader(
-                    sherpa_onnx, turkish_folder, threads=min(2, threads), files=files
+                    sherpa_onnx,
+                    turkish_folder,
+                    threads=min(2, threads),
+                    files=files,
+                    known=known_words.load(),
                 )
                 self.moonshine = True
             except Exception as error:
@@ -344,6 +349,14 @@ class _Model:
     def guarded(self) -> int:
         """Readings of the Turkish model the guards dropped whole so far."""
         return int(getattr(self.beam, "guarded", 0))
+
+    def again(self) -> int:
+        """Second readings the Turkish model made so far (a doubtful word's sound again)."""
+        return int(getattr(self.beam, "again", 0))
+
+    def replaced(self) -> int:
+        """Doubtful words a second reading replaced so far."""
+        return int(getattr(self.beam, "replaced", 0))
 
     def writer(self, language: str) -> Optional[str]:
         """The specialist that writes `language` (_COHERE, _EUROPEAN), None for Qwen's."""
@@ -518,7 +531,9 @@ class _Run:
         # the process's: what they counted before this run is not its own
         self.tally: Counter = Counter()
         self._tallied = time.monotonic()
-        self._before = {name: self._of_model(name) for name in ("forgot", "guarded")}
+        self._before = {
+            name: self._of_model(name) for name in ("forgot", "guarded", "again", "replaced")
+        }
         from services.captions.decoder import AudioDecoder
 
         self.decoder = AudioDecoder(self._on_block, audio_track=audio_track)
@@ -592,7 +607,8 @@ class _Run:
 
     # ---- what became of the sound (2026-12-11) ----------------------------------------
     def _of_model(self, name: str) -> int:
-        """A count the model keeps (`forgot`, `guarded`), 0 when it keeps none."""
+        """A count the model keeps (`forgot`, `guarded`, `again`, `replaced`), 0 when it keeps
+        none."""
         counted = getattr(getattr(self, "model", None), name, None)
         return int(counted()) if callable(counted) else 0
 
@@ -615,7 +631,8 @@ class _Run:
 
     def _tally(self) -> None:
         """The run's sound so far in one line of the log: the lines written (and of them late),
-        the utterances that gave none and why, the readings the guards dropped, and what the
+        the utterances that gave none and why, the readings the guards dropped, the second
+        readings of doubtful words and how many they replaced (2026-12-12), and what the
         voice detector did (how often it started over; the voices it never took for speech that
         nothing read: too short for it, or heard now and then). Music
         and noise the detector took for speech are among the "nothing written". A line said
@@ -637,6 +654,10 @@ class _Run:
         guarded = self._of_model("guarded") - self._before["guarded"]
         if guarded > 0:
             text += f"; the guards dropped {_counted(guarded, 'reading')}"
+        again = self._of_model("again") - self._before.get("again", 0)
+        if again > 0:
+            replaced = self._of_model("replaced") - self._before.get("replaced", 0)
+            text += f"; {_counted(again, 'second reading')}, {_counted(replaced, 'word')} replaced"
         forgot = self._of_model("forgot") - self._before["forgot"]
         writer = getattr(self, "writer", None)
         brief = self.cutter.brief + (writer.cutter.brief if writer is not None else 0)

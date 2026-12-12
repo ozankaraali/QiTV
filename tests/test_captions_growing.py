@@ -752,10 +752,11 @@ class ModelLoadTest(unittest.TestCase):
     class _Parakeet:
         """Fake ParakeetReader capturing folder and Hub file overrides."""
 
-        def __init__(self, sherpa_onnx, folder, threads=2, files=None):
+        def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
             self.folder = folder
             self.threads = threads
             self.files = files or {}
+            self.known = known
 
         def warm(self):
             pass
@@ -779,17 +780,31 @@ class ModelLoadTest(unittest.TestCase):
         model = self.load(self._Parakeet, [])  # no overrides: the folder's own
         self.assertEqual(model.beam.files, {})
 
+    def test_the_turkish_model_gets_the_word_list_of_its_second_reading(self) -> None:
+        # 2026-12-12 (services.captions.known_words): the list QiTV ships; none when switched off
+        import os
+        from unittest import mock
+
+        from services.captions import known_words
+
+        model = self.load(self._Parakeet, [])
+        self.assertIsInstance(model.beam.known, known_words.KnownWords)
+        self.assertTrue(model.beam.known.doubtful("ağrızası"))
+        with mock.patch.dict(os.environ, {known_words.SWITCH: "off"}):
+            model = self.load(self._Parakeet, [])
+        self.assertIsNone(model.beam.known)
+
     def test_a_turkish_model_that_does_not_load_leaves_turkish_to_qwen(self) -> None:
         # the final review: it made the whole process fail ("Couldn't start AI captions"), in
         # every language, for good
         from services.captions import worker
 
         class Fails:
-            def __init__(self, sherpa_onnx, folder, threads=2, files=None):
+            def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
                 raise OSError("model.onnx is damaged")
 
         class WarmFails:
-            def __init__(self, sherpa_onnx, folder, threads=2, files=None):
+            def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
                 pass
 
             def warm(self):
@@ -815,7 +830,7 @@ class ModelLoadTest(unittest.TestCase):
         loaded: list = []
 
         class Reader(self._Parakeet):
-            def __init__(self, sherpa_onnx, folder, threads=2, files=None):
+            def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
                 super().__init__(sherpa_onnx, folder, threads=threads, files=files)
                 loaded.append(("parakeet", folder.name))
 

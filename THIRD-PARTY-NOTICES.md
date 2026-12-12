@@ -177,6 +177,19 @@ publishers' own servers, and checks against pinned SHA-256 sums:
 The sound is decoded by QiTV's own libVLC (above); nothing you hear, nothing the model writes
 and no translation of it leaves your computer.
 
+One small file of the captions does come with QiTV, since 2.17.5: a Turkish word list
+(`tr_words.bloom`, 3.9 MB), by which the Turkish speech model reads a word again that it wrote
+and nobody uses. The file holds no text: it only answers, for a word form, whether that form
+comes twice or more (2,615,217 forms do), and whether ten times or more (947,780), in the
+Turkish text of **OpenSubtitles v2024**, a collection of movie and TV subtitles from
+<http://www.opensubtitles.org/> prepared by the OPUS project
+(<https://opus.nlpl.eu/legacy/OpenSubtitles.php>). P. Lison and J. Tiedemann, 2016,
+*OpenSubtitles2016: Extracting Large Parallel Corpora from Movie and TV Subtitles*, in
+Proceedings of the 10th International Conference on Language Resources and Evaluation (LREC
+2016); J. Tiedemann and H. Luo, 2026, *OpenSubtitles2024: A Massively Parallel Dataset of Movie
+Subtitles for MT Development and Evaluation*, in Proceedings of LREC 2026.
+`scripts/build_tr_words.py` builds the file.
+
 ## Online services and media servers
 
 - **OpenSubtitles.com** finds and serves the subtitles of the Subtitles panel's "Search

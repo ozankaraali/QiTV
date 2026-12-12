@@ -89,6 +89,9 @@ a = Analysis(
         ('i18n/*.json', 'i18n'),
         # The phone remote's page (services/remote/hub.py serves it on the home network).
         ('services/remote/web', 'remote_web'),
+        # 2.17.5: the Turkish word list of the captions' second reading
+        # (services/captions/known_words.py).
+        ('services/captions/data/tr_words.bloom', 'captions_data'),
         ('licenses', 'licenses'),
     ],
     hiddenimports=[
