@@ -29,6 +29,11 @@ _NET_WM_STATE_ADD = 1
 _SOURCE_APPLICATION = 1
 _ROOT_EVENT_MASK = (1 << 20) | (1 << 19)  # SubstructureRedirectMask | SubstructureNotifyMask
 _XA_ATOM = 4  # the predefined atom ATOM: the type of a list of atoms
+# _NET_MOVERESIZE_WINDOW's first value: the gravity (static: the place is the window's own),
+# which of x, y, width and height are given (bits 8 to 11: all), and who asks (bit 12).
+_STATIC_GRAVITY = 10
+_MOVERESIZE_ALL = 0xF << 8
+_MOVERESIZE_FROM_APPLICATION = 1 << 12
 _LIST_STATES = (
     b"_NET_WM_STATE_SKIP_TASKBAR",
     b"_NET_WM_STATE_SKIP_PAGER",
@@ -223,6 +228,54 @@ def skip_window_lists(widget: QWidget) -> bool:
         return True
     except Exception as e:
         logger.debug("X11 window list states failed: %s", type(e).__name__)
+        return False
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def move_resize(widget: QWidget, x: int, y: int, width: int, height: int) -> bool:
+    """Ask the window manager to put `widget`'s X11 window at (`x`, `y`), `width` by `height`
+    (the X server's pixels, the place of the window itself), with `_NET_MOVERESIZE_WINDOW`.
+
+    For the overlay window a window manager manages (ui/overlay_host.py): KWin answers a
+    splash window's own request (ConfigureWindow, which is what Qt's setGeometry sends) with
+    the place the window has, and moves it for this message, past a screen's edge too.
+
+    True if the message was sent: the window is where it was until the window manager has
+    moved it.
+    """
+    if not is_xcb():
+        return False
+    win_id = int(widget.winId())
+    if win_id <= 0:
+        return False
+    x11 = _load_x11()
+    if x11 is None:
+        return False
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return False
+    try:
+        atom = x11.XInternAtom(dpy, b"_NET_MOVERESIZE_WINDOW", 0)
+        if not atom:
+            return False
+        ev = _XEvent()
+        ev.xclient.type = _CLIENT_MESSAGE
+        ev.xclient.send_event = 1
+        ev.xclient.display = dpy
+        ev.xclient.window = win_id
+        ev.xclient.message_type = atom
+        ev.xclient.format = 32
+        ev.xclient.data.l[0] = _STATIC_GRAVITY | _MOVERESIZE_ALL | _MOVERESIZE_FROM_APPLICATION
+        ev.xclient.data.l[1] = x
+        ev.xclient.data.l[2] = y
+        ev.xclient.data.l[3] = width
+        ev.xclient.data.l[4] = height
+        x11.XSendEvent(dpy, x11.XDefaultRootWindow(dpy), 0, _ROOT_EVENT_MASK, ctypes.byref(ev))
+        x11.XSync(dpy, 0)
+        return True
+    except Exception as e:
+        logger.debug("X11 move and resize failed: %s", type(e).__name__)
         return False
     finally:
         x11.XCloseDisplay(dpy)

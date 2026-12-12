@@ -3535,6 +3535,69 @@ class X11InPlaceHintsTests(unittest.TestCase):
         fake_x11.XSync.assert_called_once_with(0x1234, 0)
         fake_x11.XCloseDisplay.assert_called_once_with(0x1234)
 
+    def test_move_resize_asks_the_window_manager_with_the_message_meant_for_it(self):
+        # The overlay window in a KDE Wayland session (ui/overlay_host.py): KWin leaves a
+        # splash window where it is when the window itself asks (ConfigureWindow, Qt's
+        # setGeometry), and moves it for _NET_MOVERESIZE_WINDOW, wherever it is asked to.
+        from ui import x11_window
+
+        sent = []
+        fake_x11 = mock.MagicMock()
+        fake_x11.XOpenDisplay.return_value = 0x1234
+        fake_x11.XDefaultRootWindow.return_value = 0x99
+        fake_x11.XInternAtom.side_effect = lambda _dpy, name, _only: {
+            b"_NET_MOVERESIZE_WINDOW": 301
+        }[name]
+
+        def send(dpy, to, propagate, mask, event):
+            message = event._obj.xclient
+            sent.append(
+                (
+                    (dpy, to, propagate, mask),
+                    (message.type, message.window, message.message_type, message.format),
+                    list(message.data.l),
+                )
+            )
+
+        fake_x11.XSendEvent.side_effect = send
+        widget = mock.Mock()
+        widget.winId.return_value = 0x4400020
+
+        with (
+            mock.patch.object(x11_window, "is_xcb", return_value=True),
+            mock.patch.object(x11_window, "_load_x11", return_value=fake_x11),
+        ):
+            self.assertTrue(x11_window.move_resize(widget, 300, -22, 900, 578))
+        # to the root window, for the window manager; a client message (33) about the window;
+        # StaticGravity (10) with x, y, width and height given (bits 8 to 11), from an
+        # application (bit 12)
+        self.assertEqual(
+            sent,
+            [
+                (
+                    (0x1234, 0x99, 0, (1 << 20) | (1 << 19)),
+                    (33, 0x4400020, 301, 32),
+                    [10 | 0xF00 | 0x1000, 300, -22, 900, 578],
+                )
+            ],
+        )
+        fake_x11.XSync.assert_called_once_with(0x1234, 0)
+        fake_x11.XCloseDisplay.assert_called_once_with(0x1234)
+
+    def test_move_resize_does_nothing_off_xcb_or_without_a_window(self):
+        from ui import x11_window
+
+        fake_x11 = mock.MagicMock()
+        widget = mock.Mock()
+        widget.winId.return_value = 0x4400020
+        with mock.patch.object(x11_window, "_load_x11", return_value=fake_x11):
+            with mock.patch.object(x11_window, "is_xcb", return_value=False):
+                self.assertFalse(x11_window.move_resize(widget, 0, 0, 10, 10))
+            widget.winId.return_value = 0
+            with mock.patch.object(x11_window, "is_xcb", return_value=True):
+                self.assertFalse(x11_window.move_resize(widget, 0, 0, 10, 10))
+        fake_x11.XOpenDisplay.assert_not_called()
+
     def test_skip_window_lists_leaves_a_window_on_screen_and_other_platforms_alone(self):
         # Once it is on screen its states are the window manager's to change.
         from ui import x11_window

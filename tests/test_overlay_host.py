@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QContextMenuEvent, QHelpEvent, QRegion, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
@@ -454,6 +454,14 @@ class ManagedHostCase(HostCase):
         )
         skip.start()
         self.addCleanup(skip.stop)
+        # The window manager, asked for a place (x11_window.move_resize): it moves the host
+        # there in its own time, as KWin does, unless the test has it not answer.
+        self.asked = []
+        self.obeys = True
+        self.can_ask = True
+        move = mock.patch("ui.overlay_host.x11_window.move_resize", side_effect=self.move_resize)
+        move.start()
+        self.addCleanup(move.stop)
         with (
             mock.patch("ui.overlay_host._x11_managed_platform", return_value=True),
             mock.patch("ui.overlay_host._x11_bypass_platform", return_value=True),
@@ -464,10 +472,27 @@ class ManagedHostCase(HostCase):
         self.managed.add_overlay(self.card)
         self.card.setGeometry(0, 0, 200, 100)
 
+    def move_resize(self, widget, x, y, width, height):
+        if not self.can_ask:
+            return False
+        self.asked.append((x, y, width, height))
+        if self.obeys:
+            QTimer.singleShot(
+                0, lambda: isValid(widget) and widget.setGeometry(x, y, width, height)
+            )
+        return True
+
     def follow(self):
-        """The host has seen the window that was on screen before it was made."""
+        """The host has seen the window that was on screen before it was made, and the window
+        manager has placed it as it shows it and moved it back over the video when asked."""
         self.managed.overlay_changed()
         pause(20)
+        self.placed()
+
+    def placed(self):
+        expected = surface_rect(self.surface)
+        self.managed.setGeometry(expected.translated(0, -14))  # centred on the player's frame
+        self.assertTrue(wait_until(lambda: self.managed.geometry() == expected))
 
     def press(self):
         QTest.mouseClick(
@@ -506,7 +531,7 @@ class ManagedHostTests(ManagedHostCase):
 
     def test_what_the_last_overlay_painted_is_cleared_before_only_the_pixel_shows(self):
         self.card.show()
-        pause(20)
+        self.follow()
         calls = []
         real_repaint = self.managed.repaint
 
@@ -523,7 +548,7 @@ class ManagedHostTests(ManagedHostCase):
 
     def test_it_stays_while_another_window_is_the_active_one_or_a_menu_is_open(self):
         self.card.show()
-        pause(20)
+        self.follow()
         with mock.patch.object(self.window, "isActiveWindow", return_value=False):
             self.managed.eventFilter(self.window, QEvent(QEvent.Type.WindowDeactivate))
             self.assertTrue(self.managed.isVisible())
@@ -600,7 +625,7 @@ class ManagedHostTests(ManagedHostCase):
     def test_a_press_on_it_while_another_window_is_active_activates_the_player(self):
         # The window manager gives a click on a window that takes no focus to nobody.
         self.card.show()
-        pause(20)
+        self.follow()
         with (
             mock.patch.object(self.window, "isActiveWindow", return_value=False),
             mock.patch.object(self.window, "activateWindow") as activate,
@@ -630,7 +655,7 @@ class ManagedHostTests(ManagedHostCase):
     def test_a_window_state_change_moves_it_once_when_the_events_are_through(self):
         # Going fullscreen: the state, then the menu bar and the window manager's resizes.
         self.card.show()
-        pause(20)
+        self.follow()
         syncs = []
         real_sync = self.managed.sync_geometry
         with mock.patch.object(
@@ -648,6 +673,112 @@ class ManagedHostTests(ManagedHostCase):
         expected = surface_rect(self.surface)
         self.managed.setGeometry(expected.translated(0, -14))  # centred on the player's frame
         self.assertTrue(wait_until(lambda: self.managed.geometry() == expected))
+
+    def test_on_screen_its_place_is_asked_of_the_window_manager_and_not_set_by_qt(self):
+        # 2.17.1, the owner: "ui is detached and flickers". KWin answers a splash window's own
+        # request for a place (Qt's setGeometry) with the place it has, which Qt takes for a
+        # new one: the host stayed where KWin had put it, its overlays laid out for the
+        # video's size and then for its own, at every change. KWin does move it for the
+        # message meant for window managers (x11_window.move_resize).
+        self.follow()
+        self.obeys = False
+        del self.asked[:]
+        before = self.managed.geometry()
+        with mock.patch.object(self.managed, "setGeometry") as set_geometry:
+            self.window.setGeometry(160, 140, 900, 500)
+            pause(30)
+        expected = surface_rect(self.surface)
+        self.assertNotEqual(expected, before)
+        self.assertTrue(self.asked)
+        self.assertEqual(
+            self.asked[-1], (expected.x(), expected.y(), expected.width(), expected.height())
+        )
+        set_geometry.assert_not_called()
+        self.assertEqual(self.managed.geometry(), before)  # until the window manager moves it
+
+    def test_once_the_window_manager_has_moved_it_all_it_shows_is_painted_at_its_new_size(self):
+        self.card.show()
+        self.follow()
+        self.obeys = False
+        self.window.setGeometry(160, 140, 900, 500)
+        pause(30)
+        expected = surface_rect(self.surface)
+        painted = []
+        with mock.patch.object(
+            self.managed, "repaint", side_effect=lambda *args: painted.append(args)
+        ):
+            self.managed.setGeometry(expected)  # the window manager's answer
+        self.assertEqual(self.managed.geometry(), expected)
+        self.assertIn((QRegion(0, 0, 200, 100),), painted)
+
+    def test_not_on_screen_its_place_is_set_at_once(self):
+        # An overlay lays itself out against the host as it opens, before the host shows; and
+        # a window not on screen yet is not the window manager's.
+        self.follow()
+        self.window.hide()
+        pause(30)
+        del self.asked[:]
+        self.window.resize(900, 500)
+        seen = []
+        real_show = self.managed.show
+
+        def show():
+            seen.append((self.managed.size(), list(self.asked)))
+            real_show()
+
+        with mock.patch.object(self.managed, "show", side_effect=show):
+            self.window.show()
+            self.assertTrue(wait_until(self.managed.isVisible))
+        self.assertEqual(seen, [(self.surface.size(), [])])
+        self.assertEqual(self.surface.size(), QSize(900, 500))
+
+    def test_a_window_manager_that_cannot_be_asked_gets_qts_own_request(self):
+        self.follow()
+        self.can_ask = False
+        self.window.setGeometry(160, 140, 900, 500)
+        pause(30)
+        self.assertEqual(self.managed.geometry(), surface_rect(self.surface))
+
+    def test_as_it_shows_only_the_clear_pixel_shows_until_it_is_over_the_video(self):
+        # KWin places it as it shows it (in the middle of the screen at first, then centred on
+        # the player's frame): the overlays would show there for a moment.
+        self.card.show()
+        self.follow()
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 200, 100))
+        self.window.hide()
+        pause(30)
+        self.window.show()
+        self.assertTrue(wait_until(self.managed.isVisible))
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 1, 1))
+        expected = surface_rect(self.surface)
+        self.obeys = False
+        self.managed.setGeometry(expected.translated(0, -14))  # where KWin puts it
+        pause(20)
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 1, 1))
+        self.assertEqual(self.asked[-1][:2], (expected.x(), expected.y()))
+        self.managed.setGeometry(expected)  # moved back
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 200, 100))
+
+    def test_a_window_manager_that_leaves_it_where_it_showed_delays_the_overlays_briefly(self):
+        self.card.show()
+        self.managed.overlay_changed()
+        pause(20)
+        self.assertTrue(self.managed.isVisible())
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 1, 1))
+        self.assertTrue(
+            wait_until(
+                lambda: self.managed.mask() == QRegion(0, 0, 200, 100), SETTLE_CHECK_MS + 500
+            )
+        )
+
+    def test_the_x_servers_pixels_for_a_place_on_a_scaled_screen(self):
+        # Qt scales what is on a screen from the screen's corner, which is the same for both.
+        pixels = overlay_host._x11_pixels
+        self.assertEqual(pixels(QRect(300, 222, 900, 578), QPoint(0, 0), 1.0), (300, 222, 900, 578))
+        self.assertEqual(pixels(QRect(150, 111, 450, 289), QPoint(0, 0), 2.0), (300, 222, 900, 578))
+        self.assertEqual(
+            pixels(QRect(3840 + 100, 50, 201, 101), QPoint(3840, 0), 1.5), (3990, 75, 302, 152)
+        )
 
     def test_the_startup_fade_takes_it_along(self):
         self.assertIn(self.managed, splash_helper.glued_layers(self.window))

@@ -1,6 +1,7 @@
 """Translucent window glued over the video surface; parent of every overlay (spec §5.7)."""
 
 import logging
+import math
 import os
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
@@ -31,6 +32,22 @@ OVERLAY_WINDOW_ENV = "QITV_OVERLAY_WINDOW"
 _IDLE_MASK = QRect(0, 0, 1, 1)  # a managed host with nothing to show: a mask is never empty
 
 
+def _x11_pixels(rect: QRect, origin: QPoint, ratio: float) -> tuple[int, int, int, int]:
+    """`rect`, in Qt's coordinates on a screen whose corner is `origin`, in the X server's
+    pixels: Qt scales what is on a screen by `ratio` from that corner, which is the same in
+    both, and rounds a half up."""
+
+    def scaled(length: int) -> int:
+        return math.floor(length * ratio + 0.5)
+
+    return (
+        origin.x() + scaled(rect.x() - origin.x()),
+        origin.y() + scaled(rect.y() - origin.y()),
+        scaled(rect.width()),
+        scaled(rect.height()),
+    )
+
+
 def _embedded_platform() -> bool:
     """Wayland does not let top-level Tool windows position themselves over the player, and
     libVLC cannot embed a native video window over Qt widgets there anyway: host overlays as
@@ -59,9 +76,12 @@ def _x11_managed_platform() -> bool:
     app is active.
 
     It is a splash by type: the managed type KWin neither clamps into the work area (why
-    2.16.6 left the Tool window) nor resizes, animates or lists in its switcher. It is
-    transient for the group, not for the player's window: the task bar activates a window's
-    child in its place, and a child that takes no focus is not activated at all.
+    2.16.6 left the Tool window) nor resizes, animates or lists in its switcher. KWin places
+    a splash itself as it shows it and leaves it there whatever the window asks: its place
+    is asked of the window manager as such (OverlayHost._place), and nothing of it shows
+    until it is over the video. It is transient for the group, not for the player's window:
+    the task bar activates a window's child in its place, and a child that takes no focus is
+    not activated at all.
 
     QITV_OVERLAY_WINDOW=managed or =bypass chooses, on any X11 desktop."""
     if QGuiApplication.platformName() != "xcb":
@@ -122,6 +142,8 @@ class OverlayHost(QWidget):
         self._in_dock = False
         self._platform: QWindow | None = None  # the window's QWindow: it gets the report
         self._handle: QWindow | None = None  # managed: its own QWindow, for the presses on it
+        # Managed: False from a show until the window manager has it over the video (_arrived)
+        self._placed = True
         self._report_wait = QTimer(self)
         self._report_wait.setSingleShot(True)
         self._report_wait.setInterval(RESTORE_REPORT_MS)
@@ -306,15 +328,37 @@ class OverlayHost(QWidget):
             ):
                 host_handle.setScreen(win_handle.screen())
         resized = rect.size() != self.size()
+        asked = False
         if rect != self.geometry():
             self._syncing = True
             try:
-                self.setGeometry(rect)
+                asked = self._place(rect)
             finally:
                 self._syncing = False
         if self.geometry() == rect:
             self._drift_target = None
-        self._update_mask(repaint=resized)
+        self._update_mask(repaint=resized and not asked)  # asked: painted once it is there
+
+    def _place(self, rect: QRect) -> bool:
+        """Put the host at `rect`. True if the window manager was asked to: the host is there
+        once that has moved it (resizeEvent, moveEvent).
+
+        Managed and on screen, its place is asked of the window manager as such
+        (x11_window.move_resize). KWin answers the request Qt's setGeometry sends for a
+        splash window with the place the window has, and Qt takes that answer for a new
+        place: 2.17.1's host stayed where KWin had put it as it showed it, its overlays laid
+        out for the video's size, then for its own, at every change (the owner: "ui is
+        detached and flickers")."""
+        if self._managed and self.isVisible():
+            handle = self._window.windowHandle()
+            screen = handle.screen() if handle is not None else None
+            if screen is None:
+                screen = self.screen()
+            pixels = _x11_pixels(rect, screen.geometry().topLeft(), screen.devicePixelRatio())
+            if x11_window.move_resize(self, *pixels):
+                return True
+        self.setGeometry(rect)
+        return False
 
     def _shown_region(self) -> QRegion:
         """What the visible overlays cover, less the hole wherever no overlay claims it."""
@@ -339,7 +383,7 @@ class OverlayHost(QWidget):
         return region
 
     def _update_mask(self, repaint: bool = False) -> None:
-        region = self._shown_region()
+        region = self._shown_region() if self._placed else QRegion()  # see _show_over_video
         # Qt repaints nothing when a window's mask changes (only a child widget's): what an
         # overlay that hid painted would stay in the window's buffers outside the mask, and
         # show again wherever the mask grows next (2.9: the download question came back over
@@ -421,6 +465,13 @@ class OverlayHost(QWidget):
             target = self._surface_rect()
             if self._drift_target is None or target != self._drift_target:
                 self.sync_geometry()
+            self._arrived()  # a window manager that left it where it showed, or never answers
+
+    def _arrived(self) -> None:
+        """Managed: the host is over the video, and shows its overlays from now on."""
+        if not self._placed:
+            self._placed = True
+            self._update_mask(repaint=True)
 
     def _unlist(self) -> None:
         """Managed, before each show: the host is no child of the player's window to the
@@ -481,6 +532,11 @@ class OverlayHost(QWidget):
         """Show the host, hidden until now, where sync_geometry has put it."""
         if self._managed:
             self._unlist()
+            # KWin places it as it shows it (in the middle of the screen, or of the player's
+            # frame), and the overlays would show there for a moment: only the clear pixel
+            # shows until the host is over the video (_arrived).
+            self._placed = False
+            self._update_mask()
         self.show()
         if self._embedded:
             self.raise_()
@@ -622,6 +678,8 @@ class OverlayHost(QWidget):
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._check_drift()
+        if self._managed and not self._syncing:
+            self._update_mask(repaint=True)  # the window manager's doing (_place): all of it
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
@@ -639,6 +697,7 @@ class OverlayHost(QWidget):
         target = self._surface_rect()
         if self.geometry() == target:
             self._drift_target = None
+            self._arrived()
             return
         if target == self._drift_target:
             return  # already tried to restore this exact rect (e.g. WM clamped it)
