@@ -117,7 +117,21 @@ pyz = PYZ(a.pure)
 # same tile and glyph in the same place (ui/splash_helper.py centres as Tk's script does here,
 # on the primary screen; Tk's default centres on X11's whole virtual screen), filling as its
 # light comes in.
-splash = Splash(
+class RoundedSplash(Splash):
+    """PyInstaller's splash with the tile's corners left out. Tk on X11 has no transparency,
+    so build/splash.tcl (scripts/render_splash.py writes it beside the image) ends the script
+    the bootloader runs: it shows the still through a few windows that together are the tile's
+    rounded shape."""
+
+    def generate_script(self):
+        rounding = Path('build/splash.tcl').read_text(encoding='utf-8')
+        script = super().generate_script() + '\n' + rounding
+        # As PyInstaller does: the file it keeps is the script that runs.
+        Path(self.script_name).write_text(script, encoding='utf-8')
+        return script
+
+
+splash = RoundedSplash(
     'build/splash.png',
     binaries=a.binaries,
     datas=a.datas,

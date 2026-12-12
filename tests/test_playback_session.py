@@ -1363,6 +1363,11 @@ def _on(system):
     return mock.patch("services.playback.platform.system", return_value=system)
 
 
+def _qt_on(name):
+    """Qt's platform, as the app's code reads it."""
+    return mock.patch("services.playback.QGuiApplication.platformName", return_value=name)
+
+
 class _CastPlayer(_FakePlayer):
     def set_renderer(self, renderer):
         self._call("set_renderer", renderer)
@@ -1665,6 +1670,38 @@ class DefaultArgsTests(unittest.TestCase):
         for asked in ("0", ""):  # only a 1 mutes: an app run without it plays as ever
             with mock.patch.dict(os.environ, {VLC_LOG_ENV: "", MUTE_ENV: asked}), _on("Linux"):
                 self.assertFalse([arg for arg in default_args() if arg.startswith("--aout")])
+
+    def test_with_no_window_from_qitv_libvlc_opens_no_terminal_or_framebuffer_output(self):
+        # Qt on Wayland (no X display: main.py takes X whenever there is one) has no window
+        # for libVLC, which then chooses an output itself. VLC 3's Wayland windows fail on
+        # today's compositors and its X ones without a display, and next in its own order
+        # are the framebuffer and the terminal: libcaca's start-up ended the whole app at the
+        # first picture ("Error opening terminal: unknown.", seen with KWin 6.7 and no X).
+        app = QApplication.instance() or QApplication([])  # the app's own: a GUI application
+        self.assertIsNotNone(app)
+        env = {VLC_LOG_ENV: "", MUTE_ENV: ""}
+        with mock.patch.dict(os.environ, env), _on("Linux"), _qt_on("wayland"):
+            outputs = [arg for arg in default_args() if arg.startswith("--vout")]
+        self.assertEqual(len(outputs), 1, outputs)
+        names = outputs[0].removeprefix("--vout=").split(",")
+        # A window of its own where one opens (X through XWayland when Qt could not use it).
+        for name in ("gl", "xcb_xv", "wl_shm", "xcb_x11"):
+            self.assertIn(name, names)
+        self.assertFalse({"caca", "aa", "aalib", "fb", "any"} & set(names), names)
+        self.assertEqual(names[-1], "dummy")  # and none after them: no picture, the app runs
+
+    def test_with_a_window_from_qitv_libvlcs_choice_of_output_is_its_own(self):
+        cases = (
+            ("Linux", "xcb"),
+            ("Linux", "offscreen"),  # the tests and the smoke: as ever
+            ("Darwin", "cocoa"),
+            ("Windows", "windows"),
+        )
+        for system, qt in cases:
+            env = {VLC_LOG_ENV: "", MUTE_ENV: ""}
+            with mock.patch.dict(os.environ, env), _on(system), _qt_on(qt):
+                outputs = [arg for arg in default_args() if arg.startswith("--vout")]
+            self.assertEqual(outputs, [], (system, qt))
 
     def test_no_player_inherits_the_last_level_another_one_set(self):
         # VLC 3's volume-save keeps the last level set on any audio output in the

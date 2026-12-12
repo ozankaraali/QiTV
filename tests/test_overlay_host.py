@@ -7,7 +7,13 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, QSize, Qt, QTimer
-from PySide6.QtGui import QContextMenuEvent, QHelpEvent, QRegion, QWheelEvent
+from PySide6.QtGui import (
+    QContextMenuEvent,
+    QHelpEvent,
+    QRegion,
+    QWheelEvent,
+    QWindowStateChangeEvent,
+)
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,10 +24,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 from shiboken6 import isValid
-from timer_fixtures import elapse, pause, wait_until
+from timer_fixtures import elapse, pause, timeline, wait_until
 
 from ui import overlay_host, splash_helper
-from ui.overlay_host import RESTORE_REPORT_MS, SETTLE_CHECK_MS, OverlayHost
+from ui.overlay_host import CHANGE_QUIET_MS, RESTORE_REPORT_MS, SETTLE_CHECK_MS, OverlayHost
 from ui.overlays import popup_menu
 from ui.overlays.base import Overlay, TooltipWidget
 from ui.overlays.captions import CaptionsOverlay
@@ -31,6 +37,13 @@ from ui.video_surface import VideoSurface
 
 def surface_rect(surface):
     return QRect(surface.mapToGlobal(QPoint(0, 0)), surface.size())
+
+
+def goes_fullscreen(host, window, was=Qt.WindowState.WindowNoState):
+    """The window's report that its state changed from `was` to fullscreen, as the host's
+    filter gets it (the window manager's resizes follow in their own time)."""
+    with mock.patch.object(window, "windowState", return_value=Qt.WindowState.WindowFullScreen):
+        host.eventFilter(window, QWindowStateChangeEvent(was))
 
 
 class HostCase(unittest.TestCase):
@@ -411,6 +424,58 @@ class OverlayHostTests(HostCase):
 
         self.assertIs(dialog_parent(panel), self.window)
 
+    def bypassing(self):
+        """An override-redirect host (X11 but KDE's Wayland session) with a panel showing; the
+        window counts as the active one while `active[0]`."""
+        with mock.patch("ui.overlay_host._x11_bypass_platform", return_value=True):
+            host = OverlayHost(self.window, self.surface)
+        self.addCleanup(lambda: isValid(host) and host.deleteLater())
+        panel = Overlay()
+        host.add_overlay(panel)
+        panel.setGeometry(0, 0, 200, 100)
+        active = [True]
+        patch_active = mock.patch.object(
+            self.window, "isActiveWindow", side_effect=lambda: active[0]
+        )
+        patch_active.start()
+        self.addCleanup(patch_active.stop)
+        panel.show()
+        pause(20)
+        self.assertEqual(host.mask(), QRegion(0, 0, 200, 100))
+        return host, active
+
+    def test_an_override_redirect_host_shows_nothing_through_a_fullscreen_change(self):
+        # 2.16's window flickers the same way: the hold is X11's, not the managed window's.
+        host, _active = self.bypassing()
+        goes_fullscreen(host, self.window)
+        self.assertEqual(host.mask(), QRegion(0, 0, 1, 1))
+        self.assertTrue(host.isVisible())
+        self.assertTrue(
+            wait_until(lambda: host.mask() == QRegion(0, 0, 200, 100), CHANGE_QUIET_MS + 500)
+        )
+
+    def test_one_hidden_during_the_change_shows_its_overlays_as_it_comes_back(self):
+        host, active = self.bypassing()
+        goes_fullscreen(host, self.window)
+        active[0] = False
+        host.eventFilter(self.window, QEvent(QEvent.Type.WindowDeactivate))
+        self.assertFalse(host.isVisible())
+        elapse(CHANGE_QUIET_MS + 20)
+        active[0] = True
+        host.eventFilter(self.window, QEvent(QEvent.Type.WindowActivate))
+        self.assertTrue(host.isVisible())
+        self.assertEqual(host.mask(), QRegion(0, 0, 200, 100))
+
+    def test_elsewhere_a_fullscreen_change_leaves_the_overlays_showing(self):
+        # macOS and Windows move the host with the window: nothing to wait for.
+        self.panel.show()
+        pause(20)
+        self.assertEqual(self.host.mask(), QRegion(0, 0, 200, 100))
+        goes_fullscreen(self.host, self.window)
+        self.assertEqual(self.host.mask(), QRegion(0, 0, 200, 100))
+        elapse(CHANGE_QUIET_MS + 20)
+        self.assertEqual(self.host.mask(), QRegion(0, 0, 200, 100))
+
     def test_sync_geometry_coalesces_overlay_resize_mask_updates(self):
         # Overlays that resize themselves inside host resizeEvent should not trigger extra
         # mid-resize setMask/repaint cycles before sync_geometry's single final mask update.
@@ -667,6 +732,88 @@ class ManagedHostTests(ManagedHostCase):
             self.assertEqual(syncs, [])
             pause(20)
             self.assertEqual(syncs, [1])
+
+    def test_through_a_fullscreen_change_only_the_clear_pixel_shows_until_the_window_is_still(
+        self,
+    ):
+        # The menu bar goes, then the window manager resizes the window, and the host follows
+        # each step: its overlays lay over the new window where the old one had them, then half
+        # drawn (the owner, of 2.17.2: "a small flicker when going to fullscreen").
+        self.card.show()
+        self.follow()
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 200, 100))
+        goes_fullscreen(self.managed, self.window)
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 1, 1))
+        self.window.setGeometry(40, 30, 1000, 600)  # the window manager's resize
+        # Over the video again, but a step on the way could look the same: not yet.
+        place, mask = elapse(20, lambda: (self.managed.geometry(), self.managed.mask()))
+        self.assertEqual(place, surface_rect(self.surface))
+        self.assertEqual(mask, QRegion(0, 0, 1, 1))
+        self.assertTrue(
+            wait_until(
+                lambda: self.managed.mask() == QRegion(0, 0, 200, 100), CHANGE_QUIET_MS + 500
+            )
+        )
+
+    def test_each_further_step_of_the_change_restarts_the_wait(self):
+        self.card.show()
+        self.follow()
+        goes_fullscreen(self.managed, self.window)
+        half = CHANGE_QUIET_MS // 2
+        # A further step half the wait on; a look a quarter of the wait after the first wait
+        # would have ended, which is before the wait from that step ends.
+        _moved, mask = timeline(
+            (half, lambda: self.window.setGeometry(40, 30, 1000, 600)),
+            (CHANGE_QUIET_MS + half // 2, self.managed.mask),
+        )
+        self.assertEqual(mask, QRegion(0, 0, 1, 1))
+        self.assertTrue(
+            wait_until(
+                lambda: self.managed.mask() == QRegion(0, 0, 200, 100), CHANGE_QUIET_MS + 500
+            )
+        )
+
+    def test_a_host_not_over_the_video_once_the_window_is_still_shows_nothing_yet(self):
+        self.card.show()
+        self.follow()
+        goes_fullscreen(self.managed, self.window)
+        self.obeys = False  # the window manager leaves it where it is
+        self.window.setGeometry(40, 30, 1000, 600)
+        expected = surface_rect(self.surface)
+        wanted = (expected.x(), expected.y(), expected.width(), expected.height())
+        asked = elapse(20, lambda: self.asked.count(wanted))
+        self.assertGreaterEqual(asked, 1)
+        # The window is still and the host is not there: asked once more, nothing shows.
+        again, mask = elapse(
+            CHANGE_QUIET_MS + 40, lambda: (self.asked.count(wanted), self.managed.mask())
+        )
+        self.assertGreater(again, asked)
+        self.assertEqual(mask, QRegion(0, 0, 1, 1))
+        # It never comes: the overlays show after a while all the same.
+        self.assertTrue(
+            wait_until(
+                lambda: self.managed.mask() == QRegion(0, 0, 200, 100), SETTLE_CHECK_MS + 500
+            )
+        )
+
+    def test_a_state_change_that_leaves_the_windows_size_alone_holds_nothing(self):
+        self.card.show()
+        self.follow()
+        with mock.patch.object(
+            self.window, "windowState", return_value=Qt.WindowState.WindowNoState
+        ):
+            self.managed.eventFilter(
+                self.window, QWindowStateChangeEvent(Qt.WindowState.WindowActive)
+            )
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 200, 100))
+        # Maximized is a change of size as fullscreen is.
+        with mock.patch.object(
+            self.window, "windowState", return_value=Qt.WindowState.WindowMaximized
+        ):
+            self.managed.eventFilter(
+                self.window, QWindowStateChangeEvent(Qt.WindowState.WindowNoState)
+            )
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 1, 1))
 
     def test_where_the_window_manager_puts_it_as_it_shows_it_moves_back_over_the_video(self):
         self.follow()

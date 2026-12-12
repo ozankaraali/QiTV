@@ -263,6 +263,27 @@ def display_exists() -> bool:
     return name not in _HEADLESS_PLATFORMS and not name.startswith("wayland")
 
 
+# The video outputs libVLC may open by itself, in its own order of preference, and none of
+# its own choice after them: no picture then, and "dummy" takes the frames.
+_OWN_OUTPUTS = ("vdpau", "gl", "gles2", "xcb_xv", "wl_shm", "xcb_x11", "dummy")
+
+
+def own_output_args() -> list[str]:
+    """Linux, Qt on Wayland: the outputs libVLC may open, having no window from QiTV.
+
+    QiTV runs on Wayland only where there is no X display (main.py), or Qt could not use
+    it. Left to choose, VLC 3 tries its Wayland windows (of protocols today's compositors no
+    longer offer), its X outputs (none without a display), then the framebuffer and the
+    terminal: libcaca's start-up ends the process with "Error opening terminal: unknown."
+    at the first picture, and nothing in QiTV's log (2.17.2 and before, seen with KWin 6.7).
+    Named, an X display that Qt could not use still gets VLC's own window."""
+    if platform.system() != "Linux" or not isinstance(QGuiApplication.instance(), QGuiApplication):
+        return []
+    if not QGuiApplication.platformName().startswith("wayland"):
+        return []
+    return ["--vout=" + ",".join(_OWN_OUTPUTS)]
+
+
 def software_options() -> list[str]:
     """Media options that decode one media in software on an instance that decodes in
     hardware: `decoder_args(False)` as media options, which override the instance's."""
@@ -309,6 +330,7 @@ def default_args(hardware_decoding: bool = False, subtitle_font: str = "") -> li
         *deinterlace_args(hardware_decoding),
         *decoder_args(hardware_decoding),
         *subtitle_args(subtitle_font),
+        *own_output_args(),
     ]
     if os.environ.get(MUTE_ENV) == "1":  # a muted run: no output at all (only a 1 mutes)
         args.append("--aout=dummy")

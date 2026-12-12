@@ -1,10 +1,11 @@
 """The build's splash image (scripts/render_splash.py): the bare tile and the glyph's outline,
 drawn whole and not yet filled (the loop at DRAWN_AT, ruling P2-12), the tile's own 100 px
 square, which PyInstaller's bootloader shows on Windows (its corners keyed out: every pixel
-opaque or transparent) and Linux (its corners the tile's colour: Tk there has no transparency)
-while the one file unpacks; the splash helper's first frame has the same tile and outline in the
-same place, then fills, its light and shadow coming in. The macOS app has none, and CI renders
-it (and checks for Tcl/Tk) before packaging."""
+opaque or transparent) and Linux (its corners the tile's colour: Tk there has no transparency,
+so the build's script shows the still through a few windows that together are the tile's
+rounded shape) while the one file unpacks; the splash helper's first frame has the same tile and
+outline in the same place, then fills, its light and shadow coming in. The macOS app has none,
+and CI renders it (and checks for Tcl/Tk) before packaging."""
 
 import ast
 import os
@@ -21,6 +22,7 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QRegion
 from PySide6.QtWidgets import QApplication, QWidget
 
+from scripts import render_splash
 from scripts.render_splash import TILE_PX
 from ui import splash_helper
 from ui.opening_mark import (
@@ -115,7 +117,8 @@ class RenderSplashTests(unittest.TestCase):
         self.outlined_tile(image)
 
     def test_on_linux_the_corners_are_the_tiles_colour(self):
-        # Tk there shows no transparency: a square dark tile, never a grey box around it.
+        # Tk there shows no transparency: a square dark tile, never a grey box around it (the
+        # build's script shows it through windows that leave its corners out, RoundedTileTests).
         image = self.linux
         self.assertEqual((image.width(), image.height()), (TILE_PX, TILE_PX))
         self.assertEqual({color.alpha() for _x, _y, color in pixels(image)}, {255})
@@ -169,6 +172,221 @@ class RenderSplashTests(unittest.TestCase):
                 self.assertEqual((window.x() + INSET, window.y() + INSET), still)
 
 
+# Tk's commands as the build's script uses them, each call noted (no display, no Tk): the
+# variables are those PyInstaller's script has set by then, the three widgets those it made.
+FAKE_TK = r"""
+set calls {}
+proc widget {path} {
+    proc $path {args} "lappend ::calls \[linsert \$args 0 $path\]"
+}
+proc toplevel {path args} { lappend ::calls [linsert $args 0 toplevel $path]; widget $path }
+proc canvas {path args} { lappend ::calls [linsert $args 0 canvas $path]; widget $path }
+proc pack {args} { lappend ::calls [linsert $args 0 pack] }
+proc wm {args} { lappend ::calls [linsert $args 0 wm] }
+widget .
+widget .root
+widget .root.canvas
+set image_width 100
+set image_height 100
+set x_position 910
+set y_position 490
+"""
+STILL_AT = (910, 490)
+
+
+def run_in_tcl(script: str, before: str = "") -> list[tuple[str, ...]]:
+    """The calls `script` makes of Tk, run by a real Tcl over FAKE_TK. A Python with no Tcl
+    (tkinter) skips the test, but in CI, whose Python packages the app with it."""
+    try:
+        import tkinter
+    except ImportError:
+        if os.environ.get("CI"):
+            raise
+        raise unittest.SkipTest("this Python has no Tcl (tkinter)") from None
+
+    tcl = tkinter.Tcl()
+    tcl.eval(FAKE_TK + before)
+    tcl.eval(script)
+    return [tuple(tcl.splitlist(call)) for call in tcl.splitlist(tcl.eval("set calls"))]
+
+
+def options(words: tuple[str, ...]) -> dict[str, str]:
+    return dict(zip(words[0::2], words[1::2], strict=True))
+
+
+def note_wm(shown: dict[str, dict], what: str, window: str, values: tuple[str, ...]) -> None:
+    """One `wm` call, noted on its window."""
+    if what == "geometry":
+        x, y = values[0].lstrip("+").split("+")
+        shown[window]["at"] = (int(x), int(y))
+    elif what == "overrideredirect":
+        shown[window]["bypass"] = values[0]
+    elif what == "attributes":
+        shown[window]["attributes"] = options(values)
+    elif what == "title":
+        shown[window]["title"] = values[0]
+
+
+def note_canvas(window: dict, call: tuple[str, ...]) -> None:
+    """One call that makes or changes a window's canvas, noted on the window."""
+    if call[0] == "canvas" or call[1] == "configure":
+        window.setdefault("canvas options", {}).update(options(call[2:]))
+    elif call[1:3] == ("create", "image"):
+        window["image"] = (int(call[3]), int(call[4]))
+        window["picture"] = options(call[5:])
+    elif call[1] == "coords":
+        window["item"] = call[2]
+        window["image"] = (int(call[3]), int(call[4]))
+
+
+def windows_shown(made: list[tuple[str, ...]]) -> dict[str, dict]:
+    """Each window the calls leave: where it is on screen, its canvas's size, where the
+    still's top left corner is in it, and how it was set up."""
+    shown: dict[str, dict] = {".": {"canvas": ".root.canvas"}}
+    for call in made:
+        if call[0] == "toplevel":
+            shown[call[1]] = {"canvas": call[1] + ".canvas", "made": options(call[2:])}
+    canvases = {window["canvas"]: window for window in shown.values()}
+    for call in made:
+        if call[0] == "wm":
+            note_wm(shown, call[1], call[2], call[3:])
+        elif call[0] in canvases or (call[0] == "canvas" and call[1] in canvases):
+            note_canvas(canvases[call[1] if call[0] == "canvas" else call[0]], call)
+    for window in shown.values():
+        if "canvas options" in window:
+            window["size"] = tuple(int(window["canvas options"][k]) for k in ("-width", "-height"))
+        if "image" in window:  # a canvas places an image by its middle
+            half = TILE_PX // 2
+            window["still"] = (window["image"][0] - half, window["image"][1] - half)
+    return shown
+
+
+class RoundedTileTests(unittest.TestCase):
+    """On Linux Tk can't leave the still's corners out, so the build's script shows the still
+    through windows: rectangles that together are the tile's rounded shape."""
+
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.folder = Path(folder.name)
+        cls.windows = render(cls.folder / "windows.png", "windows")
+        cls.linux = render(cls.folder / "linux.png", "linux")
+        cls.shape = {(x, y) for x, y, color in pixels(cls.windows) if color.alpha() == 255}
+        cls.parts = render_splash.tile_rectangles()
+        cls.script = render_splash.rounding_script(cls.parts, TILE_COLOR.name())
+
+    def test_rectangles_of_a_shape_given_by_its_rows(self):
+        # A plus sign, 4 by 4: its bar and its post, each across every row it spans.
+        plus = [(1, 3), (0, 4), (0, 4), (1, 3)]
+        self.assertEqual(sorted(render_splash.rectangles(plus)), [(0, 1, 4, 2), (1, 0, 2, 4)])
+        self.assertEqual(render_splash.rectangles([(2, 7)] * 3), [(2, 0, 5, 3)])
+        # Lopsided, a T on its side: the bar is only as long as its one row reaches.
+        lopsided = [(0, 2), (0, 4), (0, 2)]
+        self.assertEqual(sorted(render_splash.rectangles(lopsided)), [(0, 0, 2, 3), (0, 1, 4, 1)])
+
+    def test_a_shape_with_a_waist_is_refused(self):
+        # Rows 0 and 2 are wider than row 1 between them: no rectangle spans the wide rows.
+        with self.assertRaises(ValueError):
+            render_splash.rectangles([(0, 4), (1, 3), (0, 4)])
+
+    def test_the_tiles_rectangles_are_exactly_its_rounded_shape(self):
+        covered = set()
+        for x, y, width, height in self.parts:
+            self.assertGreater(min(width, height), 0)
+            covered |= {(i, j) for i in range(x, x + width) for j in range(y, y + height)}
+        self.assertEqual(covered, self.shape)  # the Windows still's opaque pixels
+        self.assertNotIn((0, 0), covered)
+        self.assertIn((TILE_PX // 2, 0), covered)
+
+    def test_they_are_few_and_the_largest_comes_first(self):
+        # Each is a window on the user's screen.
+        self.assertLessEqual(len(self.parts), 16)
+        areas = [width * height for _x, _y, width, height in self.parts]
+        self.assertEqual(areas, sorted(areas, reverse=True))
+        self.assertEqual(len(set(self.parts)), len(self.parts))
+
+    def test_the_script_shows_the_still_through_a_window_on_each_rectangle(self):
+        shown = windows_shown(run_in_tcl(self.script))
+        on_screen = {}
+        for name, window in shown.items():
+            with self.subTest(name):
+                x, y = window["at"][0] - STILL_AT[0], window["at"][1] - STILL_AT[1]
+                on_screen[name] = (x, y, *window["size"])
+                # The still in register: its corner where the single window's corner was.
+                self.assertEqual(window["still"], (-x, -y))
+                self.assertEqual(window["canvas options"]["-background"], TILE_COLOR.name())
+        own = on_screen.pop(".")
+        self.assertEqual(len(on_screen), len(self.parts))
+        self.assertEqual(set(on_screen.values()), set(self.parts))
+        # PyInstaller's own window lies under every one of them, its image (the canvas's first
+        # item) moved with it: nothing of it shows alone (its first paint is Tk's grey).
+        self.assertEqual(shown["."]["item"], "1")
+        self.assertEqual(shown["."]["title"], render_splash.STILL_NAME)
+        left, top, width, height = own
+        self.assertGreater(min(width, height), 0)
+        for x, y, w, h in self.parts:
+            self.assertTrue(x <= left and y <= top, (own, x, y))
+            self.assertTrue(left + width <= x + w and top + height <= y + h, (own, x, y, w, h))
+
+    def test_each_of_its_windows_is_set_up_as_pyinstallers_own(self):
+        shown = windows_shown(run_in_tcl(self.script))
+        del shown["."]
+        self.assertEqual(len(shown), len(self.parts))
+        for name, window in shown.items():
+            with self.subTest(name):
+                self.assertEqual(window["bypass"], "1")  # no frame, placed where asked
+                # One name for all the still's windows, for whoever lists a screen's windows.
+                self.assertEqual(window["title"], render_splash.STILL_NAME)
+                self.assertEqual(window["attributes"], {"-topmost": "1"})
+                self.assertEqual(window["made"]["-background"], TILE_COLOR.name())
+                self.assertEqual(window["picture"], {"-image": "splash_image"})
+                for option in ("-borderwidth", "-highlightthickness"):
+                    self.assertEqual(window["canvas options"][option], "0")
+
+    def test_a_tk_that_refuses_a_window_leaves_the_square_still(self):
+        # The script fails as a whole or not at all: PyInstaller's window is changed last.
+        refusing = 'proc toplevel {path args} { error "no window" }\n'
+        made = run_in_tcl(self.script, before=refusing)
+        self.assertEqual(made, [])
+        third = (
+            "rename toplevel made_toplevel\n"
+            "proc toplevel {path args} {\n"
+            '    if {[incr ::count] == 3} { error "no window" }\n'
+            "    made_toplevel $path {*}$args\n"
+            "}\n"
+        )
+        made = run_in_tcl(self.script, before=third)
+        self.assertEqual(sum(call[0] == "toplevel" for call in made), 2)
+        named = (".", ".root", ".root.canvas")
+        self.assertEqual([call for call in made if call[0] in named or "." in call[2:3]], [])
+
+    def test_the_script_is_written_beside_the_linux_still_only(self):
+        self.assertEqual((self.folder / "linux.tcl").read_text(encoding="utf-8"), self.script)
+        self.assertFalse((self.folder / "windows.tcl").exists())
+
+    def test_the_script_counts_on_what_pyinstallers_own_has(self):
+        # The names the rounding uses, in the script PyInstaller generates for this build.
+        from PyInstaller.building import splash_templates
+
+        script = splash_templates.build_script(text_options={}, always_on_top=True)
+        for needed in (
+            "frame .root\n",
+            "canvas .root.canvas ",
+            "set x_position ",
+            "set y_position ",
+            "set image_width ",
+            "set image_height ",
+            "wm overrideredirect . 1",
+            "wm attributes       . -topmost 1",
+        ):
+            self.assertIn(needed, script)
+        # The image is the canvas's first item, placed by its middle.
+        first = script[script.index(".root.canvas create ") :]
+        self.assertTrue(first.startswith(".root.canvas create image "), first[:60])
+        self.assertIn("[expr {$image_width / 2}]", first)
+
+
 def calls(spec: str) -> dict:
     tree = ast.parse((ROOT / spec).read_text(encoding="utf-8"))
     return {
@@ -181,7 +399,7 @@ class SpecTests(unittest.TestCase):
         for spec in ("qitv-windows.spec", "qitv-linux.spec"):
             with self.subTest(spec):
                 found = calls(spec)
-                splash = found["Splash"]
+                splash = found["RoundedSplash" if "linux" in spec else "Splash"]
                 self.assertEqual(ast.literal_eval(splash.args[0]), "build/splash.png")
                 keywords = {k.arg: ast.unparse(k.value) for k in splash.keywords}
                 self.assertEqual(keywords["binaries"], "a.binaries")
@@ -196,6 +414,42 @@ class SpecTests(unittest.TestCase):
                 self.assertIn("splash", exe)
                 self.assertIn("splash.binaries", exe)
                 self.assertLess(exe.index("a.scripts"), exe.index("splash"))
+
+    def test_the_linux_apps_script_ends_with_the_rounding(self):
+        # The spec's own class, over a stand-in for PyInstaller's: what the bootloader runs is
+        # PyInstaller's script, then build/splash.tcl, and the file PyInstaller keeps says so.
+        source = (ROOT / "qitv-linux.spec").read_text(encoding="utf-8")
+        (rounded,) = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.ClassDef) and node.name == "RoundedSplash"
+        ]
+        self.assertEqual([ast.unparse(base) for base in rounded.bases], ["Splash"])
+
+        class Splash:
+            def __init__(self, script_name):
+                self.script_name = script_name
+
+            def generate_script(self):
+                Path(self.script_name).write_text("wm geometry . +1+2", encoding="utf-8")
+                return "wm geometry . +1+2"
+
+        scope = {"Splash": Splash, "Path": Path}
+        exec(ast.get_source_segment(source, rounded), scope)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "build").mkdir()
+            (Path(folder) / "build" / "splash.tcl").write_text("catch {\n}\n", encoding="utf-8")
+            kept = Path(folder) / "splash_script.tcl"
+            before = os.getcwd()
+            os.chdir(folder)
+            try:
+                script = scope["RoundedSplash"](str(kept)).generate_script()
+            finally:
+                os.chdir(before)
+            self.assertEqual(script, "wm geometry . +1+2\ncatch {\n}\n")
+            self.assertEqual(kept.read_text(encoding="utf-8"), script)
+        self.assertNotIn("RoundedSplash", calls("qitv-windows.spec"))
+        self.assertNotIn("splash.tcl", (ROOT / "qitv-windows.spec").read_text(encoding="utf-8"))
 
     def test_the_mac_app_has_none(self):
         # PyInstaller's splash doesn't run in a macOS bundle (Tk on a second thread).

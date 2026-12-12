@@ -27,6 +27,10 @@ _TRACKED = {
 # Should that report never come, the overlays return after this long anyway.
 RESTORE_REPORT_MS = 2000
 SETTLE_CHECK_MS = 150  # after a window state change, visibility is checked once more
+# X11: the window changes size with its state (fullscreen, maximized) in steps, and the host
+# follows each. Its overlays show again once the window has been still for this long (_hold).
+CHANGE_QUIET_MS = 150
+_SIZE_STATES = Qt.WindowState.WindowFullScreen | Qt.WindowState.WindowMaximized
 # The X11 overlay window, whatever the session: "managed" or "bypass" (_x11_managed_platform).
 OVERLAY_WINDOW_ENV = "QITV_OVERLAY_WINDOW"
 _IDLE_MASK = QRect(0, 0, 1, 1)  # a managed host with nothing to show: a mask is never empty
@@ -156,6 +160,13 @@ class OverlayHost(QWidget):
         self._move_settle.setSingleShot(True)
         self._move_settle.setInterval(SETTLE_CHECK_MS)
         self._move_settle.timeout.connect(self._settled_geometry)
+        # X11: True from a window state change that changes the window's size until the window
+        # has been still for CHANGE_QUIET_MS: only the clear pixel shows (_hold).
+        self._changing = False
+        self._quiet = QTimer(self)
+        self._quiet.setSingleShot(True)
+        self._quiet.setInterval(CHANGE_QUIET_MS)
+        self._quiet.timeout.connect(self._change_over)
         # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can reset its
         # NSWindow back to its creation frame (e.g. Qt's initial 100×30 centred on the screen).
         # _syncing distinguishes our own setGeometry from platform drift; _resync snaps back on
@@ -383,7 +394,8 @@ class OverlayHost(QWidget):
         return region
 
     def _update_mask(self, repaint: bool = False) -> None:
-        region = self._shown_region() if self._placed else QRegion()  # see _show_over_video
+        # Nothing of it shows before it is over the video (_show_over_video, _hold).
+        region = self._shown_region() if self._placed and not self._changing else QRegion()
         # Qt repaints nothing when a window's mask changes (only a child widget's): what an
         # overlay that hid painted would stay in the window's buffers outside the mask, and
         # show again wherever the mask grows next (2.9: the download question came back over
@@ -401,7 +413,7 @@ class OverlayHost(QWidget):
         if not leaving.isEmpty() and self.isVisible():
             self.repaint(leaving)
         if region.isEmpty():
-            if not self._managed:
+            if not (self._managed or self._changing):
                 return
             region = QRegion(_IDLE_MASK)  # it stays on screen: a pixel, with nothing painted
         changed = region != self.mask()
@@ -472,6 +484,60 @@ class OverlayHost(QWidget):
         if not self._placed:
             self._placed = True
             self._update_mask(repaint=True)
+
+    def _changes_size(self, event) -> bool:
+        """The window state change `event` reports is one the window changes size with."""
+        old_state = getattr(event, "oldState", None)
+        if old_state is None:
+            return False
+        return bool((old_state() ^ self._window.windowState()) & _SIZE_STATES)
+
+    def _note_change(self, obj, event) -> None:
+        """X11: a tracked event of the window or the video is the start of a change of the
+        window's size with its state (_hold), or a further step of one."""
+        kind = event.type()
+        if (
+            self._x11
+            and obj is self._window
+            and kind == QEvent.Type.WindowStateChange
+            and self._changes_size(event)
+        ):
+            self._hold()
+        elif self._changing and kind in (QEvent.Type.Move, QEvent.Type.Resize):
+            self._quiet.start()
+
+    def _hold(self) -> None:
+        """X11: the window goes fullscreen or leaves it (or is maximized, or restored).
+
+        That comes in steps: the state, the menu bar, the window manager's resize and move.
+        The host follows each, and its overlays lay over the new window where the old one had
+        them, then stretched over it half painted (the owner, of 2.17.2: "a small flicker
+        when going to fullscreen"; the override-redirect window does the same). Only the
+        clear pixel shows until the window has been still for CHANGE_QUIET_MS."""
+        self._changing = True
+        self._quiet.start()
+        if self.isVisible():
+            self._update_mask()
+
+    def _change_over(self) -> None:
+        """The window is still: the overlays show again, over the video."""
+        if not self._changing:
+            return
+        self._changing = False
+        if not (isValid(self._window) and isValid(self._surface) and self.isVisible()):
+            return  # hidden meanwhile: the next show lays the mask out
+        target = self._surface_rect()
+        if self._managed and self.geometry() != target:
+            # The window manager has not brought it there: asked once more, and nothing shows
+            # until it is (_check_drift), or after a while all the same (_settled_geometry).
+            self._placed = False
+            self._drift_target = None
+            self.sync_geometry()
+            self._move_settle.start()
+            return
+        if self.geometry() != target:
+            self.sync_geometry()
+        self._update_mask(repaint=True)
 
     def _unlist(self) -> None:
         """Managed, before each show: the host is no child of the player's window to the
@@ -610,6 +676,7 @@ class OverlayHost(QWidget):
             # square, a caption tiny, once the window had changed size with no overlay up: an
             # overlay lays itself out against the host as it opens, before the host shows).
             self._drift_target = None
+            self._note_change(obj, event)
             synced = False
             if (
                 self._x11

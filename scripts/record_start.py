@@ -17,8 +17,9 @@ and says whether the start reads as one motion. SCENARIO is one of:
 Windows are told apart by name and size from `xwininfo -root -tree` and by visibility from
 `xdotool search --onlyvisible`: the splash helper's window is "qitv-splash" (240x240), the main
 window is titled "QiTV", the OverlayHost (a Tool window that follows it) is the large top-level
-"main.py"; PyInstaller's still (the Tk window) is the small square one. The overlay is never
-counted as a second appearance of the window.
+"main.py"; PyInstaller's still is the Tk windows titled "qitv-still" (a Linux build shows it
+through several that together are the rounded tile, scripts/render_splash.py) or, without them,
+the small square one. The overlay is never counted as a second appearance of the window.
 
 --check asserts (exit 1 when one fails):
     the splash shows within 1.5 s of the start (a one-file build: of the exec, the still counts);
@@ -70,6 +71,7 @@ MAIN_NAME = "QiTV"
 OVERLAY_NAME = "main.py"
 OVERLAY_MIN_PX = 300
 STILL_PX = 100
+STILL_NAME = "qitv-still"  # scripts/render_splash.py's STILL_NAME
 SHEET_FRAMES = 30
 SHEET_COLUMNS = 10
 SHEET_TILE_PX = 200
@@ -95,7 +97,7 @@ class Sample:
 
     t: float
     splash: bool = False  # the helper's window "qitv-splash" is visible
-    still: bool = False  # PyInstaller's still (the small square Tk window) is visible
+    still: bool = False  # PyInstaller's still (a Tk window: "qitv-still" or the square) is visible
     mains: tuple[str, ...] = ()  # ids of the visible main windows ("QiTV")
     overlays: tuple[str, ...] = ()  # ids of the visible overlay top-levels
     opacity: Optional[float] = None  # the main window's opacity (None: not set, i.e. 1)
@@ -465,7 +467,9 @@ def classify(tree: list[dict[str, Any]], visible: set[str], opacity: Optional[fl
             sample.splash_pos = (w["x"], w["y"])
         elif w["name"] == OVERLAY_NAME and w["w"] >= OVERLAY_MIN_PX and w["depth"] == main_depth:
             sample.overlays += (w["id"],)
-        elif w["w"] == w["h"] == STILL_PX and w["name"] not in (SPLASH_NAME, MAIN_NAME):
+        elif w["name"] == STILL_NAME or (
+            w["w"] == w["h"] == STILL_PX and w["name"] not in (SPLASH_NAME, MAIN_NAME)
+        ):
             sample.still = True
     return sample
 

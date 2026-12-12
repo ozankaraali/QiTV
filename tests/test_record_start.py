@@ -288,7 +288,35 @@ TREE = """
 """
 
 
+# A Linux build's still as `xwininfo -root -tree` lists it (three of its fifteen windows): the
+# build's script shows it through windows that together are the rounded tile, none of them the
+# tile's square, each titled "qitv-still" (scripts/render_splash.py).
+ROUNDED_STILL = """
+  Root window id: 0x21f (the root window) (has no name)
+     0x200045 "qitv-still": ("part1" "Toplevel")  88x86+596+357  +596+357
+        0x200044 (has no name): ()  88x86+0+0  +596+357
+           0x200046 (has no name): ()  88x86+0+0  +596+357
+     0x200011 "qitv-still": ("part14" "Toplevel")  64x100+608+350  +608+350
+        0x200010 (has no name): ()  64x100+0+0  +608+350
+     0x20000a "qitv-still": ("tk" "Tk")  64x64+608+368  +608+368
+        0x200009 (has no name): ()  64x64+0+0  +608+368
+     0x400003 "xterm": ("xterm" "XTerm")  64x64+0+0  +10+10
+"""
+
+
 class TreeTest(unittest.TestCase):
+    def test_a_still_shown_through_several_windows_is_the_still(self):
+        tree = parse_tree(ROUNDED_STILL)
+        self.assertTrue(classify(tree, {w["id"] for w in tree}, None).still)
+        self.assertTrue(classify(tree, {"0x200011"}, None).still)  # any one of them
+        self.assertFalse(classify(tree, {"0x400003", "0x200010"}, None).still)
+        self.assertFalse(classify(tree, set(), None).still)
+
+    def test_the_stills_name_is_the_one_the_build_gives_it(self):
+        from scripts import render_splash
+
+        self.assertEqual(record_start.STILL_NAME, render_splash.STILL_NAME)
+
     def test_it_reads_the_windows(self):
         tree = parse_tree(TREE)
         names = [w["name"] for w in tree]

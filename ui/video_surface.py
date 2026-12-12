@@ -2,7 +2,8 @@
 
 It paints nothing itself: its parent paints the black behind the video (the TV window's player
 page). macOS never repaints under an opaque native view, so an opaque surface would keep
-showing whatever the window drew there last (the Library page) until libVLC draws.
+showing whatever the window drew there last (the Library page) until libVLC draws. On Linux
+it paints black: there the page behind it is the dark theme's grey.
 """
 
 import sys
@@ -31,8 +32,13 @@ class VideoSurface(QWidget):
             self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
             self.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
         if sys.platform.startswith("linux"):
-            # Keep the surface pure black under qdarktheme when libVLC is not painting.
+            # Black where libVLC has drawn nothing: the dark theme's style sheet paints the
+            # page behind it grey, whatever its palette. A subclass of QWidget paints a style
+            # sheet's background only with WA_StyledBackground: without it (2.16.5 to 2.17.2)
+            # the video area was grey with nothing playing, and blinked grey at each change of
+            # the window's size until libVLC had drawn again (a fullscreen switch).
             self.setStyleSheet("background-color: #000000;")
+            self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setMouseTracking(True)
         self._pointer = PointerInput(self)
         self._pointer.clicked.connect(self.clicked)
