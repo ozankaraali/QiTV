@@ -2749,10 +2749,14 @@ class TVWindow(QMainWindow):
                 self._dragged = True
                 self._click_on_release = False  # a drag, not a click
                 handle = small.windowHandle()
+                # A Wayland client cannot place its own window: the compositor moves it. On
+                # X11 the window moves itself: the press is on the video surface, a native
+                # child window, and a move KWin starts from there (XWayland) puts the window's
+                # corner at the pointer (2.16.6 to 2.17.3: "pip player drag is broken").
                 if (
                     small is self
                     and handle is not None
-                    and QGuiApplication.platformName() in ("xcb", "wayland", "wayland-egl")
+                    and QGuiApplication.platformName().startswith("wayland")
                     and handle.startSystemMove()
                 ):
                     self._drag = None

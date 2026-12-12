@@ -37,6 +37,7 @@ from PySide6.QtGui import (
     QDropEvent,
     QGuiApplication,
     QKeySequence,
+    QWindow,
 )
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QMenu, QWidget
@@ -1108,6 +1109,39 @@ class TVWindowTests(WindowCase):
         self.assertEqual(self.window.pos(), start + QPoint(-30, -20))
         elapse(QApplication.doubleClickInterval() + 100)
         self.assertFalse(drawer.isVisible())  # the drag is not a click on the video
+
+    def drag_video_on(self, platform):
+        """A drag on the mini player's video as Qt platform `platform` has it: how far the
+        window moved, and whether the window manager was asked to move it."""
+        self.show()
+        self.wait_for_drawer()
+        QTest.keyClick(self.window, Qt.Key.Key_Escape)
+        self.mini()
+        self.assert_mini()
+        start = self.window.pos()
+        surface = self.window.surface
+        with (
+            mock.patch("ui.tv_window.QGuiApplication.platformName", return_value=platform),
+            mock.patch.object(QWindow, "startSystemMove", return_value=True) as asked,
+        ):
+            QTest.mousePress(surface, Qt.MouseButton.LeftButton, pos=QPoint(40, 40))
+            QTest.mouseMove(surface, QPoint(10, 20))
+            QTest.mouseRelease(surface, Qt.MouseButton.LeftButton, pos=QPoint(10, 20))
+        return self.window.pos() - start, asked.called
+
+    def test_on_x11_the_mini_player_moves_itself_when_the_video_is_dragged(self):
+        # 2.16.6 handed this drag to the window manager on X11 too (startSystemMove). The press
+        # is on the video surface, a native child window, and KWin (XWayland) then puts the
+        # window's corner at the pointer and keeps it there ("pip player drag is broken"); a
+        # window it holds as maximized one way it also gives that size back.
+        moved, asked = self.drag_video_on("xcb")
+        self.assertEqual(moved, QPoint(-30, -20))
+        self.assertFalse(asked)
+
+    def test_on_wayland_the_window_manager_moves_the_mini_player(self):
+        # A Wayland client cannot place its own window: only the compositor moves it.
+        _moved, asked = self.drag_video_on("wayland")
+        self.assertTrue(asked)
 
     def press_and_hold(self):
         """Press on the video and hold past the double-click interval (the click is due)."""

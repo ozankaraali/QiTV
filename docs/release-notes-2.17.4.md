@@ -2,7 +2,7 @@
 
 QiTV 2.17.4 gets AI caption lines out in time on channels whose sound comes a segment at a time
 (HLS): in speech with no pause between the words, lines came after they were said, or never
-showed.
+showed. On Linux, the Mini Player moves with the pointer again when it is dragged by its picture.
 
 **Download QiTV from [qitv.app](https://qitv.app), which picks the right build for your
 computer, or from [Releases](https://github.com/ozankaraali/QiTV/releases). Please don't use
@@ -26,3 +26,20 @@ others' distributions, which may have malware.**
 - **Not checked:** in the app on a live channel; the measurements ran the caption process's
   code on recorded sound.
 - The same was true of 2.16.7 and earlier, less often (8 of 169 lines on that recording).
+
+### Linux
+- **The Mini Player moves with the pointer again when its picture is dragged.** Since 2.16.6
+  the window jumped at the first move, its top-left corner under the pointer, and stayed so. A
+  window that KWin held as maximized in one direction (also one it had opened as wide or as
+  tall as the screen) changed its size as well. 2.16.6 had handed that drag to the window
+  manager; the press is on the video, a window of its own inside QiTV's, and a move that KWin
+  starts from there puts the window's corner at the pointer (a plain test window does the
+  same). On X11, and so under XWayland, QiTV moves the window itself again; in a Wayland
+  session without XWayland the compositor still moves it, as only it can.
+- **Checked** with a real pointer under KWin 6.7.6 with XWayland (QiTV from source in a
+  container, a local test picture, muted): from a normal window, one maximized horizontally,
+  vertically or both ways, and one tiled to half the screen, the Mini Player followed the
+  pointer exactly and kept its size, with either overlay window; before, it jumped from each
+  of them. The small picture of picture in picture was dragged the same way and moved as it
+  should, before and after. **Not checked:** a desktop with a graphics card, other window
+  managers.
