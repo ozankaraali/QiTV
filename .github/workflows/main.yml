@@ -700,6 +700,19 @@ jobs:
               print(tomllib.load(f)['project']['version'])
           ")
           echo "VERSION=$version" >> $GITHUB_ENV
+          # The release's text is the version's notes (docs/release-notes-<version>.md), word
+          # for word, as every release since 2.0 has them. They were copied in by hand after
+          # each release, and v2.17.1 to v2.17.5 went out with the line below alone. A version
+          # without notes still gets that line and GitHub's own list of changes.
+          notes="docs/release-notes-$version.md"
+          if [ -s "$notes" ]; then
+            echo "NOTES=$notes" >> $GITHUB_ENV
+            echo "GENERATED_NOTES=false" >> $GITHUB_ENV
+          else
+            echo "::warning::$notes is missing or empty: the release gets the default text"
+            echo "NOTES=" >> $GITHUB_ENV
+            echo "GENERATED_NOTES=true" >> $GITHUB_ENV
+          fi
       - name: Download all artifacts
         id: download
         # It took 4-11 s; once it hung 16 minutes (the artifact service), so it gets a bound
@@ -717,9 +730,11 @@ jobs:
           token: ${{ secrets.GH_TOKEN }}
           tag_name: v${{ env.VERSION }}
           name: v${{ env.VERSION }}
+          # (the notes; `body` is what the action falls back to without them)
+          body_path: ${{ env.NOTES }}
           body: |
             > **Please always download this free software from [Releases](https://github.com/ozankaraali/QiTV/releases) instead of using others' distributions, which may have malware. Always keep the [original repository](https://github.com/ozankaraali/QiTV) as reference.**
-          generate_release_notes: true
+          generate_release_notes: ${{ env.GENERATED_NOTES }}
           draft: false
           prerelease: true
           files: |
