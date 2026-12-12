@@ -3503,6 +3503,54 @@ class X11InPlaceHintsTests(unittest.TestCase):
         fake_x11.XSync.assert_called_once_with(0x1234, 0)
         fake_x11.XCloseDisplay.assert_called_once_with(0x1234)
 
+    def test_skip_window_lists_sets_the_states_on_a_window_not_yet_on_screen(self):
+        # The overlay window in a KDE Wayland session (ui/overlay_host.py): a window of its
+        # own for the window manager, kept out of the task bar, the pager and the switcher.
+        from ui import x11_window
+
+        atoms = {
+            b"_NET_WM_STATE": 201,
+            b"_NET_WM_STATE_SKIP_TASKBAR": 202,
+            b"_NET_WM_STATE_SKIP_PAGER": 203,
+            b"_KDE_NET_WM_STATE_SKIP_SWITCHER": 204,
+        }
+        written = []
+        fake_x11 = mock.MagicMock()
+        fake_x11.XOpenDisplay.return_value = 0x1234
+        fake_x11.XInternAtom.side_effect = lambda _dpy, name, _only: atoms[name]
+        fake_x11.XChangeProperty.side_effect = lambda *args: written.append(
+            (args[:6], list(args[6]._obj), args[7])
+        )
+        widget = mock.Mock()
+        widget.isVisible.return_value = False
+        widget.winId.return_value = 0x4400020
+
+        with (
+            mock.patch.object(x11_window, "is_xcb", return_value=True),
+            mock.patch.object(x11_window, "_load_x11", return_value=fake_x11),
+        ):
+            self.assertTrue(x11_window.skip_window_lists(widget))
+        # property _NET_WM_STATE, of type ATOM (4), 32 bits, replaced: the three states
+        self.assertEqual(written, [((0x1234, 0x4400020, 201, 4, 32, 0), [202, 203, 204], 3)])
+        fake_x11.XSync.assert_called_once_with(0x1234, 0)
+        fake_x11.XCloseDisplay.assert_called_once_with(0x1234)
+
+    def test_skip_window_lists_leaves_a_window_on_screen_and_other_platforms_alone(self):
+        # Once it is on screen its states are the window manager's to change.
+        from ui import x11_window
+
+        fake_x11 = mock.MagicMock()
+        widget = mock.Mock()
+        widget.winId.return_value = 0x4400020
+        with mock.patch.object(x11_window, "_load_x11", return_value=fake_x11):
+            widget.isVisible.return_value = True
+            with mock.patch.object(x11_window, "is_xcb", return_value=True):
+                self.assertFalse(x11_window.skip_window_lists(widget))
+            widget.isVisible.return_value = False
+            with mock.patch.object(x11_window, "is_xcb", return_value=False):
+                self.assertFalse(x11_window.skip_window_lists(widget))
+        fake_x11.XOpenDisplay.assert_not_called()
+
     def test_set_window_hints_returns_false_off_xcb(self):
         from ui import x11_window
 

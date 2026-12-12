@@ -28,6 +28,12 @@ _NET_WM_STATE_REMOVE = 0
 _NET_WM_STATE_ADD = 1
 _SOURCE_APPLICATION = 1
 _ROOT_EVENT_MASK = (1 << 20) | (1 << 19)  # SubstructureRedirectMask | SubstructureNotifyMask
+_XA_ATOM = 4  # the predefined atom ATOM: the type of a list of atoms
+_LIST_STATES = (
+    b"_NET_WM_STATE_SKIP_TASKBAR",
+    b"_NET_WM_STATE_SKIP_PAGER",
+    b"_KDE_NET_WM_STATE_SKIP_SWITCHER",
+)
 
 
 class _XClientMessageData(ctypes.Union):
@@ -172,6 +178,51 @@ def set_window_hints(
         return True
     except Exception as e:
         logger.debug("In-place X11 window hints failed: %s", type(e).__name__)
+        return False
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def skip_window_lists(widget: QWidget) -> bool:
+    """`widget`'s X11 window, before it is mapped, asks to be left out of the task bar, the
+    pager and the window switcher (ui/overlay_host.py: the overlay window a window manager
+    manages). `_NET_WM_STATE` is read as the window is mapped and removed as it is withdrawn,
+    so this is for every show; Qt keeps what is there as it adds its own states.
+
+    True if the states were set; a window on screen is left alone (its states are the window
+    manager's to change then).
+    """
+    if not is_xcb() or widget.isVisible():
+        return False
+    win_id = int(widget.winId())
+    if win_id <= 0:
+        return False
+    x11 = _load_x11()
+    if x11 is None:
+        return False
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return False
+    try:
+        atom_state = x11.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+        states = [x11.XInternAtom(dpy, name, 0) for name in _LIST_STATES]
+        if not atom_state or not all(states):
+            return False
+        data = (ctypes.c_ulong * len(states))(*states)
+        x11.XChangeProperty(
+            dpy,
+            win_id,
+            atom_state,
+            _XA_ATOM,
+            32,
+            _PROP_MODE_REPLACE,
+            ctypes.byref(data),
+            len(states),
+        )
+        x11.XSync(dpy, 0)
+        return True
+    except Exception as e:
+        logger.debug("X11 window list states failed: %s", type(e).__name__)
         return False
     finally:
         x11.XCloseDisplay(dpy)

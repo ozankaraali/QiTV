@@ -8,12 +8,15 @@ per-word acoustic timestamps reconstructed from TDT's `tokens`, `timestamps`, an
 from __future__ import annotations
 
 from array import array
+import logging
 from pathlib import Path
 import re
 from typing import Any, Optional, Sequence
 
 from services.captions import guards
 from services.captions.streaming import Word
+
+logger = logging.getLogger(__name__)
 
 FRAME_S = 0.08  # Parakeet FastConformer 8x subsampling on 10 ms mel frames
 EMISSION_OFFSET_S = 0.16  # 2-frame FastConformer-TDT emission latency back to acoustic onset
@@ -129,6 +132,9 @@ class ParakeetReader:
         self._rec = load_transducer(
             sherpa_onnx, folder, threads=threads, decoding_method=decoding_method, files=files
         )
+        # 2026-12-11: readings with words in them that the guards dropped whole (a credit, a
+        # loop nobody spoke): the run's log says how many, Settings' detailed log each one
+        self.guarded = 0
 
     def warm(self) -> None:
         stream = self._rec.create_stream()
@@ -153,9 +159,14 @@ class ParakeetReader:
         timestamps = getattr(res, "timestamps", None) or ()
         durations = getattr(res, "durations", None) or ()
         if tokens and timestamps:
-            return words_from_tokens(tokens, timestamps, durations, offset=offset)
-        text = clean_parakeet_text(str(getattr(res, "text", "")))
+            words = words_from_tokens(tokens, timestamps, durations, offset=offset)
+            if not words:
+                self._guarded("".join(tokens))
+            return words
+        raw = str(getattr(res, "text", ""))
+        text = clean_parakeet_text(raw)
         if not text:
+            self._guarded(raw)
             return []
         end = offset + max(FRAME_S, len(samples) / 16000.0)
         pieces = text.split()
@@ -163,3 +174,9 @@ class ParakeetReader:
         return [
             Word(w, i, i, offset + i * span, offset + (i + 1) * span) for i, w in enumerate(pieces)
         ]
+
+    def _guarded(self, raw: str) -> None:
+        """A reading that gave no words: counted when the model had written some."""
+        if not guards.blank(raw):
+            self.guarded += 1
+            logger.debug("AI captions: the guards dropped a reading: %r", " ".join(raw.split()))

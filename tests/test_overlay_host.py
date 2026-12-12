@@ -9,11 +9,19 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QContextMenuEvent, QHelpEvent, QRegion, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMainWindow, QStackedWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QMainWindow,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 from shiboken6 import isValid
 from timer_fixtures import elapse, pause, wait_until
 
-from ui.overlay_host import RESTORE_REPORT_MS, OverlayHost
+from ui import overlay_host, splash_helper
+from ui.overlay_host import RESTORE_REPORT_MS, SETTLE_CHECK_MS, OverlayHost
 from ui.overlays import popup_menu
 from ui.overlays.base import Overlay, TooltipWidget
 from ui.overlays.captions import CaptionsOverlay
@@ -430,6 +438,270 @@ class OverlayHostTests(HostCase):
             self.surface.resize(self.surface.width() + 120, self.surface.height() + 80)
             pause(20)
         self.assertEqual(mask_calls, 1)
+
+
+class ManagedHostCase(HostCase):
+    """The overlay window as it is under XWayland in a KDE Wayland session: one the window
+    manager manages and stacks with the player (ui/overlay_host.py, _x11_managed_platform).
+    An override-redirect one is above every menu of the panel there, and takes its clicks."""
+
+    def setUp(self):
+        super().setUp()
+        self.listed = []  # whether the host showed, each time it was kept out of the lists
+        skip = mock.patch(
+            "ui.overlay_host.x11_window.skip_window_lists",
+            side_effect=lambda widget: self.listed.append(widget.isVisible()) or True,
+        )
+        skip.start()
+        self.addCleanup(skip.stop)
+        with (
+            mock.patch("ui.overlay_host._x11_managed_platform", return_value=True),
+            mock.patch("ui.overlay_host._x11_bypass_platform", return_value=True),
+        ):
+            self.managed = OverlayHost(self.window, self.surface)
+        self.addCleanup(lambda: isValid(self.managed) and self.managed.deleteLater())
+        self.card = Overlay()
+        self.managed.add_overlay(self.card)
+        self.card.setGeometry(0, 0, 200, 100)
+
+    def follow(self):
+        """The host has seen the window that was on screen before it was made."""
+        self.managed.overlay_changed()
+        pause(20)
+
+    def press(self):
+        QTest.mouseClick(
+            self.managed.windowHandle(),
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+            QPoint(20, 20),
+        )
+
+
+class ManagedHostTests(ManagedHostCase):
+    def test_it_is_a_window_the_window_manager_stacks_and_never_focuses(self):
+        flags = self.managed.windowFlags()
+        self.assertEqual(self.managed.windowType(), Qt.WindowType.SplashScreen)
+        self.assertFalse(bool(flags & Qt.WindowType.X11BypassWindowManagerHint))
+        self.assertTrue(bool(flags & Qt.WindowType.FramelessWindowHint))
+        self.assertTrue(bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus))
+        self.assertTrue(self.managed.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating))
+        # Untied from the player (below), it must not count as a window that keeps the app open.
+        self.assertFalse(self.managed.testAttribute(Qt.WidgetAttribute.WA_QuitOnClose))
+
+    def test_it_stays_on_screen_with_nothing_to_show_as_one_clear_pixel(self):
+        # Shown again for every caption, the window manager would place it anew each time
+        # (over the middle of the player) before it could be moved back over the video.
+        self.follow()
+        self.assertTrue(self.managed.isVisible())
+        self.assertEqual(self.managed.geometry(), surface_rect(self.surface))
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 1, 1))
+        self.card.show()
+        pause(20)
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 200, 100))
+        self.card.hide()
+        pause(20)
+        self.assertTrue(self.managed.isVisible())
+        self.assertEqual(self.managed.mask(), QRegion(0, 0, 1, 1))
+
+    def test_what_the_last_overlay_painted_is_cleared_before_only_the_pixel_shows(self):
+        self.card.show()
+        pause(20)
+        calls = []
+        real_repaint = self.managed.repaint
+
+        def repaint(*args):
+            calls.append((QRegion(args[0]) if args else None, QRegion(self.managed.mask())))
+            real_repaint(*args)
+
+        with mock.patch.object(self.managed, "repaint", side_effect=repaint):
+            self.card.hide()
+        self.assertTrue(calls)
+        region, mask_then = calls[0]
+        self.assertEqual(region, QRegion(0, 0, 200, 100))  # all of it, the pixel's place too
+        self.assertEqual(mask_then, QRegion(0, 0, 200, 100))  # ... while it still showed
+
+    def test_it_stays_while_another_window_is_the_active_one_or_a_menu_is_open(self):
+        self.card.show()
+        pause(20)
+        with mock.patch.object(self.window, "isActiveWindow", return_value=False):
+            self.managed.eventFilter(self.window, QEvent(QEvent.Type.WindowDeactivate))
+            self.assertTrue(self.managed.isVisible())
+            with mock.patch.object(QApplication, "activePopupWidget", return_value=QWidget()):
+                self.managed.overlay_changed()
+                self.assertTrue(self.managed.isVisible())
+
+    def test_it_leaves_as_a_dialog_of_the_app_opens_and_returns_once_that_has_gone(self):
+        # While both are on screen the window manager ties the host to the dialog and no
+        # longer to the player; and a caption would lie over the dialog.
+        self.card.show()
+        pause(20)
+        dialog = QDialog(self.window)
+        self.addCleanup(dialog.deleteLater)
+        dialog.open()
+        self.assertFalse(self.managed.isVisible())  # at once: the dialog's window shows next
+        self.managed.overlay_changed()  # a caption changes meanwhile
+        self.assertFalse(self.managed.isVisible())
+        dialog.close()
+        self.assertFalse(self.managed.isVisible())  # the dialog's window goes first
+        self.assertTrue(wait_until(self.managed.isVisible))
+        self.assertEqual(self.managed.geometry(), surface_rect(self.surface))
+
+    def test_it_leaves_with_the_window_and_while_another_page_hides_the_video(self):
+        pages = QStackedWidget()
+        player = QWidget()
+        self.surface.setParent(player)
+        QVBoxLayout(player).addWidget(self.surface)
+        library = QWidget()
+        pages.addWidget(player)
+        pages.addWidget(library)
+        self.window.setCentralWidget(pages)
+        pause(20)
+        self.follow()
+        self.assertTrue(self.managed.isVisible())
+        pages.setCurrentWidget(library)
+        pause(20)
+        self.assertFalse(self.managed.isVisible())
+        pages.setCurrentWidget(player)
+        self.assertTrue(wait_until(self.managed.isVisible))
+        self.window.showMinimized()
+        pause(30)
+        self.assertFalse(self.managed.isVisible())
+        self.window.showNormal()
+        self.assertTrue(wait_until(self.managed.isVisible))
+        self.window.hide()
+        pause(30)
+        self.assertFalse(self.managed.isVisible())
+
+    def test_showing_it_asks_the_window_manager_for_no_raise(self):
+        # A raise an application asks for can end as the window "demanding attention".
+        self.window.hide()
+        pause(30)
+        self.assertFalse(self.managed.isVisible())
+        with mock.patch.object(self.managed, "raise_") as raised:
+            self.window.show()
+            self.assertTrue(wait_until(self.managed.isVisible))
+            pause(SETTLE_CHECK_MS + 50)
+        raised.assert_not_called()
+
+    def test_before_each_show_it_is_untied_from_the_player_and_kept_out_of_window_lists(self):
+        # Tied to the player's window, the task bar would activate the host for the player's
+        # entry: a window that takes no focus, so the click would do nothing.
+        self.follow()
+        self.assertIsNone(self.managed.windowHandle().transientParent())
+        self.assertEqual(self.listed, [False])  # asked while it was not on screen yet
+        self.window.hide()
+        pause(30)
+        self.window.show()
+        self.assertTrue(wait_until(self.managed.isVisible))
+        self.assertIsNone(self.managed.windowHandle().transientParent())
+        self.assertEqual(self.listed, [False, False])
+
+    def test_a_press_on_it_while_another_window_is_active_activates_the_player(self):
+        # The window manager gives a click on a window that takes no focus to nobody.
+        self.card.show()
+        pause(20)
+        with (
+            mock.patch.object(self.window, "isActiveWindow", return_value=False),
+            mock.patch.object(self.window, "activateWindow") as activate,
+        ):
+            self.press()
+            activate.assert_called_once_with()
+        with (
+            mock.patch.object(self.window, "isActiveWindow", return_value=True),
+            mock.patch.object(self.window, "activateWindow") as activate,
+        ):
+            self.press()
+            activate.assert_not_called()
+
+    def test_one_minimized_with_the_player_comes_back_restored(self):
+        # The window manager minimizes it with the player; Qt hears of that once the host has
+        # hidden, and would show it minimized from then on.
+        self.follow()
+        self.window.hide()
+        pause(30)
+        self.managed.setWindowState(Qt.WindowState.WindowMinimized)
+        self.window.show()
+        self.assertTrue(wait_until(self.managed.isVisible))
+        self.assertTrue(self.managed.isMinimized())
+        self.assertTrue(wait_until(lambda: not self.managed.isMinimized()))
+        self.assertTrue(self.managed.isVisible())
+
+    def test_a_window_state_change_moves_it_once_when_the_events_are_through(self):
+        # Going fullscreen: the state, then the menu bar and the window manager's resizes.
+        self.card.show()
+        pause(20)
+        syncs = []
+        real_sync = self.managed.sync_geometry
+        with mock.patch.object(
+            self.managed, "sync_geometry", side_effect=lambda: syncs.append(1) or real_sync()
+        ):
+            self.managed.eventFilter(self.window, QEvent(QEvent.Type.WindowStateChange))
+            self.managed.eventFilter(self.window, QEvent(QEvent.Type.Resize))
+            self.managed.eventFilter(self.surface, QEvent(QEvent.Type.Resize))
+            self.assertEqual(syncs, [])
+            pause(20)
+            self.assertEqual(syncs, [1])
+
+    def test_where_the_window_manager_puts_it_as_it_shows_it_moves_back_over_the_video(self):
+        self.follow()
+        expected = surface_rect(self.surface)
+        self.managed.setGeometry(expected.translated(0, -14))  # centred on the player's frame
+        self.assertTrue(wait_until(lambda: self.managed.geometry() == expected))
+
+    def test_the_startup_fade_takes_it_along(self):
+        self.assertIn(self.managed, splash_helper.glued_layers(self.window))
+        self.assertIn(self.host, splash_helper.glued_layers(self.window))
+
+
+class ManagedPlatformTests(unittest.TestCase):
+    """Where the overlay window is a managed one: under XWayland, in a KDE Wayland session."""
+
+    KDE_WAYLAND = {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "KDE"}
+
+    def managed(self, platform, env):
+        cleared = {
+            name: ""
+            for name in (
+                "QITV_OVERLAY_WINDOW",
+                "XDG_SESSION_TYPE",
+                "WAYLAND_DISPLAY",
+                "XDG_CURRENT_DESKTOP",
+                "KDE_FULL_SESSION",
+            )
+        }
+        with (
+            mock.patch.dict(os.environ, {**cleared, **env}),
+            mock.patch.object(overlay_host.QGuiApplication, "platformName", return_value=platform),
+        ):
+            return overlay_host._x11_managed_platform()
+
+    def test_under_xwayland_in_a_kde_wayland_session(self):
+        self.assertTrue(self.managed("xcb", self.KDE_WAYLAND))
+        self.assertTrue(
+            self.managed("xcb", {"WAYLAND_DISPLAY": "wayland-0", "KDE_FULL_SESSION": "true"})
+        )
+        self.assertTrue(
+            self.managed(
+                "xcb", {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "ubuntu:kde"}
+            )
+        )
+
+    def test_not_on_other_desktops_nor_in_an_x11_session_nor_on_other_platforms(self):
+        self.assertFalse(
+            self.managed("xcb", {"XDG_SESSION_TYPE": "wayland", "XDG_CURRENT_DESKTOP": "GNOME"})
+        )
+        self.assertFalse(
+            self.managed("xcb", {"XDG_SESSION_TYPE": "x11", "XDG_CURRENT_DESKTOP": "KDE"})
+        )
+        self.assertFalse(self.managed("wayland", self.KDE_WAYLAND))
+        self.assertFalse(self.managed("offscreen", self.KDE_WAYLAND))
+
+    def test_the_environment_can_choose_either_window(self):
+        self.assertFalse(self.managed("xcb", {**self.KDE_WAYLAND, "QITV_OVERLAY_WINDOW": "bypass"}))
+        self.assertTrue(self.managed("xcb", {"QITV_OVERLAY_WINDOW": "managed"}))
+        self.assertFalse(self.managed("offscreen", {"QITV_OVERLAY_WINDOW": "managed"}))
+        self.assertTrue(self.managed("xcb", {**self.KDE_WAYLAND, "QITV_OVERLAY_WINDOW": "other"}))
 
 
 class PlatformReports(QObject):

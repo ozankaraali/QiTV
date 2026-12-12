@@ -24,6 +24,12 @@ library is used (no numpy in the captions runtime).
 a cutter may run longer than these defaults and lead in from the first voiced window before the
 held detector's first speech (`lookback`), its pieces carry their voiced windows, and the piece
 going on can be read (`open_piece`) or ended at a pause (`split_at`, `pause_between`).
+
+2026-12-11, the owner: "still some lines are skipping". The detector kept the level of the voice
+it had heard: a quiet line after a loud one was no speech to it (`Detectors` has it start over
+at each pause). And a voice too short for the held detector starts no piece: `Cutter.brief`
+counts those, or, asked to (`short_voices`: "but we have one word sentences like peki, tamam"),
+the cutter gives each as a piece of its own.
 """
 
 from __future__ import annotations
@@ -31,7 +37,7 @@ from __future__ import annotations
 from array import array
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 RATE = 16_000
 WINDOW = 512  # Silero's window at 16 kHz: 32 ms
@@ -51,6 +57,82 @@ MIN_MAX_S = 2.0
 # 2.9.5, with `is_voiced`: past this share of its length a piece ends at a pause this long
 EARLY_SHARE = 0.6
 PHRASE_PAUSE_S = 0.3
+BRIEF_WINDOWS = 3  # a voice of this many windows that no piece took in is counted (`brief`)
+# ... or, from its first voiced window to its last no longer than this, a piece of its own
+# (`Cutter.short_voices`); a line whose voice is this short is read as services.captions.growing
+# reads short lines
+SHORT_VOICE_S = 1.5
+# 2026-12-11: a voice the detector without the hold has followed for this many windows in a row
+# (0.64 s) is speech, whether the held one said so or not, until SUSTAINED_HOLD windows (half a
+# second, the held detector's own hold) have passed without it (`Detectors`)
+SUSTAINED_WINDOWS = 20
+SUSTAINED_HOLD = 16
+
+
+class Detectors:
+    """The voice detector twice (sherpa-onnx's `VadModel`): with its hold (`is_speech`) and
+    without (`is_voiced`), each window given to both, in that order.
+
+    Silero remembers how loud the voice it heard was. Measured 2026-12-11 (a Turkish voice, the
+    same four lines after one loud line): at a tenth of its level the held detector heard 3 of
+    them, at 0.07 one, at 0.04 none, whether they came 0.8 s or 10 s after it (30 s of silence
+    brought them back); the same lines alone, or after the detector was reset: all four, at
+    each level. A known script of 40 lines lost its six quiet ones that way. So once the held
+    detector lets go (no speech after speech: half a second of silence has passed, and neither
+    holds anything), both start over (`reset`): what comes next is heard as a run's first words
+    are.
+
+    And the held detector says speech only after a quarter second with no window under its
+    threshold: a quiet answer of 1.25 s, half a second after a loud line, never was speech to
+    it while the one without the hold followed it all the way (it starts after three windows
+    and keeps on a little under the threshold). So a voice that one has followed for
+    SUSTAINED_WINDOWS in a row is speech as well, and stays so over the pauses between words
+    (SUSTAINED_HOLD). Voices it followed that the held one never took for speech, the same
+    day: the quiet answer 39 windows, words said alone 3 to 15, sound effects (8 minutes) 14 at
+    most, instrument loops (68 minutes) 20 or more four times.
+
+    With both, through the Turkish model: the script's lines shown 38 of 40 (33 before), quiet
+    answers right after loud lines 5 of 6 (2), words said alone as before (a quarter of them:
+    too short for either rule; `Cutter.short_voices` and services.captions.growing's short
+    lines are for those). Nobody speaking: 68 minutes of instrument loops gave 92 pieces to
+    read (71) and no word either way; 8 minutes of alert sounds one after another 19 pieces
+    (12) and two one-word lines (one)."""
+
+    def __init__(self, held: Any, voiced: Any) -> None:
+        self._held = held
+        self._voiced = voiced
+        self._spoke = False
+        self.forgot = 0  # how often they started over
+        self._heard: Optional[bool] = None  # the voiced answer for the window `is_speech` had
+        self._run = 0  # voiced windows in a row
+        self._quiet = 0  # windows since the last voiced one
+        self._sustained = False
+
+    def is_speech(self, window: array) -> bool:
+        speech = bool(self._held.is_speech(window))
+        if self._spoke and not speech:
+            self._held.reset()
+            self._voiced.reset()
+            self.forgot += 1
+        self._spoke = speech
+        self._heard = self._hear(window)
+        return speech or self._sustained
+
+    def is_voiced(self, window: array) -> bool:
+        """The detector without the hold, for the window `is_speech` was just asked about (each
+        hears a window once); asked alone, it hears the window now."""
+        heard, self._heard = self._heard, None
+        return self._hear(window) if heard is None else heard
+
+    def _hear(self, window: array) -> bool:
+        voiced = bool(self._voiced.is_speech(window))
+        if voiced:
+            self._run, self._quiet = self._run + 1, 0
+            self._sustained = self._sustained or self._run >= SUSTAINED_WINDOWS
+        else:
+            self._run, self._quiet = 0, self._quiet + 1
+            self._sustained = self._sustained and self._quiet < SUSTAINED_HOLD
+        return voiced
 
 
 @dataclass
@@ -75,6 +157,7 @@ class Cutter:
         lead_in: float = LEAD_IN_S,
         longest: float = MAX_PIECE_S,
         lookback: float = 0.0,
+        short_voices: bool = False,
     ) -> None:
         self._is_speech = is_speech
         self._is_voiced = is_voiced  # the detector without its hold (2.9.5)
@@ -84,6 +167,13 @@ class Cutter:
         self._lookback = _windows(lookback) if lookback > 0 else 0
         self.longest = longest
         self.max_s = longest
+        # 2026-12-11: voices the held detector never took for speech (it wants a quarter second
+        # of it without a gap: "Dur!", "Yok.", "Ne?" said alone), BRIEF_WINDOWS long at least,
+        # that no piece took in. `short_voices`: one no longer than SHORT_VOICE_S is a piece of
+        # its own once END_PAUSE_S has passed after it (its speech share: of its voiced
+        # windows). The others are not read: `brief` counts them for the run's log.
+        self.short_voices = short_voices
+        self.brief = 0
         self.reset()
 
     def reset(self) -> None:
@@ -99,6 +189,8 @@ class Cutter:
         self._quiet = 0  # windows since the last voiced one
         self._floor = 0  # the earliest window the next piece may start at (the last one's end)
         self._await_voice = False  # ended at a phrase's pause: the next starts with a voice
+        self._voice = 0  # voiced windows since the last piece that none has taken in yet
+        self._voice_from = 0  # ... and the first of them
 
     def set_max(self, seconds: float) -> None:
         self.max_s = min(self.longest, max(MIN_MAX_S, seconds))
@@ -146,8 +238,10 @@ class Cutter:
         if self._piece is None:
             if not speech:
                 self._await_voice = False  # a real pause: the next starts as any
-            elif voiced or not self._await_voice:
+                return self._unheard(i, voiced)
+            if voiced or not self._await_voice:
                 self._await_voice = False
+                self._voice = 0  # (the piece leads in from it)
                 onset = i
                 for j in range(max(self._floor, i - self._lookback), i):
                     if self._voiced[j]:
@@ -185,6 +279,30 @@ class Cutter:
             return self._cut(start, at, split=True)
         return None
 
+    def _unheard(self, i: int, voiced: bool) -> Optional[Piece]:
+        """No piece going on, and no speech at window `i`. The voice heard meanwhile, once a
+        pause has ended it and no piece came of it: a short one is a piece of its own when
+        asked for (`short_voices`), any other is counted (`brief`)."""
+        if voiced:
+            if not self._voice:
+                self._voice_from = i
+            self._voice += 1
+            return None
+        if not self._voice or self._quiet < _windows(END_PAUSE_S):
+            return None
+        count, self._voice = self._voice, 0
+        if count < BRIEF_WINDOWS:
+            return None
+        first, end = self._voice_from, self._last_voiced + 1
+        if self.short_voices and end - first <= _windows(SHORT_VOICE_S):
+            start = max(self._floor, first - self._lead_in)
+            piece = self._cut(start, end + _windows(TAIL_S), by_voice=True)
+            if piece is not None:
+                self._floor = min(end + _windows(TAIL_S), len(self._flags))
+                return piece
+        self.brief += 1
+        return None
+
     def _end(self, start: int, end: int) -> Optional[Piece]:
         """The piece from `start` ends at a pause, at `end` (the next starts after it)."""
         self._floor = min(end, len(self._flags))
@@ -220,12 +338,15 @@ class Cutter:
                 run = 0
         return None if best is None else best + 1
 
-    def _cut(self, start: int, end: int, *, split: bool = False) -> Optional[Piece]:
+    def _cut(
+        self, start: int, end: int, *, split: bool = False, by_voice: bool = False
+    ) -> Optional[Piece]:
         end = min(end, len(self._flags))
         if end - start < _windows(MIN_PIECE_S) or self._buf_start is None:
             return None
         samples = self._buf[start * WINDOW : end * WINDOW]
-        speech = sum(self._flags[start:end])
+        # (`by_voice`: a voice the held detector never took for speech)
+        speech = sum((self._voiced if by_voice else self._flags)[start:end])
         return Piece(
             start=self._buf_start + start * WINDOW / RATE,
             end=self._buf_start + end * WINDOW / RATE,
@@ -301,6 +422,9 @@ class Cutter:
     def _trim(self) -> None:
         """Forget what no piece can still need."""
         keep = self._piece if self._piece is not None else len(self._flags) - self._lead_in
+        if self._piece is None and self.short_voices:
+            # (a short voice that has not ended yet, and the pause that ends it)
+            keep -= _windows(SHORT_VOICE_S) + _windows(END_PAUSE_S)
         keep = max(0, min(keep, len(self._flags)))
         if keep < _windows(10.0) or self._buf_start is None:
             return  # trim in steps, not per window
@@ -313,6 +437,7 @@ class Cutter:
             self._piece -= keep
         self._last_speech -= keep
         self._last_voiced -= keep
+        self._voice_from -= keep
         self._floor = max(0, self._floor - keep)
 
 

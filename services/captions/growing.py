@@ -45,6 +45,9 @@ end, two rows at most, six seconds at most).
   OVERLAP_S again (the word cut there is left to it, the words it reads again are not new).
 - The picture's pace (`time_left`): a picture that has not moved for a moment waits for the
   captions' distance (the live picture's "Starting captions…") and plays on at 1x from there.
+- 2026-12-11: a word or two said alone ("Peki.", "Tamam.") is read without the silence after
+  it, twice, and written when the readings agree (`short_lines`, with a model that gives word
+  times; the measurements are at SHORT_LEADS_S).
 """
 
 from __future__ import annotations
@@ -59,7 +62,15 @@ import time
 from typing import Optional
 import unicodedata
 
-from services.captions.pieces import RATE, WINDOW, Cutter, Piece
+from services.captions.pieces import (
+    BRIEF_WINDOWS,
+    END_PAUSE_S,
+    RATE,
+    SHORT_VOICE_S,
+    WINDOW,
+    Cutter,
+    Piece,
+)
 from services.captions.streaming import (  # where a line ends, and the picture's pace
     FIRST_WORD_S,
     HELD_AFTER_S,
@@ -92,6 +103,50 @@ OVERLAP_S = 1.5  # the next part reads this much of a part again: its last word 
 HELD_S = 3.0  # a reading's words are matched against the written words up to this much before
 # where it begins as their guessed times tell (the guesses can be a second or two off)
 CARRIED_WORDS = 12  # the words of a split part the next part's readings are matched against
+# 2026-12-11, the owner: "still some lines are skipping idk if there's a ai writing, or ui, or
+# silero vad issue". Nothing said where a line was lost: an utterance that gives no line is now
+# told to `dropped` with why (the captions process counts them in its log)
+LITTLE_SPEECH = "too little speech"
+PASSED = "behind the picture"
+NOTHING_WRITTEN = "nothing written"
+DIFFER = "two readings differ"
+# 2026-12-11, the owner: "but we have one word sentences like peki, tamam". A line whose voice
+# is no longer than pieces.SHORT_VOICE_S is read twice (`short_lines`), the sound ending
+# SHORT_TAIL_S after the voice and beginning each of SHORT_LEADS_S before it, and written when
+# both readings wrote the same letters. When they differ the piece is read whole as before, and
+# its words are written when it wrote what one of the two did. Measured that day with the
+# Turkish Parakeet, a synthetic voice:
+# - The silence after the voice is what loses a word said alone (26 words at three speeds, 78
+#   lines). The 35 the held detector never took for speech, read once with 0.2 s before the
+#   voice: 30 right with 0.1 s after it, 21 with 0.25 s, 7 with 0.4 s, 9 with 0.6 s. The 43 it
+#   took, read whole as before (the detector's hold and the piece's tail follow the voice, 0.6
+#   s and more): 27 right; with 0.1 s after: 42. Whole sentences do not care (a script of 40
+#   lines: 7 words of 169 wrong with 0.1 s, 6 with 0.25 s).
+# - One reading alone writes words nobody said: for the 116 short voices in 8 minutes of alert
+#   sounds and 68 minutes of instrument loops, a reading with 0.2 s before the voice wrote 19
+#   words, the two that must agree one ("Bu."), with the whole reading to side with one, two.
+#   The model's own sureness did not tell them apart.
+# - A quiet line after a loud one: the detector hears its voice late, and the shorter lead
+#   cuts into its first sound ("Buraya gel." read "oraya gel.", "Dur bir dakika." read "Bir
+#   dakika."): of 8 such lines 5 right by the two readings alone, 8 with the whole one.
+# - Short voices 0.6 s and more apart in one utterance (the held detector's hold joins what
+#   comes within about a second: "Gel!", "Anne!", "Hayır." 0.8 s apart) are each read so, on
+#   their own: read together the model wrote one of them or none. An utterance with a longer
+#   voice in it is read whole as before: a word between two sentences came out right 30 times
+#   of 31.
+# - Through the whole writer, before and now: the 78 words said alone 25 and 73 shown (16
+#   wrong words and none); 52 said 0.7 to 1.1 s apart 18 and 41; 80 lines of two and three
+#   words 66 and 78; the script of 40 lines 38 and 39; over music 32 and 33. Nobody speaking,
+#   76 minutes: two one-word lines before and now.
+# - With sound under the voice the model loses fewer words said alone to begin with (digital
+#   silence after one is its worst case): the same 78 over a noise floor 30 dB under the voice
+#   57 and 72 shown, over music 20 dB under it 54 and 70, 10 dB under it 56 and 64. Lines of
+#   two and three words over that music: 72 of 80 and 71, three lines nobody said and one.
+# - What it costs: quiet short answers right after loud lines, 53 of 68 shown before and 49
+#   now. The readings begin and end by the detector's voice, and a quiet first or last word
+#   is not always part of it ("Çok teşekkürler." read "Teşekkürler.", twice).
+SHORT_LEADS_S = (0.2, 0.1)
+SHORT_TAIL_S = 0.1
 
 
 def norm(word: str) -> str:
@@ -164,6 +219,12 @@ def joined_rest(written: str, heard: str, said_next: Sequence[str]) -> Optional[
                 tail = tail[1:]
             return tail or None
     return None
+
+
+def _letters(words: Sequence[Word]) -> str:
+    """What a reading wrote, as two readings of a short line are compared: its letters (the
+    same words cut otherwise, "Hiç bir yere" and "Hiçbir yere", are the same)."""
+    return "".join(norm(word.text) for word in words)
 
 
 def words_of(text: str) -> list[str]:
@@ -259,12 +320,26 @@ class GrowingWriter:
         decode_words: Optional[Callable[[array, float], list[Word]]] = None,
         min_speech_share: float = MIN_SPEECH_SHARE,
         margin_s: float = MARGIN_S,
+        dropped: Optional[Callable[[str, float, float], None]] = None,
+        short_lines: bool = False,
     ) -> None:
         self.decode = decode  # whole sound -> the model's text, already cleaned (guards)
+        # an utterance that gave no line: why (LITTLE_SPEECH, ...), its start and its end
+        self._dropped = dropped
+        self.ended = 0  # utterances (and their parts) that ended
         self._decode_words = decode_words  # optional: whole sound + offset -> native timed Words
         self._min_speech_share = min_speech_share
         self._margin_s = margin_s
-        self.cutter = Cutter(is_speech, is_voiced, longest=LONGEST_S, lookback=LOOKBACK_S)
+        # short lines read twice, and a short voice the held detector never took for speech
+        # read at all (SHORT_LEADS_S); the readings are told where they begin (`decode_words`)
+        self.short_lines = short_lines and decode_words is not None
+        self.cutter = Cutter(
+            is_speech,
+            is_voiced,
+            longest=LONGEST_S,
+            lookback=LOOKBACK_S,
+            short_voices=self.short_lines,
+        )
         self.viewer = viewer  # [position], the picture's timeline second
         self.clock = clock
         # a split part's end read again by the next part: where that begins, where its words
@@ -375,15 +450,24 @@ class GrowingWriter:
         if utterance is None or utterance.start != piece.start:
             utterance = self._new_utterance(piece)
         self._utterance = None
+        self.ended += 1
         passed = piece.end + PASSED_S < float(self.viewer[0])
         if piece.speech_share < self._min_speech_share or passed:
+            self._drop(LITTLE_SPEECH if not passed else PASSED, piece)
             return self._close(final=not piece.split)
-        if self._decode_words is not None:
+        voices = self._short_voices(utterance, piece)
+        if voices:
+            placed, differed = self._read_voices(piece, voices)
+            if differed and not placed:
+                return self._close(final=True)  # (told already: not "nothing written")
+        elif self._decode_words is not None:
             placed = self._new_timed_words(utterance, piece)
         else:
             new = self._new_words(utterance, piece)
             at, voiced = utterance.unwritten(piece)
             placed = place(new, at, voiced)
+        if not placed and not utterance.written and not utterance.carried:
+            self._drop(NOTHING_WRITTEN, piece)  # (no words of it before this reading either)
         if piece.overlap:
             # Split with no pause between words: its last word may be the one cut in two, so it
             # is left to the next part, which reads OVERLAP_S of this one again; the words it
@@ -399,6 +483,76 @@ class GrowingWriter:
             self._carry = (again, max(told_to, utterance.told_to), told[-CARRIED_WORDS:], left)
         self._pending += placed
         return self._close(final=not piece.split)
+
+    def _short_voices(self, utterance: _Utterance, piece: Piece) -> list[tuple[int, int]]:
+        """The voices of an utterance of short lines, each as its first voiced window in the
+        piece and the one after its last: END_PAUSE_S and more of no voice between two of them
+        (a window or two of voice alone is none). None when it is not one: not asked for, a
+        part of an utterance cut long, words of it written already, or a voice longer than
+        SHORT_VOICE_S in it (read whole)."""
+        if not self.short_lines or piece.split or utterance.written or utterance.carried:
+            return []
+        pause = round(END_PAUSE_S * RATE / WINDOW)
+        voices: list[list[int]] = []  # first window, the one after the last, voiced windows
+        for i, voiced in enumerate(piece.voiced):
+            if not voiced:
+                continue
+            if voices and i - voices[-1][1] < pause:
+                voices[-1][1:] = [i + 1, voices[-1][2] + 1]
+            else:
+                voices.append([i, i + 1, 1])
+        if any((end - first) * WINDOW > SHORT_VOICE_S * RATE for first, end, _count in voices):
+            return []
+        return [(first, end) for first, end, count in voices if count >= BRIEF_WINDOWS]
+
+    def _read_voices(self, piece: Piece, voices: list[tuple[int, int]]) -> tuple[list[Word], int]:
+        """The words of an utterance of short lines, each voice read on its own, and how many
+        of them were read two ways (told to `dropped`, each with its own time)."""
+        placed: list[Word] = []
+        differed = 0
+        for first, end in voices:
+            # (the piece whole holds every voice of it: it can side with a reading of its only one)
+            words = self._read_short(piece, first, end, whole=len(voices) == 1)
+            if words is None:
+                differed += 1
+                self._tell(
+                    DIFFER, piece.start + first * WINDOW / RATE, piece.start + end * WINDOW / RATE
+                )
+            else:
+                placed += words
+        return placed, differed
+
+    def _read_short(self, piece: Piece, first: int, end: int, whole: bool) -> Optional[list[Word]]:
+        """A short line read twice, from each of SHORT_LEADS_S before its voice (the piece's
+        windows `first` to `end`) to SHORT_TAIL_S after it: the first reading's words when both
+        wrote the same letters (none when neither wrote any). When they differ, and `whole`,
+        the piece read whole: its words when it wrote what one of the two did. Else None."""
+        to = min(len(piece.samples), end * WINDOW + round(SHORT_TAIL_S * RATE))
+        readings: list[list[Word]] = []
+        for lead in SHORT_LEADS_S:
+            begin = max(0, first * WINDOW - round(lead * RATE))
+            readings.append(self._timed(piece, begin, to))
+        once, again = (_letters(words) for words in readings)
+        if once == again:
+            return readings[0]
+        third = self._timed(piece, 0, len(piece.samples)) if whole else []
+        return third if third and _letters(third) in (once, again) else None
+
+    def _timed(self, piece: Piece, begin: int, to: int) -> list[Word]:
+        """A reading of the piece's samples from `begin` to `to`, its words inside the piece."""
+        begins = piece.start + begin / RATE
+        words = self._read_timed(piece.samples[begin:to], begins)
+        for word in words:
+            word.start = max(begins, min(piece.end, word.start))
+            word.end = max(word.start, min(piece.end, word.end))
+        return words
+
+    def _tell(self, why: str, start: float, end: float) -> None:
+        if self._dropped is not None:
+            self._dropped(why, start, end)
+
+    def _drop(self, why: str, piece: Piece) -> None:
+        self._tell(why, piece.start, piece.end)
 
     def _close(self, final: bool) -> list[tuple[str, float, float]]:
         self._pending_final = final

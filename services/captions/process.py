@@ -4,7 +4,7 @@ Like the time-shift helper (services.live.engine): a "spawn" child (frozen build
 main.py's freeze_support), a duplex Pipe, and a supervisor QThread that sends what the GUI
 queued and relays what the child says as a Qt signal, queued to the GUI thread: the GUI never
 waits on the pipe. A child that dies is reported (`failed`), not restarted: the controller
-decides.
+decides. One told to quit is listened to until it ends, for what it still logs (a run's counts).
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import queue
+import time
 from typing import Any, Optional
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal
@@ -31,6 +32,11 @@ def caption_of(message: tuple) -> tuple[int, float, float, str, list, str]:
     parts = list(message[5] or ()) if len(message) > 5 else []
     original = str(message[6] or "") if len(message) > 6 else ""
     return int(message[1]), float(message[2]), float(message[3]), message[4], parts, original
+
+
+def _log(message: tuple) -> None:
+    """A ("log", level, text) of the child's in this process's log."""
+    logger.log(int(message[1]), "captions: %s", message[2])
 
 
 class _Supervisor(QThread):
@@ -70,7 +76,10 @@ class _Supervisor(QThread):
             if not self._process.is_alive():
                 self.message.emit(self._serial, ("failed", "gone"))
                 break
-        self._process.join(_QUIT_GRACE_S)
+        ends = time.monotonic() + _QUIT_GRACE_S
+        if quitting:
+            self._last_words(ends)
+        self._process.join(max(0.0, ends - time.monotonic()))
         if self._process.is_alive():
             self._process.kill()
             self._process.join(1.0)
@@ -78,6 +87,27 @@ class _Supervisor(QThread):
             self._conn.close()
         except OSError:
             pass
+
+    def _last_words(self, ends: float) -> None:
+        """What the child logs as it quits, until it has ended or `ends`: a run writes its
+        counts as it stops (services.captions.worker's tally), and nothing read them once
+        "quit" was sent (2026-12-12: a run closed with the app after three minutes left none
+        in the log). They go to the log from here: the GUI may be closing and hears no more
+        signals, and nothing else a child says as it quits is passed on."""
+        while time.monotonic() < ends:
+            try:
+                if self._conn.poll(_POLL_S):
+                    message = self._conn.recv()
+                elif self._process.is_alive():
+                    continue
+                elif self._conn.poll(0):  # said as it ended
+                    message = self._conn.recv()
+                else:
+                    return
+            except EOFError, OSError:
+                return
+            if message and message[0] == "log":
+                _log(message)
 
     def _send(self, item: tuple) -> None:
         try:
@@ -204,4 +234,4 @@ class CaptionsProcess(QObject):
                 self._supervisor = None
             self.failed.emit(str(message[1]))
         elif kind == "log":
-            logger.log(int(message[1]), "captions: %s", message[2])
+            _log(message)

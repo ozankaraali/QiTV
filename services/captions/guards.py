@@ -88,11 +88,24 @@ def token_cap(seconds: float, language: str | None = "") -> int:
     return int(TOKENS_BASE + TOKENS_PER_S * rate * max(0.0, seconds))
 
 
+def _written(text: str) -> str:
+    """`text` without the model's heading."""
+    return " ".join(_HEADING.sub("", text).replace("<asr_text>", " ").split())
+
+
+def blank(text: str) -> bool:
+    """The model wrote no words: nothing, a lone "." over music, its heading alone, or its
+    prompt's own words. (`clean()` gives "" for these and for words it drops: the run's log
+    tells the two apart, 2026-12-11.)"""
+    text = _written(text)
+    return not any(c.isalnum() for c in text) or bool(_ROLE_WORDS.fullmatch(text))
+
+
 def clean(text: str) -> str:
     """`text` without what nobody said; "" when nothing is left."""
-    text = " ".join(_HEADING.sub("", text).replace("<asr_text>", " ").split())
-    if not any(c.isalnum() for c in text) or _ROLE_WORDS.fullmatch(text):
+    if blank(text):
         return ""  # nothing said (a lone "." over music), or the prompt's own words
+    text = _written(text)
     if _FALSE_CAPTIONS.search(text) or _outro_only(text):
         return ""
     if _looped(text):

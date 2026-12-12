@@ -615,12 +615,14 @@ def ease_in_out() -> QEasingCurve:
 
 
 def glued_layers(window: QWidget) -> list[QWidget]:
-    """The window's own top-levels that show with it: its Tool windows (the player page's
-    OverlayHost, glued over the video)."""
+    """The window's own top-levels that show with it: the player page's OverlayHost, glued over
+    the video (a Tool window; a splash by type where the window manager stacks it with the
+    player: ui/overlay_host.py)."""
+    glued = (Qt.WindowType.Tool, Qt.WindowType.SplashScreen)
     return [
         child
         for child in window.findChildren(QWidget)
-        if child.isWindow() and child.windowType() == Qt.WindowType.Tool
+        if child.isWindow() and child.windowType() in glued
     ]
 
 

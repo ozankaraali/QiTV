@@ -1,12 +1,14 @@
 """Translucent window glued over the video surface; parent of every overlay (spec §5.7)."""
 
 import logging
+import os
 
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QRegion, QWindow
 from PySide6.QtWidgets import QApplication, QWidget
 from shiboken6 import isValid
 
+from ui import x11_window
 from ui.macos_window import animates_restore, attach_child_window
 from ui.overlays.base import Overlay
 from ui.pointer import PointerInput
@@ -24,6 +26,9 @@ _TRACKED = {
 # Should that report never come, the overlays return after this long anyway.
 RESTORE_REPORT_MS = 2000
 SETTLE_CHECK_MS = 150  # after a window state change, visibility is checked once more
+# The X11 overlay window, whatever the session: "managed" or "bypass" (_x11_managed_platform).
+OVERLAY_WINDOW_ENV = "QITV_OVERLAY_WINDOW"
+_IDLE_MASK = QRect(0, 0, 1, 1)  # a managed host with nothing to show: a mask is never empty
 
 
 def _embedded_platform() -> bool:
@@ -38,8 +43,37 @@ def _x11_bypass_platform() -> bool:
     inside the screen work area when the player is dragged partially off-screen or goes
     fullscreen (snapping overlays away and flickering on fullscreen transitions). Using an
     override-redirect window keeps exact pixel alignment everywhere; visibility follows the
-    followed window's activation so overlays never float over other apps."""
+    followed window's activation so overlays never float over other apps. (Not in a KDE
+    Wayland session: _x11_managed_platform.)"""
     return QGuiApplication.platformName() == "xcb"
+
+
+def _x11_managed_platform() -> bool:
+    """Under XWayland in a KDE Wayland session the host is a window KWin manages.
+
+    KWin stacks an override-redirect X11 window above every Wayland popup: over the menu a
+    right-click on a panel item opens (which does not deactivate the player, so the host
+    stayed), whose clicks the host then took. A managed window that is transient for the
+    app's windows is kept just above the player in whatever layer that is (fullscreen, Keep
+    on Top) and under all that is above the player: one window with it, also while another
+    app is active.
+
+    It is a splash by type: the managed type KWin neither clamps into the work area (why
+    2.16.6 left the Tool window) nor resizes, animates or lists in its switcher. It is
+    transient for the group, not for the player's window: the task bar activates a window's
+    child in its place, and a child that takes no focus is not activated at all.
+
+    QITV_OVERLAY_WINDOW=managed or =bypass chooses, on any X11 desktop."""
+    if QGuiApplication.platformName() != "xcb":
+        return False
+    choice = os.environ.get(OVERLAY_WINDOW_ENV, "").strip().lower()
+    if choice in ("managed", "bypass"):
+        return choice == "managed"
+    session = os.environ.get("XDG_SESSION_TYPE", "").strip().lower()
+    wayland = session == "wayland" or (not session and bool(os.environ.get("WAYLAND_DISPLAY")))
+    desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    kde = "KDE" in desktops or os.environ.get("KDE_FULL_SESSION", "").strip().lower() == "true"
+    return wayland and kde
 
 
 class OverlayHost(QWidget):
@@ -53,12 +87,14 @@ class OverlayHost(QWidget):
 
     def __init__(self, window: QWidget, surface: QWidget):
         self._embedded = _embedded_platform() and window is not surface
-        self._bypass_wm = not self._embedded and _x11_bypass_platform()
+        self._managed = not self._embedded and _x11_managed_platform()
+        self._bypass_wm = not self._embedded and not self._managed and _x11_bypass_platform()
+        self._x11 = self._managed or self._bypass_wm
         if self._embedded:
             super().__init__(surface)
         else:
             flags = (
-                Qt.WindowType.Tool
+                (Qt.WindowType.SplashScreen if self._managed else Qt.WindowType.Tool)
                 | Qt.WindowType.FramelessWindowHint
                 | Qt.WindowType.NoDropShadowWindowHint
                 | Qt.WindowType.WindowDoesNotAcceptFocus
@@ -85,6 +121,7 @@ class OverlayHost(QWidget):
         # counts as in the Dock here, whatever Qt's state says (see _update_visibility).
         self._in_dock = False
         self._platform: QWindow | None = None  # the window's QWindow: it gets the report
+        self._handle: QWindow | None = None  # managed: its own QWindow, for the presses on it
         self._report_wait = QTimer(self)
         self._report_wait.setSingleShot(True)
         self._report_wait.setInterval(RESTORE_REPORT_MS)
@@ -279,7 +316,8 @@ class OverlayHost(QWidget):
             self._drift_target = None
         self._update_mask(repaint=resized)
 
-    def _update_mask(self, repaint: bool = False) -> None:
+    def _shown_region(self) -> QRegion:
+        """What the visible overlays cover, less the hole wherever no overlay claims it."""
         region, claims = QRegion(), QRegion()
         for widget in self.visible_overlays():
             part = (
@@ -298,6 +336,10 @@ class OverlayHost(QWidget):
                 claims = claims.united(part)
         if not self._hole.isEmpty():
             region = region.subtracted(QRegion(self._hole).subtracted(claims))
+        return region
+
+    def _update_mask(self, repaint: bool = False) -> None:
+        region = self._shown_region()
         # Qt repaints nothing when a window's mask changes (only a child widget's): what an
         # overlay that hid painted would stay in the window's buffers outside the mask, and
         # show again wherever the mask grows next (2.9: the download question came back over
@@ -315,7 +357,9 @@ class OverlayHost(QWidget):
         if not leaving.isEmpty() and self.isVisible():
             self.repaint(leaving)
         if region.isEmpty():
-            return
+            if not self._managed:
+                return
+            region = QRegion(_IDLE_MASK)  # it stays on screen: a pixel, with nothing painted
         changed = region != self.mask()
         if changed:
             self.setMask(region)
@@ -327,6 +371,9 @@ class OverlayHost(QWidget):
             isValid(self._window) and self._window.isVisible() and not self._window.isMinimized()
         ):
             return False
+        if self._managed:
+            # Away while a dialog of the app is up (a file dialog): see _managed_event.
+            return QApplication.activeModalWidget() is None
         if self._bypass_wm:
             # Never float an override-redirect host above a modal QFileDialog or native QMenu.
             if (
@@ -367,9 +414,28 @@ class OverlayHost(QWidget):
             and self._window_shown()
             and self._surface_shown()
         ):
+            if self._managed and self.isMinimized():
+                # KWin minimizes it with the player. Qt hears of that once the host has hidden
+                # with the player, and would show it minimized from then on.
+                self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
             target = self._surface_rect()
             if self._drift_target is None or target != self._drift_target:
                 self.sync_geometry()
+
+    def _unlist(self) -> None:
+        """Managed, before each show: the host is no child of the player's window to the
+        window manager (Qt names the app's group instead: see _x11_managed_platform), and asks
+        to be in no window list. Its QWindow is watched for presses (_managed_event)."""
+        self.winId()  # its X11 window, if it had none yet
+        handle = self.windowHandle()
+        if handle is None:
+            return
+        if handle is not self._handle:
+            handle.installEventFilter(self)
+            self._handle = handle
+        if handle.transientParent() is not None:
+            handle.setTransientParent(None)  # type: ignore[arg-type]  # Qt's "none"
+        x11_window.skip_window_lists(self)
 
     def _settled(self) -> None:
         if isValid(self) and isValid(self._window) and isValid(self._surface):
@@ -386,7 +452,13 @@ class OverlayHost(QWidget):
             self._update_visibility()
 
     def _update_visibility(self, *, synced: bool = False) -> None:
-        wanted = bool(self.visible_overlays()) and self._window_shown() and self._surface_shown()
+        # Managed, it stays on screen with nothing to show (_IDLE_MASK): each time it shows,
+        # KWin places it anew (over the middle of the player) before it can be moved back.
+        wanted = (
+            (self._managed or bool(self.visible_overlays()))
+            and self._window_shown()
+            and self._surface_shown()
+        )
         # Qt says restored, macOS has not: it reports a restore once the window has landed,
         # but Qt reports one it asked for (showNormal()) at once. Shown now, the overlays sat
         # in their final place while the window still flew out of the Dock.
@@ -396,41 +468,74 @@ class OverlayHost(QWidget):
         elif not self._report_wait.isActive():
             self._report_wait.start()
         if wanted and not waiting:
-            if not synced and not (
-                self._bypass_wm and self.isVisible() and self._resync.isActive()
-            ):
+            if not synced and not (self._x11 and self.isVisible() and self._resync.isActive()):
                 self.sync_geometry()
             if not self.isVisible():
-                self.show()
-                if self._embedded:
-                    self.raise_()
-                else:
-                    # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can
-                    # synchronously shrink/move its NSWindow back to its creation frame (100×30
-                    # centred on the screen). Snap back before attaching and before painting.
-                    if self.geometry() != self._surface_rect():
-                        self.sync_geometry()
-                    # On every show: macOS drops a child window from its parent when the child
-                    # is ordered out. A child is ordered above its parent: no raise there, since
-                    # on macOS raise_() activates QiTV, and an overlay shown over the inactive
-                    # window (a wheel zap's banner) must not take the focus from another app.
-                    if not attach_child_window(self._window, self):
-                        self.raise_()
-                        # X11/XWayland window managers (e.g. KWin) can apply initial placement
-                        # asynchronously right after map: re-check once the WM has settled.
-                        self._move_settle.start()
-                    if self.geometry() != self._surface_rect():
-                        self.sync_geometry()
+                self._show_over_video()
         elif self.isVisible():
             self._resync.stop()
             self._move_settle.stop()
             self.hide()
 
+    def _show_over_video(self) -> None:
+        """Show the host, hidden until now, where sync_geometry has put it."""
+        if self._managed:
+            self._unlist()
+        self.show()
+        if self._embedded:
+            self.raise_()
+            return
+        # macOS (Qt 6.11): showing a hidden Tool panel over a fullscreen Space can
+        # synchronously shrink/move its NSWindow back to its creation frame (100×30 centred
+        # on the screen). Snap back before attaching and before painting.
+        if self.geometry() != self._surface_rect():
+            self.sync_geometry()
+        if self._managed:
+            # No raise: KWin keeps it over the player, and a raise an application asks for
+            # can end as a window that demands attention. KWin places it as it maps it:
+            # re-check once that has settled.
+            self._move_settle.start()
+        elif not attach_child_window(self._window, self):
+            # On every show: macOS drops a child window from its parent when the child is
+            # ordered out. A child is ordered above its parent: no raise there, since on
+            # macOS raise_() activates QiTV, and an overlay shown over the inactive window
+            # (a wheel zap's banner) must not take the focus from another app.
+            self.raise_()
+            # X11/XWayland window managers (e.g. KWin) can apply initial placement
+            # asynchronously right after map: re-check once the WM has settled.
+            self._move_settle.start()
+        if self.geometry() != self._surface_rect():
+            self.sync_geometry()
+
+    def _managed_event(self, obj, kind) -> bool:
+        """Managed: a press on the host's own window, or the player's window blocked or freed
+        by a dialog of the app. True if the event was of those objects and kinds."""
+        if obj is self._handle:
+            # KWin gives a click on a window that takes no focus to nobody, so a press on an
+            # overlay while another app is active left the player inactive.
+            if kind == QEvent.Type.MouseButtonPress and not self._window.isActiveWindow():
+                self._window.activateWindow()
+            return True
+        if obj is not self._window:
+            return False
+        if kind == QEvent.Type.WindowBlocked:
+            # A dialog of the app opens (Qt tells the window before the dialog's own window
+            # shows): the host leaves first. On screen together, KWin ties the host to the
+            # dialog and no longer to the player, and a caption would lie over the dialog.
+            self._update_visibility()
+            return True
+        if kind == QEvent.Type.WindowUnblocked:
+            self._settle_check.start()  # back once the dialog's window has gone
+            return True
+        return False
+
     def eventFilter(self, obj, event):
         if not (isValid(self) and isValid(self._window) and isValid(self._surface)):
             return False
         kind = event.type()
-        if obj is self._platform and kind == QEvent.Type.WindowStateChange:
+        if self._managed and self._managed_event(obj, kind):
+            pass
+        elif obj is self._platform and kind == QEvent.Type.WindowStateChange:
             # The platform's report (spontaneous): the window has left the Dock.
             if event.spontaneous() and not (obj.windowStates() & Qt.WindowState.WindowMinimized):
                 self._left_dock()
@@ -451,7 +556,7 @@ class OverlayHost(QWidget):
             self._drift_target = None
             synced = False
             if (
-                self._bypass_wm
+                self._x11
                 and self.isVisible()
                 and (
                     (obj is self._window and kind == QEvent.Type.WindowStateChange)

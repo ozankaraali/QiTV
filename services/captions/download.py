@@ -6,7 +6,8 @@ on a QThread: each streams to "<name>.part", resumes with an HTTP Range after a 
 connection (and in a later run), is checked against its pinned size and sha256, then takes its
 name. Archives (the small tier's tar.bz2, the runtime's wheels) are extracted once everything
 has arrived, and each download is recorded in verified.json as it lands. `cancel()` keeps the
-".part" files, so the next start resumes them.
+".part" files, so the next start resumes them, and an archive it stopped the unpacking of, so
+the next start unpacks it again without downloading it.
 
 The signals reach the GUI thread as `services.update_checker.start_download`'s do
 (`QTimer.singleShot(0, <GUI object>, …)` from the worker; the thread released through
@@ -23,6 +24,7 @@ import re
 import shutil
 import tarfile
 import threading
+import time
 from typing import Any, Callable, Optional
 import zipfile
 
@@ -64,6 +66,14 @@ SPARE_BYTES = 200 * 1024 * 1024  # left free on the disk after the download and 
 WHEEL_GROWTH = 4  # a wheel takes about this many times its size once extracted (at most)
 
 _MB = 1024 * 1024
+# 2.17.1: a tar.bz2 is read, and its files are written, this much at a time. Each read, each
+# bzip2 call and each write gives up the GIL, and gets it back only after Python's switch
+# interval (5 ms) while another thread runs Python. At tarfile's own 10 KB a read and 16 KB a
+# write the 0.6B's 880 MB archive is some 230,000 such waits: on an arm64 Mac (2026-12-10) 32 s
+# with nothing else running, 1.5 MB/s (10 minutes) beside a busy thread; 47 s at 4 MB. A
+# cancel is seen a block later.
+UNPACK_BLOCK = 4 * _MB
+UNPACK_LOG_S = 10.0  # the log says how far an unpacking is, at most this often
 _CONTENT_RANGE = re.compile(r"bytes\s+(\d+)-")
 
 
@@ -105,27 +115,77 @@ def _hash_into(path: Path, hasher: Any, cancelled: Callable[[], bool]) -> None:
 # ---- unpacking ----------------------------------------------------------------------------
 
 
+class _Archive:
+    """An archive's bytes as tarfile's stream asks for them: `progress(done, total)` after
+    each read, Cancelled at the first read after `cancelled()` says so (in the middle of a
+    file too: the stream reads on through each one)."""
+
+    def __init__(
+        self,
+        raw: Any,
+        total: int,
+        cancelled: Callable[[], bool],
+        progress: Callable[[int, int], None],
+    ) -> None:
+        self._raw = raw
+        self._total = total
+        self._cancelled = cancelled
+        self._progress = progress
+        self._done = 0
+
+    def read(self, size: int) -> bytes:
+        if self._cancelled():
+            raise Cancelled
+        data: bytes = self._raw.read(size)
+        if data:
+            self._done += len(data)
+            self._progress(self._done, self._total)
+        return data
+
+
 def extract_tar_bz2(
     archive: Path,
     folder: Path,
     cancelled: Callable[[], bool] = lambda: False,
     skip: tuple[str, ...] = SKIPPED_IN_ARCHIVE,
+    progress: Callable[[int, int], None] = lambda _done, _total: None,
 ) -> None:
     """Unpack a release tarball into `folder` without its top folder, leaving out the
     folders named in `skip` and anything but files and folders (tarfile's "data" filter
-    refuses what would land outside `folder`)."""
+    refuses what would land outside `folder`). UNPACK_BLOCK at a time: `progress(done, total)`
+    says how much of the archive was read after each block, and a cancel stops it there (the
+    file it was writing stays, cut short: the next unpacking writes it again)."""
     folder.mkdir(parents=True, exist_ok=True)
-    with tarfile.open(archive, "r|bz2") as tar:
-        for member in tar:
-            if cancelled():
-                raise Cancelled
-            parts = PurePosixPath(member.name).parts
-            if parts[:1] == ("/",):
-                parts = parts[1:]
-            inner = parts[1:]
-            if not inner or inner[0] in skip or not (member.isfile() or member.isdir()):
-                continue
-            tar.extract(member.replace(name="/".join(inner), deep=False), folder, filter="data")
+    block = UNPACK_BLOCK
+    with open(archive, "rb", buffering=0) as raw:
+        source = _Archive(raw, os.fstat(raw.fileno()).st_size, cancelled, progress)
+        with tarfile.open(fileobj=source, mode="r|bz2", bufsize=block, copybufsize=block) as tar:
+            for member in tar:
+                if cancelled():
+                    raise Cancelled
+                parts = PurePosixPath(member.name).parts
+                if parts[:1] == ("/",):
+                    parts = parts[1:]
+                inner = parts[1:]
+                if not inner or inner[0] in skip or not (member.isfile() or member.isdir()):
+                    continue
+                renamed = member.replace(name="/".join(inner), deep=False)
+                tar.extract(renamed, folder, filter="data")
+
+
+def _unpack_log(name: str) -> Callable[[int, int], None]:
+    """`extract_tar_bz2`'s progress for the log: how far it is, at most every UNPACK_LOG_S (a
+    slow unpacking shows as one, not as a stuck one)."""
+    said = time.monotonic()
+
+    def progress(done: int, total: int) -> None:
+        nonlocal said
+        now = time.monotonic()
+        if total > 0 and now - said >= UNPACK_LOG_S:
+            said = now
+            logger.info("AI captions: unpacking %s: %d%%", name, 100 * done // total)
+
+    return progress
 
 
 def _wheel_entry(name: str) -> Optional[str]:
@@ -386,16 +446,18 @@ class _DownloadWorker(QObject):
         return offset
 
     def _unpack(self, download: Download) -> None:
-        archive = download.target
-        logger.info("AI captions: unpacking %s", download.file.path)
+        archive, name = download.target, download.file.path
+        logger.info("AI captions: unpacking %s", name)
+        started = time.monotonic()
         if download.file.extract == EXTRACT_TAR_BZ2:
-            extract_tar_bz2(archive, download.folder, self._cancelled)
+            extract_tar_bz2(archive, download.folder, self._cancelled, progress=_unpack_log(name))
         elif download.file.extract == EXTRACT_WHEEL:
             extract_wheel(archive, download.folder, self._cancelled)
         if not has_contents(download.folder, download.contents):
-            raise Damaged(f"{download.file.path}: not the files expected")
+            raise Damaged(f"{name}: not the files expected")
         mark_verified(self._root, download.key(self._root), download.file.sha256)
         archive.unlink(missing_ok=True)
+        logger.info("AI captions: unpacked %s in %.0f s", name, time.monotonic() - started)
 
 
 # ---- the GUI side -------------------------------------------------------------------------
@@ -435,8 +497,9 @@ class CaptionsDownload(QObject):
         return self._worker is not None
 
     def cancel(self) -> None:
-        """Stop soon (within a read of the network or disk); `failed(CANCELLED)` follows.
-        The unfinished file stays for the next start to resume."""
+        """Stop soon (within a read of the network or disk, a block of an archive being
+        unpacked); `failed(CANCELLED)` follows. The unfinished file stays for the next start
+        to resume."""
         if self._worker is not None:
             self._worker.cancel()
 

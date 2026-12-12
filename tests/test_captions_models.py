@@ -382,6 +382,81 @@ class ExtractionTests(DownloadTestCase):
             models.read_verified(self.root), {"qwen3-asr-0.6b/model.tar.bz2": archive.sha256}
         )
 
+    def big_archive(self, size: int = 1_500_000) -> tuple[Path, bytes]:
+        """An archive of one file that bzip2 can't shrink (as a model's weights), on disk."""
+        body = blob(size, seed=11)
+        archive = self.root / "big.tar.bz2"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_bytes(tar_bz2({"top/decoder.int8.onnx": body}))
+        return archive, body
+
+    def test_a_tar_bz2_is_read_a_large_block_at_a_time(self):
+        # 2.17.1: at tarfile's own 10 KB a read the 880 MB archive took some 230,000 turns
+        # with the GUI thread (each one up to 5 ms while it runs Python): minutes for 30 s
+        archive, body = self.big_archive()
+        size = archive.stat().st_size
+        seen: list[tuple[int, int]] = []
+        with mock.patch.object(download, "UNPACK_BLOCK", 256 * 1024):
+            download.extract_tar_bz2(
+                archive, self.root / "out", progress=lambda done, total: seen.append((done, total))
+            )
+        self.assertEqual((self.root / "out" / "decoder.int8.onnx").read_bytes(), body)
+        self.assertEqual(seen[-1], (size, size))
+        self.assertEqual([done for done, _total in seen], sorted(done for done, _total in seen))
+        self.assertLessEqual(len(seen), size // (256 * 1024) + 2)  # a block a read, no smaller
+
+    def test_cancel_stops_the_unpacking_within_a_file(self):
+        # 2.17.1: cancel() was only seen between two files, and the 0.6B's decoder is 756 MB
+        archive, _body = self.big_archive()
+        size = archive.stat().st_size
+        seen: list[int] = []
+        with mock.patch.object(download, "UNPACK_BLOCK", 64 * 1024):
+            with self.assertRaises(download.Cancelled):
+                download.extract_tar_bz2(
+                    archive,
+                    self.root / "out",
+                    cancelled=lambda: bool(seen) and seen[-1] >= 300_000,
+                    progress=lambda done, _total: seen.append(done),
+                )
+        self.assertLess(seen[-1], size // 2)  # stopped there, not at the file's end
+
+    def test_a_cancel_while_unpacking_keeps_the_archive_for_the_next_start(self):
+        archive, body = self.big_archive()
+        data = archive.read_bytes()
+        archive.unlink()
+        file = self.remote("model.tar.bz2", data, extract=models.EXTRACT_TAR_BZ2)
+        folder = self.root / "qwen3-asr-0.6b"
+        plan = [Download(folder, file, (("decoder.int8.onnx", len(body)),))]
+        job = CaptionsDownload(root=self.root, plan=lambda _tier: plan)
+        seen = _Recorder(job)
+        unpack = download.extract_tar_bz2
+
+        def cancelled_two_blocks_in(archive, folder, cancelled, **_more):
+            blocks: list[int] = []
+
+            def progress(done: int, _total: int) -> None:
+                blocks.append(done)
+                if len(blocks) == 2:
+                    job.cancel()
+
+            unpack(archive, folder, cancelled, progress=progress)
+
+        with (
+            mock.patch.object(download, "UNPACK_BLOCK", 64 * 1024),
+            mock.patch.object(download, "extract_tar_bz2", cancelled_two_blocks_in),
+        ):
+            self.assertTrue(job.start("small"))
+            self.wait_until(seen.ended)
+        self.assertEqual(seen.failed, [CANCELLED])
+        self.assertTrue((folder / "model.tar.bz2").is_file())  # unpacked again, not downloaded
+        self.assertEqual(models.read_verified(self.root), {})
+
+        requests = len(self.server.requests)
+        self.assertTrue(job.start("small"))
+        self.wait_until(lambda: seen.finished == 1)
+        self.assertEqual(len(self.server.requests), requests)
+        self.assertEqual((folder / "decoder.int8.onnx").read_bytes(), body)
+
     def test_an_archive_without_the_expected_files_fails(self):
         archive = self.remote(
             "other.tar.bz2", tar_bz2({"top/x.onnx": b"x"}), extract=models.EXTRACT_TAR_BZ2

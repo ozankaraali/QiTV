@@ -39,7 +39,7 @@ or URL crosses: URLs carry the session token.
 from __future__ import annotations
 
 from array import array
-from collections import deque
+from collections import Counter, deque
 from dataclasses import dataclass, field
 import logging
 import multiprocessing
@@ -54,12 +54,12 @@ from typing import Any, Optional, Sequence
 import urllib.request
 
 from services.captions import guards, numbers_tr, text_language
-from services.captions.growing import GrowingWriter
+from services.captions.growing import LITTLE_SPEECH, NOTHING_WRITTEN, PASSED, GrowingWriter
 from services.captions.languages import COHERE, EUROPEAN, QWEN_LANGUAGES, iso_code
 from services.captions.mt_languages import needs_context, source_for, words_in
 from services.captions.parakeet_reading import ParakeetReader, load_transducer
 from services.captions.parts import parts_of
-from services.captions.pieces import END_PAUSE_S, MAX_PIECE_S, Cutter, Piece
+from services.captions.pieces import END_PAUSE_S, MAX_PIECE_S, Cutter, Detectors, Piece
 from services.captions.stream_clock import StreamClock, TsTimes
 from services.captions.streaming import (
     FIRST_WORD_S,
@@ -80,6 +80,20 @@ _PASSED_S = 1.0  # a piece the picture passed by this much is not recognized (it
 _READ_TIMEOUT_S = 15.0
 _OWNER_GRACE_S = 0.5
 _AHEAD_MAX_S = 60.0  # read no further ahead of the picture (far behind live: the ring holds it)
+# 2026-12-11, the owner: "still some lines are skipping idk if there's a ai writing, or ui, or
+# silero vad issue", and the log could not tell: a line was lost in a dozen places, none said so.
+# Each run now counts what became of its sound (`_Run.tally`) and says it in the log when it
+# stops and every TALLY_S; Settings' detailed log names each utterance that gave no line. Why
+# one gave none: growing's LITTLE_SPEECH, PASSED and NOTHING_WRITTEN, and these
+GUARDED = "dropped by the guards"
+OTHER_LETTERS = "in another language's letters"
+FAILED = "the reading failed"
+NO_LANGUAGE = "the language not known yet"
+# ... and of the lines written: after the picture got to their first word, and of those after it
+# got to their end (the first lines after a tune are, when the picture was ahead of their sound)
+LATE, TOO_LATE = "late", "never shown"
+_SOUND, _LINES = "sound", "lines"  # (seconds of it taken in; lines written)
+TALLY_S = 300.0
 
 
 class _Link:
@@ -137,6 +151,11 @@ DEADLINE_MARGIN_S = 0.3  # 2.10: a line's translation is done this long before t
 # one ended at most this long before it started: the same scene
 CONTEXT_GAP_S = 10.0
 CONTEXT_MIN_WORDS = 3  # ... and has at least this many words (the owner: "Yes." leaked)
+
+
+def _counted(count: int, what: str) -> str:
+    """A count as the log says it: "1 line", "3 lines"."""
+    return f"{count} {what}" if count == 1 else f"{count} {what}s"
 
 
 def _folder_name(folder: Any) -> str:
@@ -250,8 +269,9 @@ class _Model:
             config.num_threads = 1
             return sherpa_onnx.VadModel.create(config)
 
-        self.vad = detector()
-        self.voiced = detector(_VOICED_MIN_S)
+        # 2026-12-11: the two start over at each pause (pieces.Detectors: a quiet line after a
+        # loud one was no speech to them)
+        self.detectors = Detectors(detector(), detector(_VOICED_MIN_S))
         self._lock = threading.Lock()
         if self.has_model:
             # Warm up: the first decode is slow (graph optimisation), not the viewer's first.
@@ -310,12 +330,20 @@ class _Model:
 
     def is_speech(self, window: array) -> bool:
         with self._lock:
-            return bool(self.vad.is_speech(window))
+            return self.detectors.is_speech(window)
 
     def is_voiced(self, window: array) -> bool:
         """`is_speech` without the detector's hold: the pauses between words show."""
         with self._lock:
-            return bool(self.voiced.is_speech(window))
+            return self.detectors.is_voiced(window)
+
+    def forgot(self) -> int:
+        """How often the voice detector started over so far (pieces.Detectors)."""
+        return int(self.detectors.forgot)
+
+    def guarded(self) -> int:
+        """Readings of the Turkish model the guards dropped whole so far."""
+        return int(getattr(self.beam, "guarded", 0))
 
     def writer(self, language: str) -> Optional[str]:
         """The specialist that writes `language` (_COHERE, _EUROPEAN), None for Qwen's."""
@@ -486,6 +514,11 @@ class _Run:
         self.writer: Optional[GrowingWriter] = None
         self._resynced = False
         self._ended = False
+        # what became of its sound, in counts (`_tally`); the detector and the Turkish model are
+        # the process's: what they counted before this run is not its own
+        self.tally: Counter = Counter()
+        self._tallied = time.monotonic()
+        self._before = {name: self._of_model(name) for name in ("forgot", "guarded")}
         from services.captions.decoder import AudioDecoder
 
         self.decoder = AudioDecoder(self._on_block, audio_track=audio_track)
@@ -542,6 +575,12 @@ class _Run:
         the line goes to it instead (it sends the line, translated or as written)."""
         parts = parts_of(shown, start, end, voiced, start)
         self._logged(name, heard, shown)
+        self._count(_LINES)
+        position = float(self.viewer[0]) if getattr(self, "viewer", None) else start
+        if position > start + FIRST_WORD_S:
+            self._count(LATE)
+            if position >= max(end, until):
+                self._count(TOO_LATE)
         said = [(part.text, part.start, part.end) for part in parts]
         message: tuple = ("caption", self.run, start, max(end, until), shown)
         message += (said,) if len(said) > 1 else ()
@@ -550,6 +589,76 @@ class _Run:
             _Line(self, self.language, shown, start, message, end)
         ):
             self.link.send(message)
+
+    # ---- what became of the sound (2026-12-11) ----------------------------------------
+    def _of_model(self, name: str) -> int:
+        """A count the model keeps (`forgot`, `guarded`), 0 when it keeps none."""
+        counted = getattr(getattr(self, "model", None), name, None)
+        return int(counted()) if callable(counted) else 0
+
+    def _count(self, what: str, by: float = 1) -> None:
+        tally = getattr(self, "tally", None)
+        if tally is not None:
+            tally[what] += by
+
+    def _dropped(self, why: str, start: float, end: float) -> None:
+        """An utterance (a piece, a line) that gave no line: counted, and named in Settings'
+        detailed log."""
+        self._count(why)
+        logger.debug(
+            "AI captions: run %d: no line for %.1f-%.1f s: %s",
+            getattr(self, "run", 0),
+            start,
+            end,
+            why,
+        )
+
+    def _tally(self) -> None:
+        """The run's sound so far in one line of the log: the lines written (and of them late),
+        the utterances that gave none and why, the readings the guards dropped, and what the
+        voice detector did (how often it started over; the voices it never took for speech that
+        nothing read: too short for it, or heard now and then). Music
+        and noise the detector took for speech are among the "nothing written". A line said
+        and missing from all of these never was speech to the detector."""
+        tally = getattr(self, "tally", None)
+        if not tally or not tally[_SOUND]:
+            return
+        text = _counted(int(tally[_LINES]), "line")
+        if tally[LATE]:
+            never = f", {tally[TOO_LATE]} of them {TOO_LATE}" if tally[TOO_LATE] else ""
+            text += f" ({tally[LATE]} {LATE}{never})"
+        lost = sorted(
+            ((why, n) for why, n in tally.items() if why not in (_SOUND, _LINES, LATE, TOO_LATE)),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if lost:
+            text += f"; no line for {_counted(sum(n for _why, n in lost), 'utterance')} "
+            text += "(" + ", ".join(f"{n} {why}" for why, n in lost) + ")"
+        guarded = self._of_model("guarded") - self._before["guarded"]
+        if guarded > 0:
+            text += f"; the guards dropped {_counted(guarded, 'reading')}"
+        forgot = self._of_model("forgot") - self._before["forgot"]
+        writer = getattr(self, "writer", None)
+        brief = self.cutter.brief + (writer.cutter.brief if writer is not None else 0)
+        detector = [f"started over {_counted(forgot, 'time')}"] if forgot > 0 else []
+        detector += [f"{_counted(brief, 'voice')} never read"] if brief else []
+        if detector:
+            text += "; the voice detector: " + ", ".join(detector)
+        logger.info("AI captions: run %d, %.0f s of sound: %s", self.run, tally[_SOUND], text)
+
+    def _tally_due(self) -> None:
+        """The tally in the log every TALLY_S (a run may go on for hours)."""
+        last = getattr(self, "_tallied", None)
+        now = time.monotonic()
+        if last is not None and now - last >= TALLY_S:
+            self._tallied = now
+            self._tally()
+
+    def _last_tally(self) -> None:
+        """The tally as the run stops, once."""
+        if not getattr(self, "_tally_closed", False):
+            self._tally_closed = True
+            self._tally()
 
     def fast(self) -> bool:
         """The picture plays faster than FAST_RATE (the reader reads ahead at its speed), or
@@ -563,6 +672,7 @@ class _Run:
         return bool(slow and translation is not None and translation.reserve() > 0)
 
     def stop(self) -> None:
+        self._last_tally()
         self.stopped.set()
         self.pieces.put(None)
         self.blocks.put(None)
@@ -592,10 +702,17 @@ class _Run:
                 decode_words=self._parakeet_reading,
                 min_speech_share=0.05,
                 margin_s=2.5,
+                dropped=self._dropped,
+                # 2026-12-11: "Peki.", "Tamam." said alone (measured with this model)
+                short_lines=True,
             )
         else:
             self.writer = GrowingWriter(
-                self._moon_reading, self.model.is_speech, self.model.is_voiced, self.viewer
+                self._moon_reading,
+                self.model.is_speech,
+                self.model.is_voiced,
+                self.viewer,
+                dropped=self._dropped,
             )
         threading.Thread(target=self._stream, name="qitv-captions-stream", daemon=True).start()
 
@@ -723,6 +840,7 @@ class _Run:
         if self.stopped.is_set():
             return
         self.newest = at + len(floats) / 16000
+        self._count(_SOUND, len(floats) / 16000)
         if getattr(self, "writer", None) is not None:
             self.blocks.put((at, floats))
             return
@@ -763,21 +881,26 @@ class _Run:
                         self.qwen_writes(),
                     )
                 )
+            self._tally_due()
             if piece is None or self.stopped.is_set():
                 continue
             if not getattr(self.model, "has_model", self.model.recognizer is not None):
                 self.link.send(("piece", self.run, piece.start, piece.end, piece.speech_share))
                 continue
             if piece.speech_share < _MIN_SPEECH_SHARE:
+                self._dropped(LITTLE_SPEECH, piece.start, piece.end)
                 continue
             if piece.end + _PASSED_S < float(self.viewer[0]):
-                continue  # the picture is past its words: never shown, the time goes to the next
+                # the picture is past its words: never shown, the time goes to the next
+                self._dropped(PASSED, piece.start, piece.end)
+                continue
             started = time.perf_counter()
             self._working = piece.start
             try:
                 text = self.model.decode(piece.samples, self.language, fast=self.fast())
             except Exception as error:
                 logger.warning("AI captions: a piece failed: %s", type(error).__name__)
+                self._dropped(FAILED, piece.start, piece.end)
                 continue
             finally:
                 self._working = None
@@ -786,14 +909,22 @@ class _Run:
             self.rtf = 0.8 * self.rtf + 0.2 * (took / length)
             wrote = getattr(self.model, "wrote", None)
             name = str(wrote()) if callable(wrote) else "?"
+            written = text
             text = heard = guards.clean(text)
-            if not text or self.stopped.is_set():
+            if self.stopped.is_set():
+                continue
+            if not text:
+                why = NOTHING_WRITTEN if guards.blank(written) else GUARDED
+                self._dropped(why, piece.start, piece.end)
                 continue
             if getattr(self, "guessed", False):
                 self._check_guess(text)
             if self.language and not text_language.written_in(text, self.language):
-                continue  # in another language's letters: not what the channel says
+                # in another language's letters: not what the channel says
+                self._dropped(OTHER_LETTERS, piece.start, piece.end)
+                continue
             if not self.language and not self._heard(text, length):
+                self._dropped(NO_LANGUAGE, piece.start, piece.end)
                 continue
             if piece.split:
                 text = unfinished(text)
@@ -862,7 +993,11 @@ class _Run:
                 self.rtf = 0.95 * self.rtf + 0.05 * (took / max(0.01, seconds))
             for text, start, end in lines:
                 text = guards.clean(text)
-                if text and text_language.written_in(text, TURKISH):
+                if not text:
+                    self._dropped(GUARDED, start, end)
+                elif not text_language.written_in(text, TURKISH):
+                    self._dropped(OTHER_LETTERS, start, end)
+                else:
                     # a capital after a sentence end or a pause (the model starts a sentence
                     # after a pause in lower case at times)
                     shown = numbers_tr.written(self.sentence_case(text, start, end))
@@ -965,6 +1100,7 @@ class _FilmRun(_Run):
         self._maybe_stream()
 
     def stop(self) -> None:
+        self._last_tally()
         self.stopped.set()
         self.pieces.put(None)
         self.blocks.put(None)
