@@ -14,6 +14,8 @@ below by size and sha256. They live in `captions_root()`:
         qitv-asr-tr-parakeet/  encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx,
                                tokens.txt, config.json (NeMo Parakeet TDT int8 files)
             hub/<sha256's first 16>/<name>  (2.16) a newer file of it, from the Hub's latest commit
+        qitv-mlm-tr-berturk/   model.int8.onnx, vocab.txt, keep.txt (2.17.7: the Turkish spelling
+                               model, TURKISH_SPELLING_FILES)
         qitv-mt-milmmt-46-1b/  model.onnx, model.onnx.data, tokenizer.json, config.json
                                (2.10: translation)
             site/              the tokenizers wheel, unpacked (put on sys.path by the translator)
@@ -123,6 +125,8 @@ class ModelPaths:
     turkish_encoder: Path
     turkish_decoder: Path
     turkish_joiner: Path
+    # 2.17.7: the Turkish spelling model's folder (TURKISH_SPELLING_FILES)
+    turkish_spelling: Path = Path()
 
 
 # ---- what is downloaded -------------------------------------------------------------------
@@ -270,6 +274,40 @@ TURKISH_FILES = (
         "config.json",
         414,
         "e8194df793edfd8e90557a28d9750ad1ad789fc33bc078d4c79644866dd514b3",
+    ),
+)
+
+# 2.17.7: the Turkish spelling model: BERTurk (dbmdz/bert-base-turkish-cased, MIT), a masked
+# language model, as an 8-bit ONNX graph that scores a line's pieces
+# (scripts/export_tr_spelling.py), with its vocabulary and the attached forms that are never
+# split (keep.txt, from the subtitles text the word list is from). services.captions.de_da reads
+# with it whether a "de/da" the Turkish model wrote onto a word was said as a word of its own.
+# It downloads with the Turkish model (last, and counted in what the question says), but the
+# model runs without it: installed() doesn't wait for it, and an install from before it gets it
+# alone (TURKISH_SPELLING_KEY).
+_TURKISH_SPELLING_REVISION = (
+    "https://huggingface.co/ozankaraali/qitv-mlm-tr-berturk/resolve/"
+    "31a3ea03d9adebc17063d283063acedaa97db5a7/"
+)
+TURKISH_SPELLING_FOLDER = "qitv-mlm-tr-berturk"
+TURKISH_SPELLING_FILES = (
+    RemoteFile(
+        _TURKISH_SPELLING_REVISION + "model.int8.onnx",
+        "model.int8.onnx",
+        136129518,
+        "78e237d6ece5bb523af0707b4281ca4a7f77f1d5c620d42e83834b7e828a5757",
+    ),
+    RemoteFile(
+        _TURKISH_SPELLING_REVISION + "vocab.txt",
+        "vocab.txt",
+        251003,
+        "ca72d2012b1e46ed42f5df2dc9675f9da0b37a481601785cb4dff91f67fcca65",
+    ),
+    RemoteFile(
+        _TURKISH_SPELLING_REVISION + "keep.txt",
+        "keep.txt",
+        96677,
+        "539644eca5ec4b0e9eb6a2e194e65b2894d0f5dd911b7881c50ecf61d4e20d5c",
     ),
 )
 
@@ -589,6 +627,7 @@ def model_paths(tier: str, root: Optional[Path] = None) -> ModelPaths:
         turkish_encoder=turkish.get(TURKISH_ENCODER, folder_tr / TURKISH_ENCODER),
         turkish_decoder=turkish.get(TURKISH_DECODER, folder_tr / TURKISH_DECODER),
         turkish_joiner=turkish.get(TURKISH_JOINER, folder_tr / TURKISH_JOINER),
+        turkish_spelling=base / TURKISH_SPELLING_FOLDER,
     )
 
 
@@ -665,9 +704,11 @@ SPECIALISTS = (TURKISH_KEY, EUROPEAN_KEY, COHERE_KEY)
 # 2.10: caption translation, downloaded once translating is wanted (not a speech specialist:
 # `full_size` leaves it out)
 TRANSLATION_KEY = "translation"
+# 2.17.7: the Turkish spelling model alone (TURKISH_SPELLING_FILES: an install from before it)
+TURKISH_SPELLING_KEY = "turkish_spelling"
 # 2.12.1: what a specialist's download brings beside its model, which the model runs without:
 # `needed` lists it after the model's files, `installed` doesn't wait for it
-EXTRAS: dict[str, str] = {}
+EXTRAS = {TURKISH_KEY: TURKISH_SPELLING_KEY}
 # 2.13.2: the translation model's model.onnx alone (an install from before 2.13.2 has 2.10's:
 # SUPERSEDED)
 TRANSLATION_UPDATE_KEY = "translation_update"
@@ -1015,6 +1056,11 @@ def needed(key: str, root: Optional[Path] = None) -> list[Download]:
         return [d for d in _translation_files(base) if d.key(base) in SUPERSEDED]
     if key in HUB_UPDATES:
         return _hub_update(key, base)
+    if key == TURKISH_SPELLING_KEY:
+        folder = base / TURKISH_SPELLING_FOLDER
+        return [
+            Download(folder, file, ((file.path, file.size),)) for file in TURKISH_SPELLING_FILES
+        ]
     if key in SPECIALISTS:
         extra = EXTRAS.get(key)
         return _specialist(key, base) + (needed(extra, base) if extra else [])
@@ -1084,10 +1130,10 @@ def missing(tier: str, root: Optional[Path] = None) -> list[Download]:
 def installed(tier: str, root: Optional[Path] = None) -> bool:
     """The tier, the VAD and the runtime are in place: each downloaded whole, checked, and
     each file present at its size. False where no runtime suits this computer. A specialist
-    is in place without its `EXTRAS` (2.12.1: the Turkish model without its LM). 2.13.2: a model
-    is in place with a file a newer pin replaced, as it was (SUPERSEDED: 2.10's translation
-    graph translates until the new one is here); its UPDATES key is not. 2.16: a HUB_FILES key is
-    in place with the latest commit's files or with its pins (`in_place`)."""
+    is in place without its `EXTRAS` (2.17.7: the Turkish model without its spelling model).
+    2.13.2: a model is in place with a file a newer pin replaced, as it was (SUPERSEDED: 2.10's
+    translation graph translates until the new one is here); its UPDATES key is not. 2.16: a
+    HUB_FILES key is in place with the latest commit's files or with its pins (`in_place`)."""
     try:
         base = _root(root)
         if tier in HUB_FILES:

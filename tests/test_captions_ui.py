@@ -1053,7 +1053,7 @@ class TranslationTests(unittest.TestCase):
         self.captions._config_set = self.config.__setitem__
         self.disk = dict.fromkeys(("small", "large", "turkish", "european", "cohere"), True)
         self.disk["translation"] = True
-        self.disk["turkish_lm"] = True  # 2.12.1: the Turkish model's LM
+        self.disk["turkish_spelling"] = True  # 2.17.7: the Turkish spelling model
         self.disk["translation_update"] = True  # 2.13.2: the translation model's new graph
         self.disk["turkish_update"] = True  # 2.16: the Hub's newer files of the Turkish model
         self.captions._here = lambda name: self.disk[name]
@@ -1544,7 +1544,7 @@ class TranslationTests(unittest.TestCase):
         self.captions._on_downloaded(download)
         # nothing restarts for it: the translator reads it at its next load
         self.assertEqual((self.loaded, self.stopped, self.toasts), ([], [], []))
-        self.assertEqual([m for m in self.sent if m[0] in ("translate", "turkish_lm")], [])
+        self.assertEqual([m for m in self.sent if m[0] in ("translate", "turkish_spelling")], [])
         self.assertEqual(self.captions._translation(), "English")
         self.assertEqual(self.window.live_session.floor, floor)
         self.assertTrue(self.captions.enabled())
@@ -1586,6 +1586,75 @@ class TranslationTests(unittest.TestCase):
         self.disk["translation_update"] = True
         self.captions._on_downloaded(download)
         self.assertEqual(started, [models.TRANSLATION_UPDATE_KEY, models.TURKISH_UPDATE_KEY])
+
+    # ---- 2.17.7: the Turkish spelling model, for an install from before it ------------------
+    def spelling_started(self) -> list:
+        """The Turkish model here without its spelling model (an install from before 2.17.7),
+        Turkish heard; the downloads started, by what they fetch."""
+        self.disk["turkish_spelling"] = False
+        started: list = []
+        self.captions._start_download = lambda: started.append(self.captions._fetching)
+        self.captions.set_language("Turkish")
+        return started
+
+    def test_an_install_without_the_spelling_model_fetches_it_unasked_and_reads_with_it(self):
+        from services.captions import models
+
+        with mock.patch.object(models, "download_size", side_effect=AssertionError("asked")):
+            started = self.spelling_started()
+            self.captions._start_run()  # once while QiTV runs
+        self.assertEqual((self.card.asked, started), ([], [models.TURKISH_SPELLING_KEY]))
+        self.assertFalse(self.captions.asking())
+        self.assertTrue(self.captions.enabled())  # the Turkish model writes meanwhile
+        download = self.captions._download = object()
+        self.disk["turkish_spelling"] = True
+        self.sent.clear()
+        with self.assertLogs("ui.captions_controller", "INFO"):
+            self.captions._on_downloaded(download)
+        # nothing restarts for it: the captions process is told where it is
+        self.assertEqual((self.loaded, self.stopped, self.toasts), ([], [], []))
+        folder = str(models.model_paths("small").turkish_spelling)
+        self.assertEqual(
+            [m for m in self.sent if m[0] == "turkish_spelling"], [("turkish_spelling", folder)]
+        )
+
+    def test_a_spelling_model_that_comes_while_captions_are_off_waits_for_the_next_load(self):
+        started = self.spelling_started()
+        self.assertEqual(started, ["turkish_spelling"])
+        download = self.captions._download = object()
+        self.alive = False  # (the captions process went meanwhile)
+        self.disk["turkish_spelling"] = True
+        self.sent.clear()
+        self.captions._on_downloaded(download)
+        self.assertEqual([m for m in self.sent if m[0] == "turkish_spelling"], [])
+
+    def test_a_spelling_model_that_does_not_download_is_only_logged(self):
+        started = self.spelling_started()
+        download = self.captions._download = object()
+        with self.assertLogs("ui.captions_controller", "WARNING") as logs:
+            self.captions._on_download_failed(download, "Download failed: 404 Client Error")
+        self.assertIn("the Turkish spelling model did not download", logs.output[0])
+        self.assertEqual((self.toasts, self.stopped, self.card.asked), ([], [], []))
+        self.assertTrue(self.captions.enabled())
+        self.captions._start_run()
+        self.assertEqual(started, ["turkish_spelling"])  # not again while QiTV runs
+
+    def test_the_load_names_the_spelling_model_once_it_is_here(self):
+        from services.captions import models
+
+        self.captions.set_language("Turkish")
+        self.captions._load_model()
+        folder = str(models.model_paths("small").turkish_spelling)
+        self.assertEqual(self.loaded[-1]["turkish_spelling"], folder)
+        self.assertTrue(folder.endswith(models.TURKISH_SPELLING_FOLDER))
+        self.disk["turkish_spelling"] = False
+        self.captions._start_download = lambda: None
+        self.captions._load_model()
+        self.assertIsNone(self.loaded[-1]["turkish_spelling"])
+        self.assertIsNotNone(self.loaded[-1]["turkish"])  # the Turkish model reads without it
+        self.disk.update(turkish=False, turkish_spelling=True)  # (its files alone: not read)
+        self.captions._load_model()
+        self.assertIsNone(self.loaded[-1]["turkish_spelling"])
 
     def test_the_load_and_the_command_name_one_folder(self):
         from ui.captions_controller import CaptionsController

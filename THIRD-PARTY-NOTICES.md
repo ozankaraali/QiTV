@@ -151,6 +151,14 @@ publishers' own servers, and checks against pinned SHA-256 sums:
   its 8-bit sherpa-onnx NeMo Parakeet TDT files. It is derived from NVIDIA Parakeet TDT 0.6B v3
   (CC-BY-4.0) trained further on Turkish and English speech; its model card lists the training data
   and their licences.
+- **BERTurk** (`dbmdz/bert-base-turkish-cased`, by the MDZ Digital Library team (dbmdz) at the
+  Bavarian State Library), the Turkish spelling model that comes with the Turkish speech model
+  since 2.17.7 and reads whether a "de/da" is a word of its own: MIT License
+  (<https://huggingface.co/dbmdz/bert-base-turkish-cased>). QiTV downloads an 8-bit ONNX export
+  of it with its vocabulary, published under the same license
+  (<https://huggingface.co/ozankaraali/qitv-mlm-tr-berturk>), and beside them a list of 8,266
+  Turkish word forms (`keep.txt`) counted in the OpenSubtitles v2024 text credited below.
+  `scripts/export_tr_spelling.py` builds the three files.
 - **Parakeet TDT 0.6B v3** (NVIDIA), the speech model for 25 European languages: Creative
   Commons Attribution 4.0 (CC-BY-4.0) (<https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3>),
   as converted to int8 ONNX by the sherpa-onnx project

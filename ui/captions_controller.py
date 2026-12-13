@@ -1267,7 +1267,7 @@ class CaptionsController(QObject):
             self.changed.emit()
             return
         if self._fetching in (*EXTRAS.values(), *UPDATES.values()):
-            self._extra_arrived()  # 2.12.1: the Turkish model's LM; 2.13.2: a new graph
+            self._extra_arrived()  # 2.17.7: Turkish spelling; 2.13.2: a new graph
             return
         if self._fetching in SPECIALISTS:  # 2.9.6: a language's own model is here
             if self._enabled:
@@ -1343,13 +1343,13 @@ class CaptionsController(QObject):
             self._offer_specialist()
         self.changed.emit()
 
-    # ---- 2.12.1: what a language's model brings beside it (the Turkish model's LM) ----------
+    # ---- 2.12.1: what a language's model brings beside it (2.17.7: Turkish spelling) --------
     def _fetch_extra(self, key: str) -> None:
-        """The model of `key` is here; what came with its download since (models.EXTRAS: the
-        Turkish LM, for an install from before it; 2.13.2, models.UPDATES: the translation
-        model's new graph, for one with the old; 2.16: the Hub's newer files of the Turkish
-        model) comes unasked, once while QiTV runs, when nothing else asks or downloads (else at
-        the next start). The model writes meanwhile."""
+        """The model of `key` is here; what came with its download since (models.EXTRAS: 2.17.7,
+        the Turkish spelling model, for an install from before it; 2.13.2, models.UPDATES: the
+        translation model's new graph, for one with the old; 2.16: the Hub's newer files of the
+        Turkish model) comes unasked, once while QiTV runs, when nothing else asks or downloads
+        (else at the next start). The model writes meanwhile."""
         from services.captions import models
 
         for extra in (models.EXTRAS.get(key), models.UPDATES.get(key)):
@@ -1364,11 +1364,17 @@ class CaptionsController(QObject):
 
     def _extra_arrived(self) -> None:
         """An automatic model update arrived: the model reads it at its next load (nothing
-        starts again for it). What was wanted meanwhile (a translation's model, a language's own)
-        is asked for, or comes, now."""
+        starts again for it). 2.17.7: the Turkish spelling model came: the captions process
+        reads "de/da" with it from the next line, without starting again. What was wanted
+        meanwhile (a translation's model, a language's own) is asked for, or comes, now."""
         from services.captions import models
 
-        if self._fetching == models.TURKISH_UPDATE_KEY:
+        if self._fetching == models.TURKISH_SPELLING_KEY:
+            logger.info("AI captions: the Turkish spelling model is here")
+            if self._enabled and self._process.running():
+                folder = models.model_paths(self._tier).turkish_spelling
+                self._process.send("turkish_spelling", str(folder))
+        elif self._fetching == models.TURKISH_UPDATE_KEY:
             logger.info(
                 "AI captions: the Turkish model's newest files are here (from its next load)"
             )
@@ -1381,10 +1387,11 @@ class CaptionsController(QObject):
         self.changed.emit()
 
     def _extra_failed(self, reason: str) -> bool:
-        """The Turkish LM didn't come, alone or after the model's own files: only the log says
-        so, it isn't fetched again while QiTV runs, and the model reads Turkish without it (from
-        now on, when its own files came). False when more than the LM failed. 2.13.2: the
-        translation model's new graph alike: it translates with the one it has."""
+        """The Turkish spelling model (2.17.7) didn't come, alone or after the model's own
+        files: only the log says so, it isn't fetched again while QiTV runs, and the model writes
+        Turkish without it (from now on, when its own files came). False when more than it
+        failed. 2.13.2: the translation model's new graph alike: it translates with the one it
+        has."""
         from services.captions import models
         from services.captions.download import CANCELLED
 
@@ -1410,8 +1417,8 @@ class CaptionsController(QObject):
             return False
         if reason != CANCELLED:
             logger.warning(
-                "AI captions: the Turkish language model did not download (%s); Turkish is read "
-                "without it",
+                "AI captions: the Turkish spelling model did not download (%s); “de/da” stays "
+                "as the Turkish model writes it",
                 reason,
             )
             self._offered.add(extra)
@@ -1501,6 +1508,12 @@ class CaptionsController(QObject):
                 "turkish_encoder": self._folder("turkish", paths.turkish_encoder),
                 "turkish_decoder": self._folder("turkish", paths.turkish_decoder),
                 "turkish_joiner": self._folder("turkish", paths.turkish_joiner),
+                # 2.17.7: its spelling model, once here beside it (an older child ignores it)
+                "turkish_spelling": (
+                    self._folder(models.TURKISH_SPELLING_KEY, paths.turkish_spelling)
+                    if self._here(models.TURKISH_KEY)
+                    else None
+                ),
                 "european": self._folder("european", paths.european),  # 2.9.3: Parakeet
                 "cohere": self._folder("cohere", paths.cohere),  # 2.9.3: Cohere Transcribe
                 # 2.10: the language they are translated into, and its model once it is here

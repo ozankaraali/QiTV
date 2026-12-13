@@ -2495,7 +2495,7 @@ class StepDownTests(unittest.TestCase):
             "small": True,
             "large": True,
             "turkish": True,
-            "turkish_lm": True,  # 2.12.1: the Turkish model's LM
+            "turkish_spelling": True,  # 2.17.7: the Turkish spelling model
             "turkish_update": True,  # 2.16: the Hub's newer files of it (none newer)
             "european": True,
             "cohere": True,
