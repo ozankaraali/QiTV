@@ -1708,10 +1708,34 @@ class CaptionsController(QObject):
         self.changed.emit()
 
     def _start_run(self) -> None:
+        """A run on what plays now, from where its picture is. Another channel or a new session
+        than the one the lines written are of (`_session_key`): those go first, with what the
+        last run left for the next; it lands at its distance, in its own language, translated
+        as its rule says. Whoever starts it (2.17.9, the owner: "i changed channel it was still
+        outputting the old subs to new channel", "and mixing subs from other channel"): a
+        closed stream's restart (`_on_ended`) found the new channel's session before a tick
+        did and read it as the old one's, whose lines showed again on its timeline, the new
+        ones joined to them; a model that finished loading after a tune did the same."""
         self._restart.stop()  # this is the start a pending restart was for
         self._read_out = self._read_whole = False  # (a part's run that ended: this one reads)
         if not self._enabled or not self._ready:
             return
+        if self._source() in (None, self._session_key):
+            self._begin_run()
+            return
+        self._forget_cues()  # another channel or a new session: its own captions
+        self._forget_run()  # ... read from its own picture, its speed judged anew
+        self._deaf_runs = 0
+        self._last = None  # (its picture's place is no seek from the last one's)
+        self._lead_natural("a tune")  # 2.13.1: it lands at its distance
+        before = self._translation()
+        self._resolve_language()  # its own language too
+        self._begin_run()
+        self._retranslate(before)  # 2.11.2: its language's translation (the panel says it)
+
+    def _begin_run(self) -> None:
+        """The run itself (`_start_run`): the captions process reads from the segment before
+        the picture's, or past a jump the last run stopped at."""
         if not self._is_live():
             self._start_film()
             return
@@ -1988,15 +2012,7 @@ class CaptionsController(QObject):
             self._show("")
             return  # a film opens (again) or goes to where it resumes: read from there after
         if self._ready and key != self._session_key:
-            self._forget_cues()  # another channel or a new session: its own captions
-            self._forget_run()  # ... read from its own picture, its speed judged anew
-            self._deaf_runs = 0
-            self._last = None
-            self._lead_natural("a tune")  # 2.13.1: it lands at its distance
-            before = self._translation()
-            self._resolve_language()  # its own language too
-            self._start_run()
-            self._retranslate(before)  # 2.11.2: its language's translation (the panel says it)
+            self._start_run()  # another channel or a new session: its own captions
             return
         if self._ready and self._track_changed():
             self._hear_track()

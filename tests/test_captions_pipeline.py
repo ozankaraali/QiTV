@@ -2180,6 +2180,54 @@ class ControllerTimingTests(unittest.TestCase):
         self.assertEqual(self.captions._run, run + 1)
         self.assertEqual(self.captions._cues, [])
 
+    def tuned_away(self):
+        """The viewer tunes another channel 240 s into this one, whose run wrote a line at
+        20 s: its stream closes under the run, and the new session plays from 20.5 s."""
+        run, live = self.captions._run, self.window.live_session
+        self.captions._on_caption(run, 20.0, 22.0, "of the channel before")
+        live.position_s = 240.0
+        self.captions._tick()
+        self.captions._on_ended(run, "ended")  # the old session's stream closed
+        live.source = ("http://127.0.0.1:1/t/s2/side/0.ts", 0, 18.0)
+        live.position_s = 20.5
+        return run
+
+    def test_a_restart_that_finds_another_session_forgets_the_channel_before(self):
+        # 2026-12-13, the owner: "i changed channel it was still outputting the old subs to new
+        # channel", "and mixing subs from other channel". The old channel's run had asked for
+        # its restart as its stream closed; the restart found the new channel's session before
+        # a tick did, read it as its own, and the lines of the channel before showed again on
+        # the new one's timeline, its own lines joined to them. (The log: two runs begun
+        # within 53 ms, the second for the "seek" from 240 s back to 20 s.)
+        run = self.tuned_away()
+        self.assertTrue(self.captions._restart.isActive())
+        self.captions._start_run()  # the restart: no tick saw the new session before it
+        self.captions._tick()
+        self.assertEqual(self.captions._cues, [])
+        self.assertEqual(self.overlay.text, "")
+        self.assertEqual(self.captions._run, run + 1)  # one run: a tune is no seek back
+        self.captions._on_caption(run + 1, 22.0, 23.0, "its own")
+        self.assertEqual(self.at(22.5), "its own")
+
+    def test_a_model_loaded_after_a_tune_forgets_the_channel_before(self):
+        run = self.tuned_away()
+        self.captions._restart.stop()
+        self.captions._ready = False  # another model loads (a step down, one that came)
+        self.captions._tick()  # nothing starts while it loads
+        self.assertEqual(self.captions._run, run)
+        self.captions._on_ready()
+        self.assertEqual(self.captions._run, run + 1)
+        self.assertEqual(self.captions._cues, [])
+        self.assertEqual(self.at(20.5), "")
+
+    def test_a_restart_on_the_same_session_keeps_what_the_run_left(self):
+        run = self.captions._run
+        self.captions._on_caption(run, 10.0, 12.0, "kept")
+        self.captions._on_resync(run, 30.0)  # the stream's stamps jumped: read past it
+        self.captions._start_run()  # the restart
+        self.assertEqual(self.window.live_session.asked_after, 30.0)
+        self.assertEqual(self.captions._cues, [(10.0, 12.0, "kept")])
+
     def test_a_seek_past_what_was_read_reads_again_from_there(self):
         run = self.captions._run
         self.captions._on_progress(run, 20.0, 0.3)
