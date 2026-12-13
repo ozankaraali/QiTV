@@ -328,8 +328,12 @@ class GrowingWriter:
         margin_s: float = MARGIN_S,
         dropped: Optional[Callable[[str, float, float], None]] = None,
         short_lines: bool = False,
+        groups: Optional[Callable[[Sequence[str], bool], list[tuple[int, int]]]] = None,
     ) -> None:
         self.decode = decode  # whole sound -> the model's text, already cleaned (guards)
+        # 2026-12-12: the words that are written as one (a number of several words: the
+        # language's own rule, services.captions.numbers_tr.groups); no line ends inside
+        self._groups = groups
         # an utterance that gave no line: why (LITTLE_SPEECH, ...), its start and its end
         self._dropped = dropped
         self.ended = 0  # utterances (and their parts) that ended
@@ -616,6 +620,7 @@ class GrowingWriter:
                 if self.time_left(word.start - FIRST_WORD_S) > reading + step + MARGIN_S:
                     break
                 taken.append(word)
+            taken = utterance.clear[: self._whole(utterance.clear, len(taken), going_on=True)]
             # 2026-12-12: what that reading heard clear after them is the next line, written
             # when its time comes if no reading has come since. A reading waits for new sound,
             # and an HLS channel's comes a segment at a time: a quarrel with no pause between
@@ -623,7 +628,8 @@ class GrowingWriter:
             # picture had passed them (of 158 lines 15 never showed).
             rest = utterance.clear[len(taken) :]
             cut = line_end(rest, True) if rest else None
-            utterance.ready = rest[: len(rest) if cut is None else cut + 1]
+            ready = self._whole(rest, len(rest) if cut is None else cut + 1, going_on=True)
+            utterance.ready = rest[:ready]
             utterance.clear = rest
             utterance.written += taken
             utterance.heard = utterance.heard[len(taken) :]
@@ -654,7 +660,8 @@ class GrowingWriter:
         same = min(same, clear) if same else clear
         # the first line of it: the words after it may still be read whole
         cut = line_end(placed[:same], True) if same else None
-        utterance.ready = placed[: same if cut is None else cut + 1]
+        ready = self._whole(placed[:clear], same if cut is None else cut + 1, going_on=True)
+        utterance.ready = placed[:ready]
         utterance.clear = placed[:clear]
         if utterance.ready and len(utterance.ready) == len(placed):
             # its last word: a full stop there is where the reading ended
@@ -745,6 +752,22 @@ class GrowingWriter:
         return None if part is None else self._finish(part)
 
     # ---- lines ---------------------------------------------------------------------------
+    def _whole(self, words: Sequence[Word], count: int, going_on: bool = False) -> int:
+        """How many of `words` a line takes where `count` would end it inside words written
+        as one (`groups`: "... ve ardından bin dokuz yüz elli" / "yedide yapılan" showed as
+        1950 and "yedide", the owner's log, 2026-12-12): it ends before them, and they come
+        whole with the next line; where they begin the line, it ends after them. `going_on`:
+        `words` are what is clear of an utterance going on; a number they end with may go on
+        in what comes, so no line ends with it either. One that would be nothing else takes
+        all of the number that is clear (a line has to be ready when its time comes: the
+        writer reads no more once it is sure of one)."""
+        if self._groups is None or not 0 < count <= len(words):
+            return count
+        for first, end in self._groups([w.text for w in words], going_on):
+            if first < count < end:
+                return first if first > 0 else min(end, len(words))
+        return count
+
     def _lines(self, everything: bool = False) -> list[tuple[str, float, float]]:
         """Lines out of the written words (they are written once their time has come, or the
         utterance ended: `everything`)."""
@@ -754,8 +777,9 @@ class GrowingWriter:
             cut = line_end(words, True)
             if cut is None:
                 break
-            line = words[: cut + 1]
-            del words[: cut + 1]
+            count = self._whole(words, cut + 1)
+            line = words[:count]
+            del words[:count]
             text = " ".join(w.text for w in line)
             if not words and everything and self._pending_final:
                 if not ends_sentence(text):

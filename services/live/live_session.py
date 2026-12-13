@@ -454,6 +454,9 @@ _EDGE_S = 1.0  # VLC this close to the live edge is at it (a starvation, and its
 _CAPTION_SHORT_S = 1.0
 _CAPTION_REACHED_S = 0.1
 _CAPTION_BACK_S = 3.0  # time-shifted this near their floor when they come on: live again
+# 2.17.6: a clock lead (`LiveSession.clock_lead`) beyond this is no encoder's delay (a stream
+# whose clock and pictures are on different lines): it counts for nothing
+_CLOCK_LEAD_MAX_S = 5.0
 # 2.7: a channel's own server window (a long HLS playlist) is offered past the buffer when it
 # keeps at least this much more (the bar then shows all of it); a part played without one (a
 # provider archive's) has the bar reach this far past where it plays (as catch-up's).
@@ -868,6 +871,10 @@ class LiveSession(QObject):
         # Position: _base (the opened segment's start) + _elapsed, VLC's clock (2.1).
         self._base = 0.0
         self._elapsed = 0.0
+        # 2.17.6: the buffer's segment VLC opened (None: a server part's, or none), and how far
+        # its time runs ahead of its picture from there (`clock_lead`; None: not known yet)
+        self._opened_seq: Optional[int] = None
+        self._clock_lead: Optional[float] = None
         self._vlc = VlcClock()
         self._last_ms = 0  # VLC's last reading (0: the opened stream's clock has not moved)
         self._retry: Optional[_Retry] = None  # a reopen that could not be made yet
@@ -1262,6 +1269,7 @@ class LiveSession(QObject):
         self._was_stalled = False
         self._rewound = False
         self._base = self._elapsed = 0.0
+        self._opened_seq = self._clock_lead = None
         self._last_ms = 0
         self._vlc = VlcClock()  # a new channel: its clock's cadence is learned afresh
         self._vlc.restart(self._clock())
@@ -2024,6 +2032,41 @@ class LiveSession(QObject):
         if self._phase is _Phase.PIPELINE:
             return self._advance()
         return self._base + self._elapsed
+
+    def clock_lead(self) -> float:
+        """2.17.6: how far `position()` runs ahead of what VLC shows and plays, in seconds.
+
+        VLC 3 counts its time from the first clock reference (PCR) it reads; the timeline
+        counts a segment from its first picture, which the stream stamps later than that clock
+        by the encoder's delay. So the picture and its sound are that delay behind the
+        position: 0.70 s on a stream ffmpeg muxed and 1.50 s on one muxed with that delay,
+        measured against the sound VLC was due to play; 0.9 to 1.5 s from segment to segment
+        on a public channel. It is the opened segment's first picture time less its first
+        clock reference (`Span.first_pts`, `Span.first_pcr`): 0 while that is not known (the
+        segment still open, a kept buffer's, a server part, no buffer)."""
+        if self._phase is not _Phase.PIPELINE or self._sid is None:
+            return 0.0
+        lead, seq = self._clock_lead, self._opened_seq
+        if lead is not None or seq is None:
+            return lead or 0.0
+        for span in self._engine.spans(self._sid):
+            if span.seq < seq:
+                continue
+            if span.seq == seq:
+                pts, pcr = span.first_pts, getattr(span, "first_pcr", None)
+                lead = _pts_step(pcr, pts) / 90_000 if pts is not None and pcr is not None else 0.0
+                self._clock_lead = lead if 0.0 <= lead <= _CLOCK_LEAD_MAX_S else 0.0
+            else:
+                self._clock_lead = 0.0  # the buffer let go of it before it was known
+            return self._clock_lead
+        return 0.0  # still open: its span comes when it closes
+
+    def shown_position(self) -> float:
+        """2.17.6: where the picture VLC shows and the sound it plays are on the timeline:
+        `position()` less `clock_lead()`. AI captions show by it (the owner, 2.17.5: "the
+        subtitle sync is not correct, I feel like it runs faster": every line came that lead
+        before its words)."""
+        return self.position() - self.clock_lead()
 
     def stream_title(self, codepage: str = "cp1252") -> str:
         """The song a radio station's stream names where it plays (2.14: the helper reads the
@@ -6108,6 +6151,7 @@ class LiveSession(QObject):
         url = self._engine.stream_url(self._sid if part is None else part.sid, seq)
         if not url:
             return False
+        self._opened_seq, self._clock_lead = (seq if part is None else None), None
         if part is None:
             self._say_unclean(seq)
             self._base = self._start_of(seq)

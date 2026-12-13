@@ -164,6 +164,8 @@ from services.live.ts import (
     Segmenter,
     SoundClock,
     Unsupported,
+    clock_pid,
+    first_clock,
 )
 
 if TYPE_CHECKING:
@@ -206,8 +208,8 @@ _NO_DATA = "The channel sent no data."
 _DISK_FAILED = "The temporary playback buffer could not be created."
 
 # seq, start, end, discontinuity, start_quality, media_seq (2.7: the HLS media sequence the
-# segment begins, or None)
-_Addition = tuple[int, float, float, bool, StartQuality, int | None, int | None]
+# segment begins, or None), first_pts, first_pcr
+_Addition = tuple[int, float, float, bool, StartQuality, int | None, int | None, int | None]
 
 
 def _addition(span: Span) -> _Addition:
@@ -219,6 +221,7 @@ def _addition(span: Span) -> _Addition:
         span.start_quality,
         span.media_seq,
         span.first_pts,  # (2.15: a recording's join by timestamps)
+        span.first_pcr,  # (2.17.6: how far a player's time runs ahead of its picture)
     )
 
 
@@ -584,6 +587,10 @@ class _Session:
         self._ring: Ring | None = None
         self._disk = False
         self._skipping = False  # after a disk failure: drop data until the next segment
+        # 2.17.6: the open segment whose first clock reference (PCR) is still to come in its
+        # bytes (None: found, or none open), and the PID its tables name for it
+        self._clock_seq: int | None = None
+        self._clock_pid: int | None = None
         self._ready = False
         self._ended = False
         self._segmenter = Segmenter()
@@ -1172,6 +1179,11 @@ class _Session:
                 if not self._skipping:
                     payload = event.payload
                     self._write(lambda ring: ring.append(payload))
+                    if self._clock_seq is not None:  # 2.17.6: the segment's first PCR
+                        pcr = first_clock(payload, self._clock_pid)
+                        if pcr is not None:
+                            timeline.note_clock(self._clock_seq, pcr)
+                            self._clock_seq = None
                 self._notify()
             elif isinstance(event, Opened):
                 began = self._new_part
@@ -1185,6 +1197,7 @@ class _Session:
                 )
                 self._skipping = False
                 seq, header = event.seq, event.header
+                self._clock_seq, self._clock_pid = seq, clock_pid(header)
                 junction, self._open_junction = self._open_junction, False
                 self._write(
                     lambda ring: ring.open_segment(seq, header, junction=junction),

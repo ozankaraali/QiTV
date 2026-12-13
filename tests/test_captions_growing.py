@@ -2,7 +2,7 @@ from array import array
 from typing import Any
 import unittest
 
-from services.captions import growing
+from services.captions import growing, numbers_tr
 from services.captions.growing import (
     GrowingWriter,
     agreed,
@@ -88,6 +88,7 @@ class Run:
         held: bool = False,
         late: float = 0.4,
         timed: bool = False,
+        groups: Any = None,
     ):
         self.script = script
         self.lead = lead
@@ -101,6 +102,8 @@ class Run:
             if timed
             else {}
         )
+        if groups is not None:
+            how["groups"] = groups  # the words written as one (the worker: numbers_tr.groups)
         self.writer = GrowingWriter(
             script.decode,
             lambda window: script.voiced(float(window[0]) - self.late),
@@ -277,6 +280,48 @@ class GrowingWriterTest(unittest.TestCase):
         self.assertGreater(len(script.readings), 2)  # read again as it grew
         self.assertEqual(run.words(), [growing.norm(w) for w in text.split()])
         self.assertTrue(run.on_time())
+
+    def test_no_line_ends_inside_a_number(self) -> None:
+        # the owner's log, 2026-12-12: "... ve ardından 1950" / "yedide yapılan" (1957'de);
+        # one utterance with no pause: lines are cut as it goes on
+        text = (
+            "Bu yolun üzerindeki yapılar bin altı yüz kırk tarihli bir külliye ve ardından bin "
+            "dokuz yüz elli yedide yapılan yol genişletme çalışmalarında bin dokuz yüz otuz "
+            "yedideki düzenlemelerle birlikte tamamen ortadan kaldırıldı"
+        )
+        whole = numbers_tr.written(text)
+
+        def shown(run: Run) -> str:
+            return " ".join(numbers_tr.written(t) for t, *_ in run.lines).rstrip(".")
+
+        def play(lead: float, timed: bool, groups: Any) -> Run:
+            run = Run(Script(sentence(text, 1.0), cost=0.05), lead=lead, timed=timed, groups=groups)
+            return run.play(30.0).end()
+
+        cut_in_two = 0
+        for timed in (False, True):
+            # the captions' distance behind live and more (10 s; 8 s before speaker marks)
+            for lead in (8.0, 10.0, 12.0):
+                with self.subTest(timed=timed, lead=lead):
+                    cut_in_two += shown(play(lead, timed, None)) != whole
+                    run = play(lead, timed, numbers_tr.groups)
+                    self.assertGreater(len(run.lines), 1)
+                    self.assertEqual(shown(run), whole)
+                    self.assertEqual(run.words(), [growing.norm(w) for w in text.split()])
+                    self.assertTrue(run.on_time())
+            # the picture close: a line or two words at a time. A number that begins such a
+            # line is written as far as it is clear (it may still be cut); no word is lost
+            # and no line comes later for the rule
+            for lead in (2.0, 3.0, 4.0, 5.0, 6.0):
+                with self.subTest(timed=timed, lead=lead):
+                    plain, run = play(lead, timed, None), play(lead, timed, numbers_tr.groups)
+                    self.assertEqual(run.words(), [growing.norm(w) for w in text.split()])
+                    self.assertEqual(run.on_time(), plain.on_time())
+                    self.assertLessEqual(
+                        max(out - start for _, start, _, out in run.lines),
+                        max(out - start for _, start, _, out in plain.lines) + 1e-6,
+                    )
+        self.assertGreaterEqual(cut_in_two, 3)  # (without the rule those leads cut one)
 
     def test_a_waiting_picture_lets_the_utterance_end_first(self) -> None:
         # right after a tune: the picture waits until it is the captions' distance behind

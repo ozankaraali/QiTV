@@ -59,7 +59,15 @@ from services.captions.languages import COHERE, EUROPEAN, QWEN_LANGUAGES, iso_co
 from services.captions.mt_languages import needs_context, source_for, words_in
 from services.captions.parakeet_reading import ParakeetReader, load_transducer
 from services.captions.parts import parts_of
-from services.captions.pieces import END_PAUSE_S, MAX_PIECE_S, Cutter, Detectors, Piece
+from services.captions.pieces import (
+    END_PAUSE_S,
+    MAX_PIECE_S,
+    RATE as _DETECTOR_RATE,
+    WINDOW as _DETECTOR_WINDOW,
+    Cutter,
+    Detectors,
+    Piece,
+)
 from services.captions.stream_clock import StreamClock, TsTimes
 from services.captions.streaming import (
     FIRST_WORD_S,
@@ -275,8 +283,9 @@ class _Model:
             return sherpa_onnx.VadModel.create(config)
 
         # 2026-12-11: the two start over at each pause (pieces.Detectors: a quiet line after a
-        # loud one was no speech to them)
-        self.detectors = Detectors(detector(), detector(_VOICED_MIN_S))
+        # loud one was no speech to them). 2026-12-12: and sound that stays loud once they let
+        # go of a voice is still speech (`bridge`: a line said under a trailer's music).
+        self.detectors = Detectors(detector(), detector(_VOICED_MIN_S), bridge=True)
         self._lock = threading.Lock()
         if self.has_model:
             # Warm up: the first decode is slow (graph optimisation), not the viewer's first.
@@ -345,6 +354,11 @@ class _Model:
     def forgot(self) -> int:
         """How often the voice detector started over so far (pieces.Detectors)."""
         return int(self.detectors.forgot)
+
+    def bridged(self) -> int:
+        """Windows taken for speech so far because the sound stayed loud after a voice
+        (pieces.Detectors' `bridge`)."""
+        return int(self.detectors.bridged)
 
     def guarded(self) -> int:
         """Readings of the Turkish model the guards dropped whole so far."""
@@ -532,7 +546,8 @@ class _Run:
         self.tally: Counter = Counter()
         self._tallied = time.monotonic()
         self._before = {
-            name: self._of_model(name) for name in ("forgot", "guarded", "again", "replaced")
+            name: self._of_model(name)
+            for name in ("forgot", "guarded", "again", "replaced", "bridged")
         }
         from services.captions.decoder import AudioDecoder
 
@@ -607,8 +622,8 @@ class _Run:
 
     # ---- what became of the sound (2026-12-11) ----------------------------------------
     def _of_model(self, name: str) -> int:
-        """A count the model keeps (`forgot`, `guarded`, `again`, `replaced`), 0 when it keeps
-        none."""
+        """A count the model keeps (`forgot`, `guarded`, `again`, `replaced`, `bridged`), 0
+        when it keeps none."""
         counted = getattr(getattr(self, "model", None), name, None)
         return int(counted()) if callable(counted) else 0
 
@@ -663,6 +678,10 @@ class _Run:
         brief = self.cutter.brief + (writer.cutter.brief if writer is not None else 0)
         detector = [f"started over {_counted(forgot, 'time')}"] if forgot > 0 else []
         detector += [f"{_counted(brief, 'voice')} never read"] if brief else []
+        bridged = self._of_model("bridged") - self._before.get("bridged", 0)
+        if bridged > 0:  # (2026-12-12: loud sound after a voice, read on as speech)
+            seconds = bridged * _DETECTOR_WINDOW / _DETECTOR_RATE
+            detector.append(f"{seconds:.0f} s of loud sound read on after a voice")
         if detector:
             text += "; the voice detector: " + ", ".join(detector)
         logger.info("AI captions: run %d, %.0f s of sound: %s", self.run, tally[_SOUND], text)
@@ -726,6 +745,7 @@ class _Run:
                 dropped=self._dropped,
                 # 2026-12-11: "Peki.", "Tamam." said alone (measured with this model)
                 short_lines=True,
+                groups=numbers_tr.groups,  # a number stays on one line
             )
         else:
             self.writer = GrowingWriter(
@@ -734,6 +754,7 @@ class _Run:
                 self.model.is_voiced,
                 self.viewer,
                 dropped=self._dropped,
+                groups=numbers_tr.groups,
             )
         threading.Thread(target=self._stream, name="qitv-captions-stream", daemon=True).start()
 

@@ -47,6 +47,66 @@ def windows(n: int) -> array:
     return array("f", bytes(4 * WINDOW * n))
 
 
+def tone(level: float) -> array:
+    """A window of sound at `level` (of full scale)."""
+    return array("f", [level] * WINDOW)
+
+
+class DetectorsLoudSoundTest(unittest.TestCase):
+    """2026-12-12, the owner: a trailer's line never showed. Under its music the detector let
+    go of the voice in the middle of the sentence while the sound stayed as loud."""
+
+    BRIDGE = round(pieces.BRIDGE_S * RATE / WINDOW)
+
+    def speech(self, held: list[bool], levels: list[float], bridge: bool = True) -> list[bool]:
+        calls: list[tuple[str, str]] = []
+        self.detectors = Detectors(
+            _Vad("held", held, calls), _Vad("voiced", [False] * len(held), calls), bridge=bridge
+        )
+        said = []
+        for level in levels:
+            said.append(self.detectors.is_speech(tone(level)))
+            self.detectors.is_voiced(tone(level))
+        return said
+
+    def test_sound_that_stays_loud_after_a_voice_is_still_speech(self) -> None:
+        held = [True] * 30 + [False] * 60 + [True] * 10
+        self.assertEqual(self.speech(held, [0.1] * 100), [True] * 100)
+        self.assertEqual(self.detectors.bridged, 60)
+        # without the rule the sentence is cut in two
+        self.assertEqual(self.speech(held, [0.1] * 100, bridge=False), held)
+
+    def test_a_pause_ends_it_and_what_follows_needs_a_voice_of_its_own(self) -> None:
+        held = [True] * 30 + [False] * 70
+        levels = [0.1] * 30 + [0.001] * pieces.QUIET_WINDOWS + [0.1] * (70 - pieces.QUIET_WINDOWS)
+        self.assertEqual(self.speech(held, levels), [True] * 30 + [False] * 70)
+
+    def test_a_dip_shorter_than_a_pause_does_not_end_it(self) -> None:
+        held = [True] * 30 + [False] * 30
+        levels = [0.1] * 30 + [0.001] * 10 + [0.1] * 20
+        self.assertEqual(self.speech(held, levels), [True] * 30 + [False] * 10 + [True] * 20)
+
+    def test_never_for_longer_than_the_limit(self) -> None:
+        held = [True] * 30 + [False] * (self.BRIDGE + 50)
+        said = self.speech(held, [0.1] * len(held))
+        self.assertEqual(said, [True] * (30 + self.BRIDGE) + [False] * 50)
+
+    def test_loud_is_within_15_db_of_the_voice(self) -> None:
+        held = [True] * 30 + [False] * 10
+        # 15 dB under 0.1 is 0.0178
+        self.assertEqual(self.speech(held, [0.1] * 30 + [0.02] * 10)[30:], [True] * 10)
+        self.assertEqual(self.speech(held, [0.1] * 30 + [0.015] * 10)[30:], [False] * 10)
+
+    def test_loud_sound_alone_is_no_speech(self) -> None:
+        self.assertEqual(self.speech([False] * 40, [0.5] * 40), [False] * 40)
+        self.assertEqual(self.detectors.bridged, 0)
+
+    def test_digital_silence_is_never_loud(self) -> None:
+        # a "voice" of no sound at all (a scripted detector's, a muted stream's)
+        held = [True] * 10 + [False] * 10
+        self.assertEqual(self.speech(held, [0.0] * 20), held)
+
+
 class DetectorsForgetTest(unittest.TestCase):
     def heard(self, held: list[bool]) -> list[tuple[str, str]]:
         calls: list[tuple[str, str]] = []

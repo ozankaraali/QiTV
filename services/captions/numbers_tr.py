@@ -8,10 +8,19 @@ Nisan" -> "23 Nisan"), decimals ("üç virgül beş" -> "3,5"), ordinals from 11
 TV). Some number words are everyday words too: "bir" (a), "yüz" (face), "bin" (get on), "altı"
 (under), "yedi" (ate), "on" with a suffix (onu, ona: him, her). Alone they never turn into
 digits; only inside a longer number ("on dört", "iki yüz", "üç bin"). A suffix keeps its
-apostrophe and its own sound ("dörtte" -> "4'te" style: "14'te"). Standard library only."""
+apostrophe and its own sound ("dörtte" -> "4'te" style: "14'te"). Standard library only.
+
+2026-12-12, the owner: "number writings were weird". Three things in that evening's log:
+- a number cut in two by a line's end was written as two ("... ve ardından 1950" / "yedide
+  yapılan": 1957'de). `groups` says which words `written` writes as one, and the writer of
+  lines keeps them on one line (services.captions.growing);
+- number words the model joined with a hyphen stayed words ("20 sekiz-otuz yedi yıllar
+  arasında": 28-37);
+- a year and the end of its span said short had a space ("1928 37 arasında": 1928-37)."""
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 import re
 from typing import Optional
@@ -101,6 +110,8 @@ class _Word:
     value: int = 0
     suffix: str = ""  # what follows the number in the same word
     ordinal: bool = False
+    glue: str = " "  # what follows the word: "-" inside number words joined by a hyphen
+    source: int = 0  # the token it came from (a hyphenated one gives several words)
 
 
 def _split(token: str) -> _Word:
@@ -152,7 +163,7 @@ def _number(words: list[_Word], i: int) -> Optional[_Number]:
     end = i
     for k in range(i, len(words)):
         w = words[k]
-        if w.kind is None or (k > i and words[k - 1].trail):
+        if w.kind is None or (k > i and (words[k - 1].trail or words[k - 1].glue != " ")):
             break
         if w.kind == "unit":
             if units or (w.value == 0 and k > i):
@@ -218,11 +229,44 @@ def _ambiguous(words: list[_Word], number: _Number) -> bool:
     return any(low.startswith(stem) for stem in ("bir", HUNDRED, "bin", "yetmiş"))
 
 
-def written(text: str) -> str:
-    """`text` with its numbers written as Turkish subtitles write them."""
-    tokens = text.split(" ")
-    words = [_split(t) for t in tokens]
-    out: list[str] = []
+def _words(tokens: Sequence[str]) -> list[_Word]:
+    """The tokens as words; number words joined by a hyphen ("sekiz-otuz") as words of their
+    own, each but the last followed by its hyphen."""
+    words: list[_Word] = []
+    for source, token in enumerate(tokens):
+        parts = [_split(part) for part in token.split("-")] if "-" in token else []
+        joined = len(parts) > 1 and all(part.kind is not None for part in parts)
+        joined = joined and not any(p.trail or p.suffix or p.ordinal for p in parts[:-1])
+        if joined and not any(part.lead for part in parts[1:]):
+            for part in parts[:-1]:
+                part.glue = "-"
+        else:
+            parts = [_split(token)]
+        for part in parts:
+            part.source = source
+        words.extend(parts)
+    return words
+
+
+def _plain(word: _Word) -> str:
+    return word.lead + word.body + word.trail
+
+
+def _year_span(words: list[_Word], n: _Number, m: _Number) -> bool:
+    """A year and the end of its span said short ("bin dokuz yüz yirmi sekiz otuz yedi
+    arasında": 1928-37), where the next word says it is a span (arasında, yılları): a year and
+    a day ("iki bin yirmi dört on beş Mart") are two numbers."""
+    if not (1000 <= n.value <= 2100 and 10 <= m.value <= 99 and m.value > n.value % 100):
+        return False
+    if m.end >= len(words) or words[m.end - 1].trail:
+        return False
+    return _lower(words[m.end].body).startswith(("aras", "yıl"))
+
+
+def _pieces(words: list[_Word]) -> Iterator[tuple[int, int, str, int]]:
+    """`words` as `written` writes them, piece by piece: the first word of a piece, one past
+    its last, its text, and the first word that has to be in the same text for it to be
+    written so (the "saat" before a clock time, the day before one, a day's month)."""
     i = 0
     while i < len(words):
         w = words[i]
@@ -232,14 +276,13 @@ def written(text: str) -> str:
             n = _number(words, i + 1)
             if n is not None:
                 last = words[n.end - 1]
-                out.append(f"{w.lead}%{n.value}{_tail(n)}{last.trail}")
+                yield i, n.end, f"{w.lead}%{n.value}{_tail(n)}{last.trail}", i
                 i = n.end
                 continue
         # saat H[ M]: a clock time (any H)
         if low == "saat" and not w.trail and i + 1 < len(words):
             n = _number(words, i + 1)
             if n is not None and n.value <= 24 and not n.ordinal:
-                out.append(w.lead + w.body + w.trail)
                 m = None
                 if not n.suffix and not words[n.end - 1].trail and n.end < len(words):
                     m = _number(words, n.end)
@@ -247,11 +290,12 @@ def written(text: str) -> str:
                         m = None
                 if m is not None:
                     last = words[m.end - 1]
-                    out.append(f"{n.value}.{m.value:02d}{_tail(m)}{last.trail}")
+                    time = f"{n.value}.{m.value:02d}{_tail(m)}{last.trail}"
+                    yield i, m.end, f"{_plain(w)} {time}", i
                     i = m.end
                 else:
                     last = words[n.end - 1]
-                    out.append(f"{n.value}{_tail(n)}{last.trail}")
+                    yield i, n.end, f"{_plain(w)} {n.value}{_tail(n)}{last.trail}", i
                     i = n.end
                 continue
         # DAY H M: a clock time after a day or a time of day, its minutes ending the phrase
@@ -275,12 +319,13 @@ def written(text: str) -> str:
                     and (m.suffix or words[m.end - 1].trail or m.end == len(words))
                 ):
                     last = words[m.end - 1]
-                    out.append(f"{w.lead}{n.value}.{m.value:02d}{_tail(m)}{last.trail}")
+                    time = f"{w.lead}{n.value}.{m.value:02d}{_tail(m)}{last.trail}"
+                    yield i, m.end, time, i - 1
                     i = m.end
                     continue
         n = _number(words, i)
         if n is None:
-            out.append(w.lead + w.body + w.trail)
+            yield i, i + 1, _plain(w), i
             i += 1
             continue
         first, last = words[n.start], words[n.end - 1]
@@ -305,26 +350,94 @@ def written(text: str) -> str:
                     frac = _number(words[:scale], n.end + 1)
                     if frac is not None and frac.end == scale and not frac.suffix:
                         sw = words[scale]
-                        out.append(f"{first.lead}{n.value},{frac.value} {sw.body}{sw.trail}")
+                        text = f"{first.lead}{n.value},{frac.value} {sw.body}{sw.trail}"
+                        yield i, m.end, text, i
                         i = m.end
                         continue
                 tail = words[m.end - 1]
-                out.append(f"{first.lead}{n.value},{m.value}{_tail(m)}{tail.trail}")
+                yield i, m.end, f"{first.lead}{n.value},{m.value}{_tail(m)}{tail.trail}", i
                 i = m.end
                 continue
-        if month or (n.value >= 11 and not _ambiguous(words, n)):  # "bir Mayıs": 1 Mayıs
-            text_n = f"{first.lead}{_shown(n)}"
-            i = n.end
-            # N M: a range when M follows at once and is larger ("on beş yirmi gün")
-            if not last.trail and not n.suffix and not n.ordinal and i < len(words):
-                m = _number(words, i)
-                if m is not None and m.value > n.value and not m.ordinal:
+        # N-M: number words the model joined with a hyphen ("yirmi sekiz-otuz yedi": 28-37),
+        # in digits when either is written in digits; everyday words stay ("yüz-yüze")
+        if last.glue == "-" and not n.ordinal and not _ambiguous(words, n):
+            m = _number(words, n.end)
+            if m is not None and not m.ordinal and not _ambiguous(words, m):
+                if n.value >= 11 or m.value >= 11:
                     tail = words[m.end - 1]
-                    out.append(f"{text_n}-{_shown(m)}{tail.trail}")
+                    yield i, m.end, f"{first.lead}{n.value}-{_shown(m)}{tail.trail}", i
                     i = m.end
                     continue
-            out.append(text_n + last.trail)
+        if month or (n.value >= 11 and not _ambiguous(words, n)):  # "bir Mayıs": 1 Mayıs
+            text_n = f"{first.lead}{_shown(n)}"
+            # N M: a range when M follows at once and is larger ("on beş yirmi gün"), or ends
+            # a span of years said short ("1928-37 arasında")
+            if not last.trail and not n.suffix and not n.ordinal and n.end < len(words):
+                m = _number(words, n.end)
+                if m is not None and not m.ordinal:
+                    if m.value > n.value or _year_span(words, n, m):
+                        tail = words[m.end - 1]
+                        yield i, m.end, f"{text_n}-{_shown(m)}{tail.trail}", i
+                        i = m.end
+                        continue
+            yield i, n.end, text_n + last.trail, i
+            i = n.end
+            if month and after is not None:
+                yield i, i + 1, _plain(after), n.start  # its month, in the same text
+                i += 1
             continue
-        out.extend(x.lead + x.body + x.trail for x in words[n.start : n.end])
+        for k in range(n.start, n.end):
+            yield k, k + 1, _plain(words[k]), k
         i = n.end
-    return " ".join(out)
+
+
+def written(text: str) -> str:
+    """`text` with its numbers written as Turkish subtitles write them."""
+    words = _words(text.split(" "))
+    out: list[str] = []
+    for _start, end, shown, _with in _pieces(words):
+        out.append(shown)
+        if end < len(words):
+            out.append(words[end - 1].glue)
+    return "".join(out)
+
+
+def groups(tokens: Sequence[str], going_on: bool = False) -> list[tuple[int, int]]:
+    """The stretches of `tokens` (a text's words, split at spaces) that `written` writes as
+    one, or only when they are in one text: a number of several words, a percentage, a clock
+    time with its "saat" or its day, a decimal, a range, a day with its month. Each as its
+    first token and one past its last; a line that ends inside one writes it wrong.
+
+    `going_on`: more words follow that are not known yet. A number the tokens end with may go
+    on in them ("bin dokuz yüz elli", then "yedide"), and so may a "saat" or a "yüzde": that
+    stretch ends one past the last token, so that a line that ends with them ends inside it."""
+    words = _words(tokens)
+    out: list[tuple[int, int]] = []
+    last = 0  # the word the last piece has to be in one text with
+    for _start, end, _shown, first in _pieces(words):
+        last = first
+        begin, stop = words[first].source, words[end - 1].source + 1
+        if stop - begin < 2:
+            continue
+        if out and begin < out[-1][1]:
+            begin = out.pop()[0]  # (a day's month: the day's piece and its own)
+        out.append((begin, stop))
+    if going_on and words and _open(words[-1]):
+        before = words[last - 1] if last > 0 and words[last].kind is not None else None
+        if before is not None and not before.trail and _lower(before.body) in CLOCK_AFTER:
+            last -= 1  # "pazartesi yirmi bir", then "otuzda": a clock time with its day
+        begin = words[last].source
+        if out and begin < out[-1][1]:
+            begin = min(begin, out.pop()[0])
+        out.append((begin, len(tokens) + 1))
+    return out
+
+
+def _open(word: _Word) -> bool:
+    """Whether what follows `word` may be written as one with it: a number word as it is said
+    alone (no suffix, nothing after it), or the word a percentage or a clock time begins with."""
+    if word.trail:
+        return False
+    if _lower(word.body) in ("saat", "yüzde"):
+        return True
+    return word.kind is not None and not (word.suffix or word.ordinal)

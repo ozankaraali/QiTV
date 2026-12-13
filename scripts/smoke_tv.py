@@ -1323,7 +1323,7 @@ class Driver:
                 waited += POLL_MS / 1000.0
                 continue
             text = captions._shown
-            position = live.position()
+            position = live.shown_position()  # (2.17.6: where VLC's picture is)
             if text == translate(STARTING):
                 continue
             if text and (not shown or shown[-1][1] != text):

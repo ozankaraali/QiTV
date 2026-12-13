@@ -124,6 +124,19 @@ class TimelineTests(unittest.TestCase):
         # Spans made without one (older readers, tests) start on a keyframe, as before.
         self.assertEqual(Span(0, 0.0, 2.0, False), Span(0, 0.0, 2.0, False, START_KEY))
 
+    def test_a_segments_first_clock_reference_goes_on_its_span(self):
+        # 2.17.6: a player counts its time from the first clock reference (PCR) it reads, the
+        # timeline from the segment's first picture: the span carries both.
+        tl = Timeline()
+        tl.on_opened(0, 126_000, 0.0, False)
+        tl.note_clock(1, 99)  # not the open segment's
+        tl.note_clock(0, 63_000)
+        tl.note_clock(0, 70_000)  # only the first counts
+        span = tl.on_closed(0, 126_000 + 540_000, 6.0)
+        self.assertEqual((span.first_pts, span.first_pcr), (126_000, 63_000))
+        tl.on_opened(1, 666_000, 6.0, False)
+        self.assertIsNone(tl.on_closed(1, 1_206_000, 12.0).first_pcr)  # none came: not known
+
     def test_close_of_unknown_seq_raises(self):
         tl = Timeline()
         with self.assertRaises(ValueError):

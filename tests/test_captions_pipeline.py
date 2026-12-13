@@ -1892,6 +1892,49 @@ class ControllerTimingTests(unittest.TestCase):
         self.assertEqual(self.at(13.9), "Nasılsın")  # held long enough to read
         self.assertEqual(self.at(14.1), "")
 
+    def test_a_caption_shows_by_the_picture_vlc_shows_not_by_its_time(self):
+        # 2026-12-12, the owner: "the subtitle sync is not correct, I feel like it runs
+        # faster". VLC's time runs ahead of its picture by the stream's clock lead (1.5 s
+        # here; 0.9 to 1.5 s on the channel that evening): every line came that early.
+        live = self.window.live_session
+        live.shown_position = lambda: live.position_s - 1.5
+        run = self.captions._run
+        self.captions._on_caption(run, 10.0, 12.0, "Merhaba")
+        self.assertEqual(self.at(10.35), "")  # VLC's time is at its first word; its picture not
+        self.assertEqual(self.at(11.7), "")
+        self.assertEqual(self.at(11.85), "Merhaba")  # the picture reached it
+        self.assertEqual(self.at(13.5), "Merhaba")
+
+    def distance(self, language, turkish_here=True, tier="large"):
+        """The picture's distance behind live once captions hold it, for a run in `language`."""
+        captions, live = self.captions, self.window.live_session
+        captions._tier = tier
+        captions._disk["turkish"] = turkish_here
+        captions._language = (language, "")
+        captions._drop_floor(shift=False)
+        captions._hold_floor()
+        return live.floor
+
+    def test_the_picture_is_nearer_to_live_while_the_turkish_model_writes(self):
+        # 2026-12-13, the owner: "we can shorten the caption buffer time ... so also we'll be
+        # near to livestream". The Turkish model writes as the words come: 1.5 s nearer. The
+        # general model wrote 4 of 20 lines late that near: it keeps its distance.
+        self.assertEqual(self.distance("Turkish"), 8.5)
+        self.assertEqual(self.distance("Turkish", tier="small"), 6.5)
+        self.assertEqual(self.distance("English"), 10.0)
+        self.assertEqual(self.distance("Turkish", turkish_here=False), 10.0)  # Qwen writes it
+        self.assertEqual(self.distance(""), 10.0)  # not heard yet
+
+    def test_the_distance_follows_the_language_the_run_turns_out_to_be(self):
+        live = self.window.live_session
+        self.assertEqual(self.distance(""), 10.0)
+        self.captions._language = ("Turkish", "")  # heard: the Turkish model takes over
+        self.captions._tick()
+        self.assertEqual((live.floor, live.shifted), (8.5, False))  # steered there, no shift
+        self.captions._language = ("German", "")
+        self.captions._tick()
+        self.assertEqual((live.floor, live.shifted), (10.0, False))
+
     def test_at_2x_a_caption_stays_as_long_for_the_viewer_to_read(self):
         # 2026-11-09, the owner: buffered channels watched at 2x
         run = self.captions._run

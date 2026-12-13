@@ -24,6 +24,8 @@ from services.live.ts import (
     Unsupported,
     _crc32,
     _h264_slice_type,
+    clock_pid,
+    first_clock,
     program_has_audio,
     pts_delta,
 )
@@ -477,6 +479,51 @@ def frame_of(pts, base=900000):
 
 
 # --- tests ------------------------------------------------------------------------------------
+
+
+class ClockTests(unittest.TestCase):
+    """2.17.6: a segment's first clock reference (PCR): a player counts its time from it, the
+    timeline from the segment's first picture."""
+
+    @staticmethod
+    def segments(data):
+        """(first picture's PTS, the clock's PID, the segment's bytes) per segment."""
+        found = []
+        segmenter = Segmenter()
+        for event in segmenter.feed(data) + segmenter.finish():
+            if isinstance(event, Opened):
+                found.append([event.first_pts, clock_pid(event.header), b""])
+            elif isinstance(event, Data):
+                found[-1][2] += event.payload
+        return found
+
+    def test_the_first_clock_of_each_segment(self):
+        # The generated stream stamps each picture's clock with its decode time.
+        segments = self.segments(fx.make_stream(6))
+        self.assertGreaterEqual(len(segments), 3)
+        for first_pts, pid, payload in segments:
+            self.assertEqual(pid, fx.VIDEO_PID)
+            self.assertEqual(first_clock(payload, pid), first_pts)
+            self.assertEqual(first_clock(payload, None), first_pts)  # on any PID
+            self.assertIsNone(first_clock(payload, fx.AUDIO_PID))  # none on the sound's
+
+    def test_ffmpegs_clock_starts_before_its_pictures(self):
+        # The live fixture is ffmpeg's output: its muxer starts the clock 0.7 s before the
+        # first picture (measured in the app: VLC's time ran 0.70 s ahead of its sound).
+        path = os.path.join(os.path.dirname(__file__), "fixtures", "live.ts")
+        with open(path, "rb") as stream:
+            segments = self.segments(stream.read())
+        self.assertTrue(segments)
+        for first_pts, pid, payload in segments:
+            clock = first_clock(payload, pid)
+            self.assertIsNotNone(clock)
+            self.assertEqual(first_pts - clock, 63_000)
+
+    def test_nothing_to_read(self):
+        self.assertIsNone(clock_pid(b""))
+        self.assertIsNone(clock_pid(b"\x47" + bytes(187)))  # a packet, no tables
+        self.assertIsNone(first_clock(b"", None))
+        self.assertIsNone(first_clock(b"\x47" + bytes(100), None))  # no whole packet
 
 
 class PtsDeltaTests(unittest.TestCase):

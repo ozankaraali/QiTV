@@ -76,6 +76,12 @@ from services.i18n import tr, translate
 logger = logging.getLogger(__name__)
 
 LEAD_S = {"small": 8.0, "large": 10.0}  # the picture's distance behind live while on
+# 2.17.6 (the owner: "we can shorten the caption buffer time ... so also we'll be near to
+# livestream"): while the Turkish model writes, the picture is this much nearer to live. It
+# writes as the words come; the general model writes a piece once it has ended. Measured in
+# the app on 6 s segments of unbroken speech: the Turkish model had no line late at 10, 8.5 or
+# 6.5 s; the general one 1 of 17 at 10 s and 4 of 20 at 8.5 s, so it keeps its distance.
+NEARER_S = 1.5
 FILM_AHEAD_S = 6.0  # a film's sound is read from this far past the picture (after a seek too)
 # "Catching up…" only when what has been heard is about to fall behind the picture: anything
 # ahead of it is in time (2.9: a 1.7B film's captions 3-6 s ahead, all in time, said so at
@@ -332,6 +338,7 @@ class CaptionsController(QObject):
         self._last: Optional[tuple[float, float]] = None  # (position, monotonic) last tick
         self._was_waiting = False  # the live picture waited for the captions' distance
         self._floored: Any = None  # the live session holding the captions' distance
+        self._model_lead_held: Optional[float] = None  # ... and the model's part of it (2.17.6)
         # turned on, till the first run writes (`_started`): since when (the model's ready, once
         # it is)
         self._starting: Optional[float] = None
@@ -931,11 +938,31 @@ class CaptionsController(QObject):
             return False  # one here: Automatic takes it (translated: by the speed first)
         return tier.known_score() is None and not self._unmeasured
 
+    def _model_lead(self) -> float:
+        """The model's distance behind live: its tier's, NEARER_S less while the Turkish model
+        writes (2.17.6: the run's language is Turkish and that model is here) and nothing is
+        translated (a translated line waits for its sentence: not measured nearer)."""
+        lead = LEAD_S.get(self._tier, 8.0)
+        if self._language[0] == "Turkish" and self._here("turkish") and not self._translation():
+            lead -= NEARER_S
+        return lead
+
     def _picture_lead(self) -> float:
         """The picture's distance behind live: the model's, and the translation's lead more
         while they are translated (2.10: on every channel, one in the language chosen too)."""
-        lead = LEAD_S.get(self._tier, 8.0)
+        lead = self._model_lead()
         return lead + self._translate_lead.value if self._translation() else lead
+
+    def _follow_writer(self) -> None:
+        """2.17.6: the distance follows the model that writes (`_model_lead`): the run's
+        language turned out Turkish or no longer is, or the Turkish model came. The picture is
+        steered there (no wait, no time shift)."""
+        live, lead = self._floored, self._model_lead()
+        if live is None or self._model_lead_held is None or lead == self._model_lead_held:
+            return
+        logger.info("AI captions: the picture's distance behind live is %.1f s now", lead)
+        self._model_lead_held = lead
+        live.set_caption_floor(self._picture_lead(), shift=False)
 
     def _film_ahead(self) -> float:
         """How far past the picture a film's sound is read: FILM_AHEAD_S, and the translation's
@@ -1080,7 +1107,7 @@ class CaptionsController(QObject):
         film's by how far its sound is read past it."""
         lag: Optional[float] = None
         if self._is_live():
-            base = LEAD_S.get(self._tier, 8.0)
+            base = self._model_lead()
             caption_lag = getattr(self._live(), "caption_lag", None)
             lag = caption_lag() if callable(caption_lag) else None
         else:
@@ -1934,6 +1961,7 @@ class CaptionsController(QObject):
             if not paused:
                 self._lead_natural("play after a pause")  # 2.13.1: a natural point
         self._follow_lead()  # 2.13.1: a raise, once the picture has its distance
+        self._follow_writer()  # 2.17.6: nearer to live while the Turkish model writes
         if self._steps_down():
             self._step_down()
         if self._is_live() and self._live() is not self._floored:
@@ -2292,10 +2320,15 @@ class CaptionsController(QObject):
         return target is None or bool(getattr(target, "live", False))
 
     def _position(self) -> float:
-        """Where the picture is: the time-shift timeline's second (live), the film's (a film)."""
+        """Where the picture is: the time-shift timeline's second (live), the film's (a film).
+        2.17.6: a live one's as VLC shows it (`LiveSession.shown_position`: its own time runs
+        ahead of its picture by the stream's clock lead, and every line came that early)."""
         if self._is_live():
             live = self._live()
-            return float(live.position()) if live is not None else 0.0
+            if live is None:
+                return 0.0
+            shown = getattr(live, "shown_position", None)
+            return float(shown() if callable(shown) else live.position())
         session = self._session()
         try:
             return max(0.0, int(session.time_ms()) / 1000.0) if session is not None else 0.0
@@ -2398,9 +2431,11 @@ class CaptionsController(QObject):
         if live is not None:
             live.set_caption_floor(self._picture_lead())
             self._floored = live
+            self._model_lead_held = self._model_lead()
 
     def _drop_floor(self, shift: bool = True) -> None:
         live, self._floored = self._floored, None
+        self._model_lead_held = None
         if live is not None:
             live.set_caption_floor(0.0, shift=shift)
 

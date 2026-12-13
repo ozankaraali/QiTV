@@ -5263,6 +5263,60 @@ class PositionTests(LiveSessionCase):
             self.step(0.25)
         self.assertAlmostEqual(self.live.position(), 10.55 + 2.0, delta=0.001)
 
+    @staticmethod
+    def clocked(leads, *, first_seq=5, start=10.0):
+        """Closed 2 s spans whose first clock reference comes each of `leads` seconds before
+        their first picture (None: not known)."""
+        return [
+            Span(
+                first_seq + i,
+                start + 2.0 * i,
+                start + 2.0 * i + 2.0,
+                False,
+                "key",
+                None,
+                900_000 + 180_000 * i,
+                None if lead is None else (900_000 + 180_000 * i - round(lead * 90_000)),
+            )
+            for i, lead in enumerate(leads)
+        ]
+
+    def test_the_shown_position_is_the_clock_lead_behind_vlcs_time(self):
+        # 2.17.6 (the owner: captions "run faster"): VLC counts its time from the first clock
+        # reference of the segment it opened, 0.7 s before that segment's first picture here:
+        # what it shows is 0.7 s behind the position. The other segments' leads do not count.
+        sid = self.ready(self.clocked([0.7, 1.0, 1.2]), live_edge=16.0)
+        self.playback.set_state(PlaybackState.PLAYING)
+        self.step(0.25)
+        self.assertEqual(self.playback.plays, [self.stream(sid, 5)])
+        self.assertAlmostEqual(self.live.clock_lead(), 0.7)
+        self.assertAlmostEqual(self.live.shown_position(), self.live.position() - 0.7)
+        # Known once, it stays when the buffer lets go of that segment.
+        self.engine.buffer(sid, self.clocked([1.0, 1.2], first_seq=6, start=12.0), live_edge=18.0)
+        self.assertAlmostEqual(self.live.clock_lead(), 0.7)
+
+    def lead_with(self, spans):
+        self.ready(spans, live_edge=16.0)
+        self.playback.set_state(PlaybackState.PLAYING)
+        self.step(0.25)
+        self.assertEqual(self.live.shown_position(), self.live.position() - self.live.clock_lead())
+        return self.live.clock_lead()
+
+    def test_no_clock_lead_where_it_is_not_known(self):
+        self.assertEqual(self.live.clock_lead(), 0.0)  # nothing plays
+        # An older helper's span or a kept buffer's: no clock reference.
+        self.assertEqual(self.lead_with(self.clocked([None, 0.7, 0.7])), 0.0)
+
+    def test_no_clock_lead_from_spans_without_times(self):
+        self.assertEqual(self.lead_with(segments(5, 3, start=10.0)), 0.0)
+
+    def test_a_clock_far_from_its_pictures_is_no_lead(self):
+        # 9 s before the first picture is no encoder's delay: the two are on different lines.
+        self.assertEqual(self.lead_with(self.clocked([9.0, 0.7, 0.7])), 0.0)
+
+    def test_a_clock_after_its_picture_is_no_lead(self):
+        self.assertEqual(self.lead_with(self.clocked([-0.5, 0.7, 0.7])), 0.0)
+
     def test_a_vlc_time_jump_falls_back_to_wall_clock(self):
         # Stable's 6 s target: stay-live leaves the rate alone at this lag.
         self.ready(segments(0, 3), live_edge=6.0, latency="stable")

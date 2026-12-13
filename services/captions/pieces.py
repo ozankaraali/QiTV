@@ -67,6 +67,16 @@ SHORT_VOICE_S = 1.5
 # second, the held detector's own hold) have passed without it (`Detectors`)
 SUSTAINED_WINDOWS = 20
 SUSTAINED_HOLD = 16
+# 2026-12-12: once the detectors let go of a voice, sound that stays loud is still taken for
+# speech this long (`Detectors`: a voice under a trailer's music): within BRIDGE_DROP_DB of the
+# level the voice had; QUIET_WINDOWS in a row under it are a pause, which ends it at once
+BRIDGE_S = 3.0
+BRIDGE_DROP_DB = 15.0
+QUIET_WINDOWS = 19  # END_PAUSE_S
+_BRIDGE_WINDOWS = round(BRIDGE_S * RATE / WINDOW)
+_BRIDGE_SHARE = 10.0 ** (-BRIDGE_DROP_DB / 10.0)  # of the voice's power
+_BRIDGE_MIN_POWER = 1e-7  # (-70 dB of full scale: under it nothing is loud)
+_LEVEL_STEP = 0.05  # the voice's level follows its last second or so
 
 
 class Detectors:
@@ -96,9 +106,22 @@ class Detectors:
     too short for either rule; `Cutter.short_voices` and services.captions.growing's short
     lines are for those). Nobody speaking: 68 minutes of instrument loops gave 92 pieces to
     read (71) and no word either way; 8 minutes of alert sounds one after another 19 pieces
-    (12) and two one-word lines (one)."""
+    (12) and two one-word lines (one).
 
-    def __init__(self, held: Any, voiced: Any) -> None:
+    `bridge` (2026-12-12, the owner: a trailer's line, "… kanının döküldüğü yerde", never
+    showed): under loud music the detector lets go of a voice in the middle of a sentence. On
+    that scene it heard nothing for 2.2 s while the sound stayed within 3 dB (the words went
+    on under the music), and the sentence's second half began a new utterance with no first
+    half. So once they let go, sound that stays loud is still speech: within BRIDGE_DROP_DB
+    of the level the voice had, for at most BRIDGE_S; QUIET_WINDOWS in a row under that are a
+    pause, which ends it at once, and what follows needs a voice of its own. Measured with it
+    through the Turkish model: the scene's line is written; six recordings (2,872 words by a
+    referee) 26.6 % of words wrong (26.8 % without: 131 words missing for 151, 294 extra for
+    286), 7 % more sound read; 20 minutes of instrument loops with nobody speaking: no line
+    either way (70 s read for 65 s). Opening the detector instead (its threshold at 0.2 for
+    0.5) wrote the line too, but read a quarter more sound for 27.2 %; at 0.1, 29.2 %."""
+
+    def __init__(self, held: Any, voiced: Any, bridge: bool = False) -> None:
         self._held = held
         self._voiced = voiced
         self._spoke = False
@@ -107,6 +130,11 @@ class Detectors:
         self._run = 0  # voiced windows in a row
         self._quiet = 0  # windows since the last voiced one
         self._sustained = False
+        self.bridge = bridge
+        self.bridged = 0  # windows taken for speech because the sound stayed loud
+        self._level: Optional[float] = None  # the power of the voice they follow or followed
+        self._since = 0  # windows since they last heard it
+        self._low = 0  # ... and how many in a row were quiet
 
     def is_speech(self, window: array) -> bool:
         speech = bool(self._held.is_speech(window))
@@ -116,7 +144,25 @@ class Detectors:
             self.forgot += 1
         self._spoke = speech
         self._heard = self._hear(window)
-        return speech or self._sustained
+        heard = speech or self._sustained
+        if not self.bridge or (not heard and self._level is None):
+            return heard
+        power = float(sum(x * x for x in window)) / max(1, len(window))
+        if heard:
+            level = self._level
+            self._level = power if level is None else level + _LEVEL_STEP * (power - level)
+            self._since = self._low = 0
+            return True
+        assert self._level is not None
+        self._since += 1
+        loud = bool(power >= max(self._level * _BRIDGE_SHARE, _BRIDGE_MIN_POWER))
+        self._low = 0 if loud else self._low + 1
+        if self._since > _BRIDGE_WINDOWS or self._low >= QUIET_WINDOWS:
+            self._level = None  # it is over: what comes next needs a voice of its own
+            return False
+        if loud:
+            self.bridged += 1
+        return loud
 
     def is_voiced(self, window: array) -> bool:
         """The detector without the hold, for the window `is_speech` was just asked about (each

@@ -73,6 +73,10 @@ class Span:
     media_seq: Optional[int] = None
     # 2.15: its first picture's PTS as the ring holds it (None: not known; a kept buffer's)
     first_pts: Optional[int] = None
+    # 2.17.6: the first clock reference (PCR) in its bytes, 90 kHz (None: not known). VLC
+    # counts its time from the first one it reads, the timeline from the first picture:
+    # `LiveSession.clock_lead`.
+    first_pcr: Optional[int] = None
 
 
 @dataclass
@@ -82,6 +86,7 @@ class _Open:
     wall: float
     discontinuity: bool
     media_seq: Optional[int] = None
+    first_pcr: Optional[int] = None
 
 
 class Timeline:
@@ -115,6 +120,13 @@ class Timeline:
             self._parts.append(Part(seq, self._end, self._part_wall))
             self._part_wall = None
         self._open = _Open(seq, first_pts, wall, discontinuity, media_seq)
+
+    def note_clock(self, seq: int, pcr: int) -> None:
+        """2.17.6: the open segment `seq`'s first clock reference (PCR, 90 kHz), found in its
+        bytes as they pass; it goes on its span. Only the first one counts."""
+        opened = self._open
+        if opened is not None and opened.seq == seq and opened.first_pcr is None:
+            opened.first_pcr = pcr
 
     def on_closed(
         self,
@@ -156,6 +168,7 @@ class Timeline:
             start_quality,
             opened.media_seq,
             opened.first_pts,
+            opened.first_pcr,
         )
         self._spans.append(span)
         self._end = span.end

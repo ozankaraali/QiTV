@@ -1269,7 +1269,8 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(self.captions._run, runs + 1)  # its run started
         self.assertEqual(self.captions._language, ("Turkish", FROM_VIEWER))
         self.assertEqual(self.sent[-1], ("translate", None))
-        self.assertEqual(self.window.live_session.floor, 8.0)
+        # (2.17.6: untranslated, the Turkish model's lines hold the picture 1.5 s nearer)
+        self.assertEqual(self.window.live_session.floor, 6.5)
 
     def test_captions_turned_on_where_the_language_is_unknown_load_untranslated(self):
         self.config["ai_captions_translations"] = {"German": "English"}
@@ -1620,7 +1621,8 @@ class TranslationTests(unittest.TestCase):
         ):
             self.captions._start_run()
             self.captions.set_translate_to("")
-            self.assertEqual(self.captions._picture_lead(), LEAD_S["small"])
+            # (2.17.6: the Turkish model's own lines: 1.5 s nearer)
+            self.assertEqual(self.captions._picture_lead(), LEAD_S["small"] - 1.5)
             self.assertEqual(self.captions._film_ahead(), FILM_AHEAD_S)
             self.assertEqual(self.captions._auto_tier(), "large")  # the one here, as before
             self.assertFalse(self.captions._speed_unknown())
@@ -1639,7 +1641,7 @@ class TranslationTests(unittest.TestCase):
         self.captions.set_language("Turkish")
         self.config["ai_captions_translations"] = {"Turkish": "English"}
         self.disk["translation"] = False
-        self.assertEqual(self.captions._picture_lead(), 8.0)
+        self.assertEqual(self.captions._picture_lead(), 6.5)  # (2.17.6: the Turkish model's)
         with mock.patch("services.captions.models.download_size", return_value=726_000_000):
             self.captions._start_run()
         [(text, _yes, _no)] = self.card.asked
@@ -1651,7 +1653,9 @@ class TranslationTests(unittest.TestCase):
 
         live = self.window.live_session
         self.captions.set_language("Turkish")
-        self.assertEqual((self.captions._picture_lead(), live.floor), (LEAD_S["small"], 8.0))
+        # (2.17.6: the Turkish model's own lines are 1.5 s nearer; the picture follows at the
+        # next tick. Translated, it has the tier's distance and the translator's.)
+        self.assertEqual((self.captions._picture_lead(), live.floor), (LEAD_S["small"] - 1.5, 8.0))
         self.captions.set_translate_to("English")
         self.assertEqual(self.captions._picture_lead(), LEAD_S["small"] + TRANSLATE_LEAD_S)
         self.assertEqual(
@@ -1663,11 +1667,11 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(self.sent[-1], ("translate", "German", self.folder()))
         self.captions.set_translate_to("")
         self.assertEqual(
-            (self.captions._picture_lead(), live.floor, live.shifted), (8.0, 8.0, False)
+            (self.captions._picture_lead(), live.floor, live.shifted), (6.5, 6.5, False)
         )
         self.assertEqual(self.sent[-1], ("translate", None))
         self.captions._tier = "large"
-        self.assertEqual(self.captions._picture_lead(), LEAD_S["large"])
+        self.assertEqual(self.captions._picture_lead(), LEAD_S["large"] - 1.5)
         self.config["ai_captions_translations"] = {"Turkish": "English"}
         self.assertEqual(self.captions._picture_lead(), LEAD_S["large"] + TRANSLATE_LEAD_S)
         self.assertEqual((self.loaded, self.stopped), ([], []))  # the viewer's own speech model
@@ -1773,7 +1777,7 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(len(self.loaded), 2)
         self.assertIn("qwen3-asr-1.7b", self.loaded[-1]["model"]["encoder"])
         self.assertEqual(self.loaded[-1]["translate_to"], None)
-        self.assertEqual(self.window.live_session.floor, 10.0)
+        self.assertEqual(self.window.live_session.floor, 8.5)  # (2.17.6: 1.5 s nearer)
 
     def test_on_a_slower_computer_translation_moves_to_the_0_6b_with_captions_going_on(self):
         # R25: picked while the 1.7B wrote, with the 0.6B here: the 0.6B reads on from the

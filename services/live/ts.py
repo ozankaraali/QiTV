@@ -5506,6 +5506,46 @@ def _pcr_base(data: bytes | bytearray, at: int) -> int:
     )
 
 
+def clock_pid(header: bytes) -> int | None:
+    """2.17.6: the PID that carries the programme's clock (PCR), as the PMT in a segment's
+    `Opened.header` (its PAT, then its PMT) names it; None when the tables are not there."""
+    pmt_pid: int | None = None
+    for at in range(0, len(header) - PACKET + 1, PACKET):
+        packet = header[at : at + PACKET]
+        if packet[0] != 0x47 or not packet[1] & 0x40:
+            continue
+        pid = ((packet[1] & 0x1F) << 8) | packet[2]
+        start = 4 + (1 + packet[4] if packet[3] & 0x20 else 0)
+        if start >= PACKET:
+            continue
+        section = packet[start + 1 + packet[start] :]
+        if len(section) < 12:
+            continue
+        if pid == 0 and pmt_pid is None and section[0] == 0x00:
+            length = ((section[1] & 0x0F) << 8) | section[2]
+            for i in range(8, min(3 + length - 4, len(section) - 3), 4):
+                if (section[i] << 8) | section[i + 1]:  # a programme, not the network's PID
+                    pmt_pid = ((section[i + 2] & 0x1F) << 8) | section[i + 3]
+                    break
+        elif pid == pmt_pid and section[0] == 0x02:
+            found = ((section[8] & 0x1F) << 8) | section[9]
+            return None if found == 0x1FFF else found
+    return None
+
+
+def first_clock(payload: bytes, pid: int | None) -> int | None:
+    """2.17.6: the first clock reference (PCR base, 90 kHz) in `payload`'s whole packets on
+    `pid` (None: on any), or None. A player counts its time from it."""
+    for at in range(0, len(payload) - PACKET + 1, PACKET):
+        if payload[at] != 0x47 or not payload[at + 3] & 0x20:
+            continue  # no adaptation field
+        if payload[at + 4] < 7 or not payload[at + 5] & 0x10:
+            continue  # ... or no PCR in it
+        if pid is None or (((payload[at + 1] & 0x1F) << 8) | payload[at + 2]) == pid:
+            return _pcr_base(payload, at + 6)
+    return None
+
+
 def _quality(kind: int, rai: bool) -> StartQuality | None:
     """The start quality a `_classify` result gives (with the PES's random access indicator);
     None while the picture is still unknown."""

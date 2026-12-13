@@ -2743,6 +2743,33 @@ class StartQualityTests(unittest.TestCase):
         )
 
 
+class ClockLeadTests(unittest.TestCase):
+    """In process (2.17.6): the spans message carries each segment's first clock reference."""
+
+    def buffered(self, name, data):
+        upstream = LocalSource({SECRET_PATH: (200, {}, data)})
+        self.addCleanup(upstream.close)
+        helper = InProcessHelper(self)
+        helper.parent.send(("open", name, upstream.url + SECRET_PATH, {}, True, RAM, 6.0))
+        helper.wait_for(lambda message: message == ("ended", name))
+        return rebuild(m for m in helper.messages if m[:2] == ("state", name))
+
+    def test_each_addition_carries_its_first_picture_and_its_first_clock(self):
+        # ffmpeg's muxer starts the clock 0.7 s before the pictures (the live fixture is its
+        # output): a player's time, counted from the clock, runs that far ahead of its picture.
+        fixture = Path(__file__).parent / "fixtures" / "live.ts"
+        buffered = self.buffered("c", fixture.read_bytes())
+        self.assertTrue(buffered)
+        for item in buffered:
+            self.assertEqual(len(item), 8)
+            self.assertEqual(item[6] - item[7], 63_000)
+
+    def test_a_clock_stamped_with_the_pictures_has_no_lead(self):
+        buffered = self.buffered("d", make_stream(24, gop_s=15.0))
+        self.assertEqual([item[0] for item in buffered], [0, 1, 2])
+        self.assertEqual([item[6] - item[7] for item in buffered], [0, 0, 0])
+
+
 class TeardownTests(unittest.TestCase):
     """2.8.12: a session's buffer stays until a recording still copying from it finished."""
 
