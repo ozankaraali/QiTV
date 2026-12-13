@@ -416,6 +416,16 @@ class GrowingWriter:
         return self.newest
 
     # ---- reading -------------------------------------------------------------------------
+    def ahead(self, most: int = 12) -> list[str]:
+        """The words read past the lines given out so far, as far as they are known: those
+        written and not yet in a line, then the utterance's last reading past them (these may
+        still change). 2.17.8: what follows a line, for the spelling model to read it with
+        (services.captions.doubt)."""
+        words = [word.text for word in self._pending]
+        if self._utterance is not None:
+            words += self._utterance.heard
+        return words[:most]
+
     def work(self) -> list[tuple[str, float, float]]:
         lines: list[tuple[str, float, float]] = []
         while self._ended:

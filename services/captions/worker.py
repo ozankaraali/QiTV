@@ -17,7 +17,8 @@ lines are translated into, MiLMMT's name, None off; the translation model's fold
 after the load; the load's "translate_to" and "translation" start them), ("levels", on) (Plan 4:
 a film's run sends its sound's band levels too, for the audio screen's Stage),
 ("turkish_spelling", folder) (2.17.7: the Turkish spelling model, services.captions.de_da,
-downloaded since the load; the load's "turkish_spelling" names one already here),
+downloaded since the load; the load's "turkish_spelling" names one already here; 2.17.8: with
+it the Turkish model listens again at the words it doubts, services.captions.doubt),
 ("translate_lead", seconds) (2.13.1: the lead a line's translation has; the load's
 "translate_lead" too), ("stop",), ("quit",).
 From it: ("ready",), ("failed", reason), ("caption", run, start, end, text[, parts[, original]])
@@ -54,7 +55,7 @@ import time
 from typing import Any, Optional, Sequence
 import urllib.request
 
-from services.captions import de_da, guards, known_words, numbers_tr, text_language
+from services.captions import de_da, doubt, guards, known_words, numbers_tr, text_language
 from services.captions.growing import LITTLE_SPEECH, NOTHING_WRITTEN, PASSED, GrowingWriter
 from services.captions.languages import COHERE, EUROPEAN, QWEN_LANGUAGES, iso_code
 from services.captions.mt_languages import needs_context, source_for, words_in
@@ -158,6 +159,7 @@ LINE_LEVEL = logging.DEBUG  # each caption line is logged at this level (2026-11
 DEADLINE_MARGIN_S = 0.3  # 2.10: a line's translation is done this long before the line shows
 SPELLING_MARGIN_S = 0.3  # 2.17.7: and a Turkish line's “de/da” reading (`_Run._spelled`)
 SPELLING_CONTEXT_S = 10.0  # which reads a line after the one that ended this long before it
+LISTENING_LEAVES_S = 0.3  # 2.17.8: listening again leaves the line's “de/da” reading this long
 # 2.13.1: a line is translated with the one before (into a target with he and she) when that
 # one ended at most this long before it started: the same scene
 CONTEXT_GAP_S = 10.0
@@ -235,6 +237,7 @@ class _Model:
         self.moonshine = False
         self.beam = None
         self.spelling: Any = None  # 2.17.7: reads "de/da" (services.captions.de_da), once here
+        self.doubt: Any = None  # 2.17.8: with it, where to listen again (services.captions.doubt)
         self._known = None
         parakeet_tr = os.environ.get("QITV_TURKISH_PARAKEET_DIR", "").strip()
         turkish_folder = Path(parakeet_tr) if parakeet_tr else (Path(turkish) if turkish else None)
@@ -323,6 +326,57 @@ class _Model:
             return
         known = self._known
         self.spelling = de_da.load(Path(folder), known.common if known is not None else None)
+        # 2.17.8: and it says where the Turkish model listens again (services.captions.doubt)
+        each = getattr(getattr(self.spelling, "scorer", None), "each", None)
+        if callable(each) and known is not None and not doubt.switched_off():
+            self.doubt = doubt.Doubt(self.spelling.tokenizer, each, known)
+
+    def listened(
+        self,
+        text: str,
+        first: float,
+        end: float,
+        sound: Any,
+        until: Optional[float],
+        before: str = "",
+        after: str = "",
+    ) -> str:
+        """2.17.8: a Turkish line said from `first` to `end` with each real word the spelling
+        model doubts listened to again (`sound(lo, hi)`: that stretch of the run's sound, and
+        where it begins) and written as heard where the line reads better so, between the
+        line `before` it and the words `after` it; as far as there is time until `until`.
+        One that fails listens no more."""
+        reader, check = self.turkish, getattr(self, "doubt", None)
+        read_after = getattr(reader, "read_after", None)
+        if check is None or not callable(read_after):
+            return text
+
+        def listen(lo: float, hi: float) -> Optional[list[tuple[str, float, float]]]:
+            got = sound(lo, hi)
+            if got is None:
+                return None
+            at, samples = got
+            return [(w.text, at + w.start, at + w.end) for w in read_after(samples, doubt.LEAD_S)]
+
+        try:
+            return str(check.fix(text, first, end, listen, until, before, after))
+        except Exception as error:
+            self.doubt = None
+            logger.warning(
+                "AI captions: listening again at doubted words failed (%s: %s); lines stay as "
+                "first heard",
+                type(error).__name__,
+                error,
+            )
+            return text
+
+    def relistened(self) -> int:
+        """How many second listenings at doubted words were made so far."""
+        return int(getattr(getattr(self, "doubt", None), "listened", 0))
+
+    def reheard(self) -> int:
+        """How many words they replaced."""
+        return int(getattr(getattr(self, "doubt", None), "replaced", 0))
 
     def spelled(self, text: str, until: Optional[float], before: str = "") -> str:
         """A Turkish line with each "de/da" that was said as a word written apart, as far as
@@ -589,7 +643,17 @@ class _Run:
         self._tallied = time.monotonic()
         self._before = {
             name: self._of_model(name)
-            for name in ("forgot", "guarded", "again", "replaced", "bridged", "weighed", "apart")
+            for name in (
+                "forgot",
+                "guarded",
+                "again",
+                "replaced",
+                "bridged",
+                "weighed",
+                "apart",
+                "relistened",
+                "reheard",
+            )
         }
         from services.captions.decoder import AudioDecoder
 
@@ -665,7 +729,7 @@ class _Run:
     # ---- what became of the sound (2026-12-11) ----------------------------------------
     def _of_model(self, name: str) -> int:
         """A count the model keeps (`forgot`, `guarded`, `again`, `replaced`, `bridged`,
-        `weighed`, `apart`), 0 when it keeps none."""
+        `weighed`, `apart`, `relistened`, `reheard`), 0 when it keeps none."""
         counted = getattr(getattr(self, "model", None), name, None)
         return int(counted()) if callable(counted) else 0
 
@@ -719,6 +783,11 @@ class _Run:
         if weighed > 0:  # (2.17.7: the spelling model read them; a model loaded mid-run counts)
             apart = self._of_model("apart") - self._before.get("apart", 0)
             text += f"; “de/da” read on {_counted(weighed, 'word')}, {apart} written apart"
+        relistened = self._of_model("relistened") - self._before.get("relistened", 0)
+        if relistened > 0:  # (2.17.8: real words the spelling model doubted)
+            reheard = self._of_model("reheard") - self._before.get("reheard", 0)
+            text += f"; listened again at doubted words {_counted(relistened, 'time')}, "
+            text += f"{_counted(reheard, 'word')} replaced"
         forgot = self._of_model("forgot") - self._before["forgot"]
         writer = getattr(self, "writer", None)
         brief = self.cutter.brief + (writer.cutter.brief if writer is not None else 0)
@@ -1017,6 +1086,8 @@ class _Run:
             if piece.split:
                 text = unfinished(text)
             if self.language == TURKISH and self.model.turkish is not None:
+                sound = doubt.Sound.of(piece.start, piece.samples).between
+                text = self._listened(text, piece.start, piece.start, piece.end, sound)
                 text = numbers_tr.written(self.sentence_case(text, piece.start, piece.end))
                 text = self._spelled(text, piece.start, piece.end)
             self._write(name, heard, text, piece.start, piece.end, voiced=piece.voiced)
@@ -1030,17 +1101,41 @@ class _Run:
         model = getattr(self, "model", None)
         if getattr(model, "spelling", None) is None:
             return text
-        last = getattr(self, "_shown", None)
-        before = last[0] if last is not None and start - last[1] <= SPELLING_CONTEXT_S else ""
-        until = None
-        viewer = getattr(self, "viewer", None)
-        if viewer:
-            rate = max(1.0, float(viewer[1])) if len(viewer) > 1 else 1.0
-            left = (start + FIRST_WORD_S - float(viewer[0])) / rate
-            until = time.monotonic() + left - SPELLING_MARGIN_S
-        text = str(model.spelled(text, until, before))
+        text = str(model.spelled(text, self._until(start), self._line_before(start)))
         self._shown = (text, end)
         return text
+
+    def _line_before(self, start: float) -> str:
+        """The line shown before one that starts at `start`, when it ended no more than
+        SPELLING_CONTEXT_S earlier (the spelling model reads a line after it)."""
+        last = getattr(self, "_shown", None)
+        return last[0] if last is not None and start - last[1] <= SPELLING_CONTEXT_S else ""
+
+    def _until(self, start: float) -> Optional[float]:
+        """When (time.monotonic) the spelling model's work on a line that starts at `start`
+        must be done: SPELLING_MARGIN_S before the picture gets to its first word."""
+        viewer = getattr(self, "viewer", None)
+        if not viewer:
+            return None
+        rate = max(1.0, float(viewer[1])) if len(viewer) > 1 else 1.0
+        left = (start + FIRST_WORD_S - float(viewer[0])) / rate
+        return time.monotonic() + left - SPELLING_MARGIN_S
+
+    def _listened(
+        self, text: str, start: float, first: float, end: float, sound: Any, after: str = ""
+    ) -> str:
+        """2.17.8: a Turkish line as the model wrote it (it starts at `start`; its words are
+        said from `first` to `end`) with each real word the spelling model doubts listened to
+        again and written as heard (the model's `listened`), while that is done in time: a
+        line is never late for it. `sound(lo, hi)` gives that stretch of the run's sound;
+        `after` is what follows the line, as far as it is read."""
+        model = getattr(self, "model", None)
+        if getattr(model, "doubt", None) is None:
+            return text
+        until, before = self._until(start), self._line_before(start)
+        if until is not None:
+            until -= LISTENING_LEAVES_S
+        return str(model.listened(text, first, end, sound, until, before, after))
 
     def sentence_case(self, text: str, start: float, end: float) -> str:
         """A Turkish line with a capital where a sentence starts (the run's first line, after a
@@ -1062,6 +1157,7 @@ class _Run:
         writer, blocks = self.writer, self.blocks
         assert writer is not None
         name = self._writer_name(TURKISH)
+        recent = doubt.Sound()  # 2.17.8: the sound a doubted word is listened to again in
         while not self.stopped.is_set() and self.writer is writer:
             try:
                 batch = [blocks.get(timeout=_IDLE_S)]
@@ -1081,6 +1177,7 @@ class _Run:
             try:
                 for at, floats in sound:
                     seconds += len(floats) / 16000
+                    recent.add(at, floats)
                     writer.push(at, floats)
                 lines = writer.work()
             except Exception as error:
@@ -1101,16 +1198,26 @@ class _Run:
             if seconds:
                 took = time.perf_counter() - started
                 self.rtf = 0.95 * self.rtf + 0.05 * (took / max(0.01, seconds))
-            for text, start, end in lines:
+            for at_line, (text, start, end) in enumerate(lines):
                 text = guards.clean(text)
                 if not text:
                     self._dropped(GUARDED, start, end)
                 elif not text_language.written_in(text, TURKISH):
                     self._dropped(OTHER_LETTERS, start, end)
                 else:
+                    # 2.17.8: a real word the spelling model doubts is listened to again, the
+                    # line read with what follows it (the next line, or what is read past it)
+                    after = (
+                        lines[at_line + 1][0]
+                        if at_line + 1 < len(lines)
+                        else " ".join(getattr(writer, "ahead", list)())
+                    )
+                    said = self._listened(
+                        text, start, start + FIRST_WORD_S, end, recent.between, after
+                    )
                     # a capital after a sentence end or a pause (the model starts a sentence
                     # after a pause in lower case at times)
-                    shown = numbers_tr.written(self.sentence_case(text, start, end))
+                    shown = numbers_tr.written(self.sentence_case(said, start, end))
                     shown = self._spelled(shown, start, end)  # 2.17.7: a said "de/da" apart
                     # (the owner's field tests compare what it heard with what shows)
                     self._write(name, text, shown, start, end, until=start + 0.5)

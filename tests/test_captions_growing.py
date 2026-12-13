@@ -281,6 +281,27 @@ class GrowingWriterTest(unittest.TestCase):
         self.assertEqual(run.words(), [growing.norm(w) for w in text.split()])
         self.assertTrue(run.on_time())
 
+    def test_what_is_read_past_the_lines_given_is_known_ahead(self) -> None:
+        # 2.17.8: the spelling model reads a line with what follows it
+        text = (
+            "Burada her gün yeni bir mücadele var tek ihtimalin kazanmak olduğu bir mücadele "
+            "ağırlığı ölçü birimleriyle ifade edilemeyecek sorumluluklar"
+        )
+        said = [growing.norm(w) for w in text.split()]
+        run = Run(Script(sentence(text, 1.0), cost=0.05), lead=3.0)
+        most = 0
+        while run.t < 16.0:
+            run.play(run.t + STEP)
+            done = len(run.words())
+            ahead = [growing.norm(w) for w in run.writer.ahead()]
+            # the words after the lines so far, in order (the last may be one the sound cut)
+            self.assertEqual(ahead[:-1], said[done : done + len(ahead)][:-1], (run.t, ahead))
+            self.assertEqual(run.writer.ahead(most=1), run.writer.ahead()[:1])
+            most = max(most, len(ahead))
+        self.assertGreaterEqual(most, 2)
+        run.end()
+        self.assertEqual(run.writer.ahead(), [])  # everything said is in a line
+
     def test_no_line_ends_inside_a_number(self) -> None:
         # the owner's log, 2026-12-12: "... ve ardından 1950" / "yedide yapılan" (1957'de);
         # one utterance with no pause: lines are cut as it goes on

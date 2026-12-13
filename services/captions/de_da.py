@@ -151,6 +151,15 @@ class DeDa:
         self.seconds = 0.0
         self.each = 0.0
 
+    @property
+    def tokenizer(self) -> WordPiece:
+        return self._tokenizer
+
+    @property
+    def scorer(self) -> Scorer:
+        """The model's scorer (an OnnxScorer has `each` too: services.captions.doubt)."""
+        return self._score
+
     def candidate(self, word: str) -> bool:
         """A written word that may be a stem with "de/da" said after it."""
         _head, core, _tail = edges(word)
@@ -255,9 +264,14 @@ class OnnxScorer:
             )
 
     def __call__(self, pieces: Sequence[int], places: Sequence[int]) -> float:
+        return float(sum(self.each(pieces, places)))
+
+    def each(self, pieces: Sequence[int], places: Sequence[int]) -> list[float]:
+        """The log-probability of the piece at each of `places` when that place alone is masked
+        (2.17.8: services.captions.doubt scores a line's words one by one with it)."""
         rows, length = len(places), len(pieces)
         if not rows:
-            return 0.0
+            return []
         ids = array("q", list(pieces) * rows)
         for row, place in enumerate(places):
             ids[row * length + place] = self._mask
@@ -272,7 +286,7 @@ class OnnxScorer:
         try:
             (out,) = self._session.run(inputs)
             try:
-                return float(sum(out.floats()))
+                return [float(value) for value in out.floats()]
             finally:
                 out.release()
         finally:

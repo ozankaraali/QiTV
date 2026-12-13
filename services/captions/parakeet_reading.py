@@ -299,6 +299,18 @@ class ParakeetReader:
             Word(w, i, i, offset + i * span, offset + (i + 1) * span) for i, w in enumerate(pieces)
         ]
 
+    def read_after(self, window: array, lead: float) -> list[Word]:
+        """`window` read with `lead` seconds of silence before it (the model decides again:
+        its frames fall elsewhere); the words' times count from the window's start."""
+        silence = array("f", bytes(4 * round(lead * RATE)))
+        res = self._decode_result(silence + window)
+        return words_from_tokens(
+            getattr(res, "tokens", None) or (),
+            getattr(res, "timestamps", None) or (),
+            getattr(res, "durations", None) or (),
+            offset=-lead,
+        )
+
     def _second_opinion(
         self, samples: array, offset: float, words: list[Word], known: KnownWords
     ) -> list[Word]:
@@ -342,14 +354,7 @@ class ParakeetReader:
                         break
                     made += 1
                     self.again += 1
-                    silence = array("f", bytes(4 * round(lead * RATE)))
-                    res = self._decode_result(silence + window)
-                    again = words_from_tokens(
-                        getattr(res, "tokens", None) or (),
-                        getattr(res, "timestamps", None) or (),
-                        getattr(res, "durations", None) or (),
-                        offset=-lead,
-                    )
+                    again = self.read_after(window, lead)
                     self._kept[(print_of, lead)] = again
                     while len(self._kept) > AGAIN_KEPT:
                         self._kept.popitem(last=False)
