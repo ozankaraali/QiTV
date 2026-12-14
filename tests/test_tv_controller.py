@@ -974,11 +974,19 @@ class FakeLiveSession(QObject):
         if direct and not self.playback.holds_input():
             self.released.emit()  # as LiveSession: at once when nothing is left open
 
-    held = None  # picture_source(): what it answers, ((sid, seq), url) or None
+    held = None  # picture_held(): what it answers, ((sid, seq), url, start) or None
+    newest = None  # picture_newest(): the same of the buffer's newest segment, or None
+    buffer = None  # picture_buffer(): the buffer's session where it spans the second
 
-    def picture_source(self, t):
-        self.calls.append(("picture_source", t))
+    def picture_held(self, t):
+        self.calls.append(("picture_held", t))
         return self.held
+
+    def picture_newest(self):
+        return self.newest
+
+    def picture_buffer(self, t):
+        return self.buffer
 
     def play_pipeline(self):
         """The session is ready: VLC opens the loopback stream."""
@@ -4439,11 +4447,38 @@ class BarPictureTests(PipelineCase):
     def asked(self):
         calls = []
 
-        def picture(key, url, fetch):
-            calls.append((key, url, fetch))
-            return "image"
+        def picture(key, url, fetch, start=None):
+            calls.append((key, url, fetch, start))
+            return self.own
 
         patch = mock.patch.object(self.pictures, "picture", picture)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return calls
+
+    own = "image"  # what the segment's own picture is (None: not made yet)
+    URL = "http://127.0.0.1:9/t/s1/side/7.ts"
+    STATE = {
+        "start": 0.0,
+        "end": 3600.0,
+        "position": 3000.0,
+        "live_edge": 3600.0,
+        "lag": 600.0,
+        "mode": "shifted",
+        "rate": 1.0,
+        "paused": False,
+        "ended": False,
+        "target": 2.5,
+    }
+
+    def patched(self, name, answer):
+        calls = []
+
+        def stand_in(*args):
+            calls.append(args)
+            return answer(*args) if callable(answer) else answer
+
+        patch = mock.patch.object(self.pictures, name, stand_in)
         patch.start()
         self.addCleanup(patch.stop)
         return calls
@@ -4454,30 +4489,96 @@ class BarPictureTests(PipelineCase):
         source = self.transport.picture_source
         self.assertIsNotNone(source)
         calls = self.asked()
-        self.live.held = (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts")
+        self.live.held = (("s1", 7), self.URL, 100.0)
         self.assertEqual(source(101.0, False), "image")
         self.assertEqual(source(101.0, True), "image")
         self.assertEqual(
             calls,
-            [
-                (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts", False),
-                (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts", True),
-            ],
+            [(("s1", 7), self.URL, False, 100.0), (("s1", 7), self.URL, True, 100.0)],
         )
         self.live.held = None  # nothing held there
         self.assertIsNone(source(5.0, True))
         self.assertEqual(len(calls), 2)
+
+    def test_a_second_without_its_own_picture_shows_the_kept_one_near_it(self):
+        # 2.17.11: a pointer moving along the bar has a picture at once
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        source = self.transport.picture_source
+        self.own = None  # its own is not made yet
+        calls = self.asked()
+        near = self.patched("near", "kept")
+        self.live.held = (("s1", 7), self.URL, 100.0)
+        self.assertEqual(source(101.0, False), "kept")
+        self.assertEqual(source(101.0, True), "kept")  # (and its own is asked for)
+        self.assertEqual([call[2] for call in calls], [False, True])
+        self.assertEqual(near, [("s1", 101.0), ("s1", 101.0)])
+        self.live.held, self.live.buffer = None, "s1"  # the open segment at live
+        self.assertEqual(source(107.0, False), "kept")
+        self.assertEqual(near[-1], ("s1", 107.0))
+        self.live.buffer = None  # before the buffer: nothing of it stands in
+        self.assertIsNone(source(-40.0, False))
+        self.assertEqual(len(near), 3)
+
+    def test_a_server_parts_second_shows_its_own_picture_only(self):
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        source = self.transport.picture_source
+        self.own = None  # not made yet
+        self.asked()
+        near = self.patched("near", "kept")
+        self.live.held, self.live.buffer = (("part", 0), "p0", None), "s1"
+        self.assertIsNone(source(-297.0, True))
+        self.assertEqual(near, [])
+
+    def test_a_segments_own_picture_goes_before_the_kept_one(self):
+        self.start_pipeline(0)
+        self.controller.mouse_moved()
+        source = self.transport.picture_source
+        self.asked()
+        near = self.patched("near", "kept")
+        self.live.held, self.live.buffer = (("s1", 7), self.URL, 100.0), "s1"
+        self.assertEqual(source(101.0, False), "image")
+        self.assertEqual(near, [])
+
+    def test_as_the_buffer_grows_a_picture_of_its_newest_segment_is_kept(self):
+        self.start_pipeline(0)
+        due = self.patched("keep_due", True)
+        kept = self.patched("keep", True)
+        self.live.timelineChanged.emit(dict(self.STATE))
+        self.assertEqual(kept, [])  # no closed segment yet
+        self.live.newest = (("s1", 9), "u9", 104.0)
+        self.live.timelineChanged.emit(dict(self.STATE))
+        self.assertEqual(kept, [(("s1", 9), "u9", 104.0)])
+        self.assertEqual(len(due), 2)
+
+    def test_the_buffer_is_looked_at_only_when_it_is_due(self):
+        self.start_pipeline(0)
+        self.patched("keep_due", False)
+        kept = self.patched("keep", True)
+        self.live.newest = (("s1", 9), "u9", 104.0)
+        self.live.timelineChanged.emit(dict(self.STATE))
+        self.assertEqual(kept, [])
+
+    def test_nothing_is_kept_while_a_provider_archive_plays(self):
+        self.start_pipeline(0)
+        due = self.patched("keep_due", True)
+        kept = self.patched("keep", True)
+        self.live.newest = (("s1", 9), "u9", 104.0)
+        with mock.patch.object(self.controller._live_controls.catchup, "active", lambda: True):
+            self.live.timelineChanged.emit(dict(self.STATE))
+        self.assertEqual((due, kept), ([], []))
 
     def test_no_picture_is_asked_while_a_provider_archive_plays(self):
         self.start_pipeline(0)
         self.controller.mouse_moved()
         source = self.transport.picture_source
         calls = self.asked()
-        self.live.held = (("s1", 7), "http://127.0.0.1:9/t/s1/side/7.ts")
+        self.live.held = (("s1", 7), self.URL, 100.0)
         with mock.patch.object(self.controller._live_controls.catchup, "active", lambda: True):
             self.assertIsNone(source(101.0, True))
         self.assertEqual(calls, [])
-        self.assertNotIn(("picture_source", 101.0), self.live.calls)
+        self.assertNotIn(("picture_held", 101.0), self.live.calls)
 
     def test_a_direct_play_has_no_pictures(self):
         self.start_channel(0)

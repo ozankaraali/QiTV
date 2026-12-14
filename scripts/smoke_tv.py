@@ -26,7 +26,8 @@ L (Go live) is live within 6 s, at most target + 0.75 s (stay-live's band) + the
 segment's length (the starts it can land on are a segment apart) + 0.5 s (VLC's open) behind,
 and at the end of the 6 s it holds there or closes in (2.1's stay-live keeps 1x inside its dead
 band and nudges only after 15 s outside it: not drifting away is enough); ← moves
-the position back 13-17 s; 1.5x is applied and returns to 1x once stay-live is back at live;
+the position back 13-17 s; the bar's card has a picture kept as the buffer grew (2.17.11);
+1.5x is applied and returns to 1x once stay-live is back at live;
 Catch-up (2.2; 2.7 through the buffer): Channel 3 is given an archive (an M3U "append" type its
 source serves, starting mid-packet and mid-GOP as a real panel's does); a seek 5 minutes before
 its buffer probes the archive and plays it through the buffer (a server part of the live
@@ -255,6 +256,12 @@ GO_LIVE_CHECK = (
     f"{PIPELINE_PREFIX}Go live is live within 6 s, at most a segment past the band, and holding"
 )
 SEEK_CHECK = f"{PIPELINE_PREFIX}seeking back 15 s moves the position back 13-17 s"
+# 2.17.11: as the buffer grows a picture of it is kept (real libVLC reads a segment off the
+# helper's side route, and the image is kept as a JPEG), so the bar's card has one at once.
+PICTURE_CHECK = (
+    f"{PIPELINE_PREFIX}the bar's card has a kept picture for a second it was never asked for"
+)
+PICTURE_TIMEOUT_MS = 12_000  # the first look, a segment read and a frame decoded
 SPEED_CHECK = f"{PIPELINE_PREFIX}1.5x is applied while time-shifted"
 LIVE_AGAIN_CHECK = f"{PIPELINE_PREFIX}the speed returns to 1x once back at live"
 NO_HELPER_CHECK = f"{PIPELINE_PREFIX}no live helper process remains after the close"
@@ -298,6 +305,7 @@ PIPELINE_CHECKS = (
     PAUSE_CHECK,
     GO_LIVE_CHECK,
     SEEK_CHECK,
+    PICTURE_CHECK,
     SPEED_CHECK,
     LIVE_AGAIN_CHECK,
     RECORD_CHECK,
@@ -1789,6 +1797,26 @@ class Driver:
             f"moved back {moved if moved is None else round(moved, 2)} s: before "
             f"{self._describe(before)}; after {self._describe(after)}"
             + ("" if buffered else f"; less than {HISTORY_S:g} s was buffered behind it"),
+        )
+
+        # 5b. 2.17.11: the growing buffer's kept picture. Nobody rested a pointer on the bar,
+        # so a picture for the position can only be the one kept as the buffer grew.
+        report.step("pipeline 5b. the buffer's kept picture")
+        controls = w.controller._live_controls
+        at = float(self.timeline[-1][1]["position"]) if self.timeline else 0.0
+        yield from self._wait(
+            lambda: controls._picture_at(at, False) is not None, PICTURE_TIMEOUT_MS
+        )
+        picture = controls._picture_at(at, False)
+        report.check(
+            PICTURE_CHECK,
+            picture is not None and not picture.isNull() and picture.width() >= 160,
+            (
+                "none"
+                if picture is None
+                else f"{picture.width()}×{picture.height()} for second {at:.1f}; kept: "
+                f"{len(controls._pictures._kept)}"
+            ),
         )
 
         # 6. 1.5x while time-shifted (the transport's speed chip): applied, then back to 1x

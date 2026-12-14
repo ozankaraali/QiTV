@@ -1140,6 +1140,7 @@ class LiveControls(QObject):
         if self._closed() or not self._tuner.running() or current is None or not current.live:
             return
         self._note_sizes(current, state)
+        self._keep_picture()
         # 2.7: the channel's own server keeps more (a provider archive's part is not that)
         if "window_start" in state and not state.get("archive_part"):
             now = self._now().timestamp()
@@ -1663,15 +1664,38 @@ class LiveControls(QObject):
         """The bar card's picture for timeline second `t` (`fetch`: the pointer rested, make
         it if it is not made): from the segments QiTV holds; None while a provider archive
         plays directly (QiTV holds nothing of it), or when no live channel plays through the
-        buffer (a film keeps the source it was left, which then answers nothing)."""
+        buffer (a film keeps the source it was left, which then answers nothing). 2.17.11:
+        while the second's own is not at hand, the picture kept nearest it in the buffer
+        (`_keep_picture`), so a pointer moving along the bar has one at once; never before
+        the buffer (a server part's seconds show their own pictures only)."""
         live, pictures = self.live, self._pictures
         if live is None or pictures is None or self.catchup.active() or not self.pipeline_live():
             return None
-        found = live.picture_source(t)
-        if found is None:
-            return None
-        key, url = found
-        return pictures.picture(key, url, fetch)
+        found = live.picture_held(t)
+        if found is not None:
+            key, url, start = found
+            image = pictures.picture(key, url, fetch, start)
+            if image is not None or start is None:
+                return image  # (a server part's segment: its own picture only)
+            return pictures.near(key[0], t)
+        # held by none: the open segment at live, or a hole; never before the buffer
+        sid = live.picture_buffer(t)
+        return pictures.near(sid, t) if sid is not None else None
+
+    def _keep_picture(self) -> None:
+        """2.17.11 (the owner: "we can periodically take some frames"): as the buffer grows, a
+        picture of its newest segment is kept every half minute (`SeekPictures.keep`), looked
+        at every couple of seconds on the timeline's tick. Not while a provider archive plays
+        (QiTV holds nothing of it), nor for a channel played directly."""
+        live, pictures = self.live, self._pictures
+        if live is None or pictures is None or self.catchup.active() or not self.pipeline_live():
+            return
+        if not pictures.keep_due():
+            return
+        newest = live.picture_newest()
+        if newest is not None:
+            key, url, start = newest
+            pictures.keep(key, url, start)
 
     def _on_picture_ready(self) -> None:
         self._transport.picture_ready()

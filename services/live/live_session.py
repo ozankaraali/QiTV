@@ -714,6 +714,9 @@ _QUALITY_RANK = {"key": 0, "open": 1, "none": 2}
 
 # How far back from a segment that starts without a keyframe the bar's card looks for one.
 PICTURE_BACK_S = 10.0
+# 2.17.11: the buffer's newest segment that starts with a picture is looked for this many
+# segments back at most (`LiveSession.picture_newest`: asked every couple of seconds).
+PICTURE_NEWEST_SPANS = 8
 
 
 def _locate(spans: Sequence[Span], t: float) -> Optional[Span]:
@@ -1985,6 +1988,14 @@ class LiveSession(QObject):
         (or an open one) within PICTURE_BACK_S. Memory only (the spans the GUI has), always the
         `side` URL (it never moves what a server part fetches). None when nothing held covers
         `t` (the open, newest segment is not closed yet), without video, or with no helper."""
+        held = self.picture_held(t)
+        return None if held is None else (held[0], held[1])
+
+    def picture_held(self, t: float) -> Optional[tuple[tuple[str, int], str, Optional[float]]]:
+        """2.17.11: `picture_source(t)` with the timeline second its segment starts at when it
+        is the live buffer's own: a picture made of it is kept and stands in for the seconds
+        around it (`SeekPictures.picture`). None there for a server part's or the backfill's
+        (theirs are the moment's only)."""
         if self._phase is not _Phase.PIPELINE or self._sid is None:
             return None
         if self._snapshot().get("video") is False:
@@ -2014,8 +2025,41 @@ class LiveSession(QObject):
             if chosen is None:
                 return None
             url = self._engine.stream_url(sid, chosen.seq, side=True)
-            return ((sid, int(chosen.seq)), url) if url else None
+            start = float(chosen.start) if sid == self._sid else None
+            return ((sid, int(chosen.seq)), url, start) if url else None
         return None
+
+    def picture_newest(self) -> Optional[tuple[tuple[str, int], str, float]]:
+        """2.17.11 (the owner: "we can periodically take some frames"): the live buffer's
+        newest closed segment that starts with a picture, as `((sid, seq), side_url, start)`
+        (`start`: the timeline second it starts at). As the buffer grows a picture of it is
+        kept every so often (`SeekPictures.keep`), so the bar's card has one at once for any
+        second of the buffer. Memory only. None when no pipeline stream plays, without video,
+        with no helper, or when none of the newest PICTURE_NEWEST_SPANS segments starts with
+        a picture."""
+        if self._phase is not _Phase.PIPELINE or self._sid is None:
+            return None
+        if self._snapshot().get("video") is False:
+            return None
+        spans = self._engine.spans(self._sid)
+        for span in reversed(spans[-PICTURE_NEWEST_SPANS:]):
+            if span.start_quality != "none":
+                url = self._engine.stream_url(self._sid, span.seq, side=True)
+                return ((self._sid, int(span.seq)), url, float(span.start)) if url else None
+        return None
+
+    def picture_buffer(self, t: float) -> Optional[str]:
+        """2.17.11: the live buffer's helper session when timeline second `t` lies in what the
+        buffer spans (from its oldest segment on, the open newest one too): there a picture
+        kept of the buffer may stand in for the second's own (`SeekPictures.near`). None
+        before the buffer (a server part's or an archive's, which have their own only), when
+        no pipeline stream plays, and without video."""
+        if self._phase is not _Phase.PIPELINE or self._sid is None:
+            return None
+        if self._snapshot().get("video") is False:
+            return None
+        spans = self._engine.spans(self._sid)
+        return self._sid if spans and t >= spans[0].start else None
 
     def caption_end(self) -> Optional[float]:
         """2.15: where what AI captions read ends for good on the timeline: the end of the

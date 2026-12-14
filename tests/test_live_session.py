@@ -11575,3 +11575,73 @@ class PictureSourceTests(LiveSessionCase):
         self.assertEqual(self.live.picture_source(-293.0)[0], (part, 1))
         self.assertEqual(self.live.picture_source(30.0)[0], (sid, 5))  # the ring's own
         self.assertIsNone(self.live.picture_source(-200.0))  # neither holds it
+
+    def test_picture_held_gives_a_buffer_segments_start_and_none_for_a_parts(self):
+        # 2.17.11: a picture of the buffer's own segment stands in for the seconds around it
+        sid, part = self.in_part(-300.0)
+        url = self.engine.stream_url(sid, 5, side=True)
+        self.assertEqual(self.live.picture_held(30.0), ((sid, 5), url, 30.0))
+        held = self.live.picture_held(-297.0)
+        self.assertEqual(held[:2], self.live.picture_source(-297.0))
+        self.assertIsNone(held[2])  # the part's: it stands in for nothing
+        self.assertIsNone(self.live.picture_held(-200.0))
+
+    def test_picture_held_gives_the_start_of_the_segment_it_stepped_back_to(self):
+        sid = self.held(
+            [
+                Span(7, 101.0, 102.0, False, start_quality="key"),
+                Span(8, 102.0, 104.0, False, start_quality="none"),
+            ]
+        )
+        self.assertEqual(self.live.picture_held(103.0)[0], (sid, 7))
+        self.assertEqual(self.live.picture_held(103.0)[2], 101.0)
+
+    def test_picture_newest_names_the_buffers_newest_segment_that_starts_with_a_picture(self):
+        # 2.17.11: as the buffer grows a picture of it is kept every so often
+        sid = self.held(
+            [
+                Span(6, 98.0, 100.0, False),
+                Span(7, 100.0, 102.0, False, start_quality="open"),
+                Span(8, 102.0, 104.0, False, start_quality="none"),
+            ]
+        )
+        self.assertEqual(
+            self.live.picture_newest(),
+            ((sid, 7), self.engine.stream_url(sid, 7, side=True), 100.0),
+        )
+
+    def test_picture_newest_looks_back_a_few_segments_only(self):
+        spans = [Span(0, 0.0, 2.0, False)]
+        spans += [
+            Span(n, 2.0 * n, 2.0 * n + 2.0, False, start_quality="none") for n in range(1, 40)
+        ]
+        self.held(spans)
+        self.assertIsNone(self.live.picture_newest())
+
+    def test_picture_newest_is_none_without_video_or_a_buffer(self):
+        self.assertIsNone(self.live.picture_newest())  # nothing plays
+        self.held([Span(7, 100.0, 102.0, False)], video=False)
+        self.assertIsNone(self.live.picture_newest())
+
+    def test_picture_buffer_is_the_buffers_session_from_its_oldest_segment_on(self):
+        # 2.17.11: where a kept picture of the buffer may stand in
+        sid = self.held([Span(6, 98.0, 100.0, False), Span(7, 100.0, 102.0, False)])
+        self.assertEqual(self.live.picture_buffer(98.0), sid)
+        self.assertEqual(self.live.picture_buffer(103.5), sid)  # the open segment at live
+        self.assertIsNone(self.live.picture_buffer(97.9))  # before it: not the buffer's
+
+    def test_picture_buffer_is_none_in_a_server_part_and_without_video(self):
+        sid, part = self.in_part(-300.0)
+        self.assertIsNone(self.live.picture_buffer(-297.0))
+        self.assertEqual(self.live.picture_buffer(30.0), sid)
+
+    def test_picture_buffer_is_none_without_video_or_a_buffer(self):
+        self.assertIsNone(self.live.picture_buffer(1.0))  # nothing plays
+        self.held([Span(7, 100.0, 102.0, False)], video=False)
+        self.assertIsNone(self.live.picture_buffer(101.0))
+
+    def test_picture_newest_is_the_buffers_while_a_part_plays(self):
+        sid, part = self.in_part(-300.0)
+        newest = self.live.picture_newest()
+        self.assertEqual(newest[0][0], sid)
+        self.assertEqual(newest[0][1], self.engine.spans(sid)[-1].seq)
