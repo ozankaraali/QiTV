@@ -14,6 +14,9 @@ below by size and sha256. They live in `captions_root()`:
         qitv-asr-tr-parakeet/  encoder.int8.onnx, decoder.int8.onnx, joiner.int8.onnx,
                                tokens.txt, config.json (NeMo Parakeet TDT int8 files)
             hub/<sha256's first 16>/<name>  (2.16) a newer file of it, from the Hub's latest commit
+            attention/         (2.17.10) its attention decoder: features.onnx, frames.int8.onnx,
+                               step.int8.onnx, pieces.txt, attention.json
+                               (TURKISH_ATTENTION_FILES)
         qitv-mlm-tr-berturk/   model.int8.onnx, vocab.txt, keep.txt (2.17.7: the Turkish spelling
                                model, TURKISH_SPELLING_FILES)
         qitv-mt-milmmt-46-1b/  model.onnx, model.onnx.data, tokenizer.json, config.json
@@ -308,6 +311,54 @@ TURKISH_SPELLING_FILES = (
         "keep.txt",
         96677,
         "539644eca5ec4b0e9eb6a2e194e65b2894d0f5dd911b7881c50ecf61d4e20d5c",
+    ),
+)
+
+# 2.17.10: the Turkish model's attention decoder (services.captions.parakeet_chain), a second
+# writer trained on the same encoder: the sound's features, the decoder in two graphs, its
+# pieces and a manifest naming the encoder it reads, 82 MB, from the model's own repository
+# into `attention` in the model's folder, the manifest last (the model reads with the decoder
+# once that is there). It downloads with the Turkish model, after the spelling model and counted
+# in what the question says, and the model runs without it: installed() doesn't wait for it, and
+# an install from before it fetches it unasked, with the model's newer files
+# (TURKISH_UPDATE_KEY). Pinned, not read from the Hub's latest commit: the decoder reads one
+# encoder, the one pinned above, and beside a newer one the model reads as before until a
+# release pins a decoder trained on that.
+_TURKISH_ATTENTION_REVISION = (
+    "https://huggingface.co/ozankaraali/qitv-asr-tr-parakeet/resolve/"
+    "5f2c263bbf0305e900204fe1e903884edf8c9913/onnx/attention/"
+)
+TURKISH_ATTENTION_FOLDER = "attention"
+TURKISH_ATTENTION_FILES = (
+    RemoteFile(
+        _TURKISH_ATTENTION_REVISION + "features.onnx",
+        "attention/features.onnx",
+        1193219,
+        "09fe6db757c7cf7c092149bf38691d583afb42362d397b8c2ff0344998758b45",
+    ),
+    RemoteFile(
+        _TURKISH_ATTENTION_REVISION + "frames.int8.onnx",
+        "attention/frames.int8.onnx",
+        14257959,
+        "64e6b8efa9ce561378058c1605169e6c82b52073a04ff389276bdbfb9475ba79",
+    ),
+    RemoteFile(
+        _TURKISH_ATTENTION_REVISION + "step.int8.onnx",
+        "attention/step.int8.onnx",
+        66684040,
+        "9ebeb90a9dbd0cd27bbc7619c3f2795a25bf107395d6fb0555a5e8f7ba3a58e7",
+    ),
+    RemoteFile(
+        _TURKISH_ATTENTION_REVISION + "pieces.txt",
+        "attention/pieces.txt",
+        105447,
+        "49ff244f3d703c2bd62b238af45b01b0d10b1a75ee66397980fcc03e5db84958",
+    ),
+    RemoteFile(
+        _TURKISH_ATTENTION_REVISION + "attention.json",
+        "attention/attention.json",
+        263,
+        "950f654ccdfdc552016e52dc6c0d8cdaa93c2de7e19c24a2011480600c83040a",
     ),
 )
 
@@ -713,7 +764,9 @@ EXTRAS = {TURKISH_KEY: TURKISH_SPELLING_KEY}
 # SUPERSEDED)
 TRANSLATION_UPDATE_KEY = "translation_update"
 # 2.16: the newer files of our own models that the Hub's latest commit has (HUB_FILES) and an
-# install with older ones (the pins, or an earlier commit's) fetches unasked
+# install with older ones (the pins, or an earlier commit's) fetches unasked; 2.17.10: and the
+# Turkish model's attention decoder, which an install from before it lacks
+# (TURKISH_ATTENTION_FILES)
 TURKISH_UPDATE_KEY = "turkish_update"
 # 2.13.2: a model's key → the key that fetches the new pins of its SUPERSEDED files; 2.16: or
 # the Hub's newer files of it
@@ -982,19 +1035,30 @@ def in_place(key: str, root: Optional[Path] = None) -> Optional[list[Download]]:
 
 def _hub_update(key: str, base: Path) -> list[Download]:
     """What an update key fetches: for each model it covers that's here with older files, the
-    latest commit's it lacks (nothing for one that isn't here: its own download brings them)."""
+    latest commit's it lacks (nothing for one that isn't here: its own download brings them).
+    2.17.10: and what the model reads beside its own files that isn't here (`_beside`)."""
     hub, verified = read_hub(base), read_verified(base)
     downloads: list[Download] = []
     for model in HUB_UPDATES[key]:
-        latest = _latest(model, base, hub)
-        if _whole(latest, base, verified) or _in_place(model, base, hub, verified) is None:
+        if _in_place(model, base, hub, verified) is None:
             continue
+        latest = _latest(model, base, hub)
+        wanted = ([] if _whole(latest, base, verified) else latest) + _beside(model, base)
         downloads += [
             d
-            for d in latest
+            for d in wanted
             if verified.get(d.key(base)) != d.file.sha256 or not has_contents(d.folder, d.contents)
         ]
     return downloads
+
+
+def _beside(key: str, base: Path) -> list[Download]:
+    """2.17.10: what a model reads from its own folder beside its files, and runs without: the
+    Turkish model's attention decoder."""
+    if key != TURKISH_KEY:
+        return []
+    folder = base / TURKISH_FOLDER
+    return [Download(folder, file, ((file.path, file.size),)) for file in TURKISH_ATTENTION_FILES]
 
 
 def hub_in_use(root: Optional[Path] = None) -> frozenset[Path]:
@@ -1046,7 +1110,8 @@ def settle_hub(root: Optional[Path] = None, spare: frozenset[Path] = frozenset()
 def needed(key: str, root: Optional[Path] = None) -> list[Download]:
     """What `key` needs to run, in download order. A tier ("small", "large"): the runtime
     (unless this Python has one), the VAD and Qwen's files, what captions need to start. A
-    specialist (`SPECIALISTS`): its own files, then its `EXTRAS`'. Unsupported without a runtime
+    specialist (`SPECIALISTS`): its own files, then its `EXTRAS`' and what it reads beside them
+    (`_beside`: 2.17.10, the Turkish model's attention decoder). Unsupported without a runtime
     for this computer. 2.16: our own models' files as the Hub's latest commit has them (HUB_FILES);
     an update key (HUB_UPDATES), the newer files an install with older ones lacks."""
     base = _root(root)
@@ -1063,7 +1128,8 @@ def needed(key: str, root: Optional[Path] = None) -> list[Download]:
         ]
     if key in SPECIALISTS:
         extra = EXTRAS.get(key)
-        return _specialist(key, base) + (needed(extra, base) if extra else [])
+        beside = (needed(extra, base) if extra else []) + _beside(key, base)
+        return _specialist(key, base) + beside
     downloads: list[Download] = []
     runtime = runtime_dir(base)
     if runtime is not None:

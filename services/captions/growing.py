@@ -54,6 +54,9 @@ end, two rows at most, six seconds at most).
   on a drama's quarrel, 6 s segments, the picture 10 s behind: of 158 lines 15 came after
   their words had ended, none after the change; with sound that comes all the time, none either
   way.
+- 2.17.10: with a model that gives word times, a short line that follows the one before
+  closely starts where that one ended, so that the captions show the two as one
+  (`fuller_lines`, JOIN_PAUSE_S).
 """
 
 from __future__ import annotations
@@ -82,6 +85,7 @@ from services.captions.streaming import (  # where a line ends, and the picture'
     HELD_AFTER_S,
     HOLDBACK_S,
     MARGIN_S,
+    MAX_LINE_CHARS,
     SENTENCE_ENDS,
     Word,
     line_end,
@@ -105,6 +109,33 @@ _COST_START = 0.15  # seconds a reading takes per second of sound, until measure
 SPLIT_PAUSE_S = 0.2  # a pause between words an utterance going on may end at (a word's own
 # stops and hushes are shorter: the owner, 2026-11-07, "odada bu|nu konuşuyorlar" at 80 ms)
 SPLIT_SLACK_S = 0.3  # it ends this much (and a reading) before its first words would be late
+# 2.17.10. The owner, 2.16.7's captions beside today's: "M feels easier to read with overall
+# sentences". The captions join a short line to the one before when it starts within 0.3 s of
+# that one's end (2.9.5): 2.16.7's lines did, and two or three sentences showed as one, 43 % of
+# what showed in six minutes of a recording (median 42 characters, 3.2 s on screen). A writer with
+# the model's own word times starts each line FIRST_WORD_S before its first word, which after a
+# pause under 0.3 s is before the end of the line it follows: the captions took those for no
+# lines to join, 4 % of what showed had two sentences (median 23 characters, 1.9 s on screen)
+# and each sentence took the one before off the screen. Such a line now starts at that line's
+# end when the captions can join the two (`_beside`). The same evening, the owner's log of a
+# news programme: "bulundu went to another line idk why". The writer judged for the captions
+# whether two lines fit their two rows (84 characters) and whether the line before was on screen
+# yet; their rows held 102 characters, and they show a line up to a second after its word
+# while the one before is read. So a sentence's last word ("... hemen ihbarda" / "bulundu.")
+# and the rest of one cut at 84 characters came alone, where 2.16.7's showed with the line
+# before. For the rest of a sentence it is now theirs to say. For a line that begins a
+# sentence the writer still judges: moved for nothing it comes up to 0.3 s after its word, and
+# leaving that to them for every line moved a fifth of the lines for a tenth more joins. It
+# judges by what their rows do hold, though (JOIN_FITS), the owner again, of a last short
+# sentence that came alone, one character over 84 with the two before it: "why not in the first
+# line". The captions show as one what fits two rows at their smallest size, eight tenths of
+# the usual: of the stored lines put together nothing under 113 characters failed to fit, at
+# any size of the window (the text grows with it), and nothing under 100 in a wide font.
+JOIN_PAUSE_S = FIRST_WORD_S + JOIN_GAP_S  # the pause such a line follows the one before by
+JOIN_FITS = MAX_LINE_CHARS * 5 // 4  # characters the captions show as one (two rows, smaller)
+JOIN_LONGEST_S = 3.5  # a line said in this long at most joins (the captions' own limit)
+JOIN_AHEAD_S = 0.5  # the picture this far or more from the line before: it is not on screen yet
+JOIN_LAG_S = 1.0  # the captions show a line up to this long after its word (their LAG_S)
 OVERLAP_S = 1.5  # the next part reads this much of a part again: its last word comes whole there
 HELD_S = 3.0  # a reading's words are matched against the written words up to this much before
 # where it begins as their guessed times tell (the guesses can be a second or two off)
@@ -329,11 +360,19 @@ class GrowingWriter:
         dropped: Optional[Callable[[str, float, float], None]] = None,
         short_lines: bool = False,
         groups: Optional[Callable[[Sequence[str], bool], list[tuple[int, int]]]] = None,
+        fuller_lines: bool = False,
     ) -> None:
         self.decode = decode  # whole sound -> the model's text, already cleaned (guards)
         # 2026-12-12: the words that are written as one (a number of several words: the
         # language's own rule, services.captions.numbers_tr.groups); no line ends inside
         self._groups = groups
+        # 2.17.10: a short line that follows the one before closely is given to the captions
+        # so that they show the two as one (JOIN_PAUSE_S, `_beside`); with a model that gives
+        # word times (another's lines are, as they are)
+        self._fuller = fuller_lines and decode_words is not None
+        # the lines the captions show as one so far: the first one's start, their characters
+        self._block: tuple[float, int] = (float("-inf"), 0)
+        self._cut = False  # the last line ended inside a sentence
         # an utterance that gave no line: why (LITTLE_SPEECH, ...), its start and its end
         self._dropped = dropped
         self.ended = 0  # utterances (and their parts) that ended
@@ -778,6 +817,35 @@ class GrowingWriter:
                 return first if first > 0 else min(end, len(words))
         return count
 
+    def _beside(self, line: Sequence[Word], text: str, start: float) -> float:
+        """Where a line (its words, its `text`) of a model with word times starts: at `start`,
+        FIRST_WORD_S before its first word; or, when the captions can show it with the line
+        before, no sooner than that one's end, which is what they ask of a line they join
+        (ui.captions_controller, 2.9.5: one that starts within 0.3 s of the end of the line
+        before, said in 3.5 s at most, the two within their two rows, the one before not on
+        screen yet). A line they then show alone comes up to FIRST_WORD_S after its word, so:
+        - a line that begins a sentence starts there when they surely can: its first word
+          comes JOIN_PAUSE_S at most after that line's last, it is said in JOIN_LONGEST_S at
+          most, the lines shown as one stay within JOIN_FITS with it (`_block`), and the
+          picture is JOIN_AHEAD_S or more from the first of them;
+        - the rest of a sentence the line before was cut in starts there when they may: how
+          much their rows hold is theirs to say, and so is whether the line before is on
+          screen, until the picture got to it JOIN_LAG_S ago."""
+        shown_from, characters = self._block
+        previous_end = self._last[1]
+        together = characters + 1 + len(text)
+        left = self.time_left(shown_from + FIRST_WORD_S)
+        follows = (
+            line[0].start - previous_end <= JOIN_PAUSE_S
+            and line[-1].end - max(start, previous_end) <= JOIN_LONGEST_S
+        )
+        surely = together <= JOIN_FITS and left > JOIN_AHEAD_S
+        if follows and (surely or (self._cut and left > -JOIN_LAG_S)):
+            self._block = (shown_from, together)
+            return max(start, previous_end)
+        self._block = (start, len(text))
+        return start
+
     def _lines(self, everything: bool = False) -> list[tuple[str, float, float]]:
         """Lines out of the written words (they are written once their time has come, or the
         utterance ended: `everything`)."""
@@ -804,6 +872,8 @@ class GrowingWriter:
                 # Native acoustic word onsets: always lead by FIRST_WORD_S so captions_controller
                 # (which displays at cue.start + FIRST_WORD_S) lands right on the spoken word.
                 start = max(first - FIRST_WORD_S, self._last[0] + 0.05)
+                if self._fuller:
+                    start = self._beside(line, text, start)
                 end = max(line[-1].end, start + FIRST_WORD_S + 0.2, previous_end + 0.05)
             else:
                 goes_on = first - previous_end <= JOIN_GAP_S
@@ -811,6 +881,7 @@ class GrowingWriter:
                 start = max(start, self._last[0] + 0.05)
                 end = max(line[-1].end, start + 0.5, previous_end + 0.05)
             self._last = (start, end)
+            self._cut = not ends_sentence(text)
             out.append((text, start, end))
         if not self._pending:
             self._pending_final = False

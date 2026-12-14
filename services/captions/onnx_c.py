@@ -47,9 +47,11 @@ API_VERSION = 17  # onnxruntime 1.17 and later serve it; every slot used here is
 
 # ONNXTensorElementDataType
 FLOAT = 1
+INT32 = 6
 INT64 = 7
 BOOL = 9
-_ITEM_SIZE = {FLOAT: 4, INT64: 8, BOOL: 1}
+_ITEM_SIZE = {FLOAT: 4, INT32: 4, INT64: 8, BOOL: 1}
+_INT_CODES = {INT32: "i", INT64: "q"}  # array's type codes (4 and 8 bytes wherever QiTV runs)
 
 # GraphOptimizationLevel
 DISABLE_ALL = 0
@@ -323,6 +325,19 @@ class Value:
         out = array("f")
         if count:
             out.frombytes((c_char * (4 * count)).from_address(self.address() + 4 * start))
+        return out
+
+    def ints(self) -> array:
+        """An int32 or int64 tensor's elements (flat, row-major), copied into an array."""
+        code = _INT_CODES.get(self.element_type)
+        if code is None:
+            raise OrtError(f"not an integer tensor (element type {self._type})")
+        total = 1
+        for dim in self.shape:
+            total *= dim
+        out = array(code)
+        if total:
+            out.frombytes((c_char * (out.itemsize * total)).from_address(self.address()))
         return out
 
     def release(self) -> None:

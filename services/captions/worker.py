@@ -55,7 +55,15 @@ import time
 from typing import Any, Optional, Sequence
 import urllib.request
 
-from services.captions import de_da, doubt, guards, known_words, numbers_tr, text_language
+from services.captions import (
+    de_da,
+    doubt,
+    guards,
+    known_words,
+    numbers_tr,
+    parakeet_chain,
+    text_language,
+)
 from services.captions.growing import LITTLE_SPEECH, NOTHING_WRITTEN, PASSED, GrowingWriter
 from services.captions.languages import COHERE, EUROPEAN, QWEN_LANGUAGES, iso_code
 from services.captions.mt_languages import needs_context, source_for, words_in
@@ -258,12 +266,15 @@ class _Model:
                 )
                 # 2026-12-12: with the Turkish word list, a word nobody has is read again
                 self._known = known_words.load()
+                # 2.17.10: with its attention decoder here, that writes the words
+                # (services.captions.parakeet_chain; the model reads as before without it)
                 self.beam = self.turkish = ParakeetReader(
                     sherpa_onnx,
                     turkish_folder,
                     threads=min(2, threads),
                     files=files,
                     known=self._known,
+                    attention=parakeet_chain.folder_for(turkish_folder),
                 )
                 self.moonshine = True
             except Exception as error:
@@ -468,6 +479,14 @@ class _Model:
         """Doubtful words a second reading replaced so far."""
         return int(getattr(self.beam, "replaced", 0))
 
+    def decoded(self) -> int:
+        """Readings the Turkish model's attention decoder wrote so far (2.17.10)."""
+        return int(getattr(self.beam, "decoded", 0))
+
+    def refused(self) -> int:
+        """... and of those, the ones left as the transducer wrote them (the two disagreed)."""
+        return int(getattr(self.beam, "refused", 0))
+
     def writer(self, language: str) -> Optional[str]:
         """The specialist that writes `language` (_COHERE, _EUROPEAN), None for Qwen's."""
         if language in COHERE and _COHERE in self._folders:
@@ -648,6 +667,8 @@ class _Run:
                 "guarded",
                 "again",
                 "replaced",
+                "decoded",
+                "refused",
                 "bridged",
                 "weighed",
                 "apart",
@@ -729,7 +750,8 @@ class _Run:
     # ---- what became of the sound (2026-12-11) ----------------------------------------
     def _of_model(self, name: str) -> int:
         """A count the model keeps (`forgot`, `guarded`, `again`, `replaced`, `bridged`,
-        `weighed`, `apart`, `relistened`, `reheard`), 0 when it keeps none."""
+        `weighed`, `apart`, `relistened`, `reheard`, `decoded`, `refused`), 0 when it keeps
+        none."""
         counted = getattr(getattr(self, "model", None), name, None)
         return int(counted()) if callable(counted) else 0
 
@@ -779,6 +801,11 @@ class _Run:
         if again > 0:
             replaced = self._of_model("replaced") - self._before.get("replaced", 0)
             text += f"; {_counted(again, 'second reading')}, {_counted(replaced, 'word')} replaced"
+        decoded = self._of_model("decoded") - self._before.get("decoded", 0)
+        if decoded > 0:  # (2.17.10: the Turkish model's attention decoder)
+            refused = self._of_model("refused") - self._before.get("refused", 0)
+            text += f"; the attention decoder wrote {_counted(decoded, 'reading')}"
+            text += f", {refused} left as the transducer's" if refused else ""
         weighed = self._of_model("weighed") - self._before.get("weighed", 0)
         if weighed > 0:  # (2.17.7: the spelling model read them; a model loaded mid-run counts)
             apart = self._of_model("apart") - self._before.get("apart", 0)
@@ -861,6 +888,8 @@ class _Run:
                 # 2026-12-11: "Peki.", "Tamam." said alone (measured with this model)
                 short_lines=True,
                 groups=numbers_tr.groups,  # a number stays on one line
+                # 2.17.10, the owner: 2.16.7's lines "easier to read with overall sentences"
+                fuller_lines=True,
             )
         else:
             self.writer = GrowingWriter(

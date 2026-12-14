@@ -24,7 +24,7 @@ import zipfile
 
 from PySide6.QtWidgets import QApplication
 
-from services.captions import download, models, tier
+from services.captions import download, models, parakeet_chain, tier
 from services.captions.download import CANCELLED, CaptionsDownload
 from services.captions.models import Download, RemoteFile, Tier
 from services.live.server import ThreadingLoopbackHTTPServer
@@ -553,6 +553,7 @@ class InstalledTierTests(DownloadTestCase):
             mock.patch.object(models, "VAD", vad),
             mock.patch.object(models, "TURKISH_FILES", turkish),
             mock.patch.object(models, "TURKISH_SPELLING_FILES", self.spelling),
+            mock.patch.object(models, "TURKISH_ATTENTION_FILES", ()),  # (`with_decoder`)
             mock.patch.object(models, "EUROPEAN_FILES", european),
             mock.patch.object(models, "COHERE_FILE", cohere),
             mock.patch.object(models, "COHERE_CONTENTS", (("tokens.txt", 200),)),
@@ -743,6 +744,83 @@ class InstalledTierTests(DownloadTestCase):
         self.assertFalse(models.installed(key, self.root))
         self.assertTrue(models.installed("turkish", self.root))
 
+    # ---- 2.17.10: the Turkish model's attention decoder comes with the Turkish model ----------
+    DECODER_FILES = ("features.onnx", "frames.int8.onnx", "step.int8.onnx", "pieces.txt")
+
+    def with_decoder(self) -> dict[str, bytes]:
+        """The decoder's files are on the server from here on (their bodies, by name)."""
+        names = (*self.DECODER_FILES, parakeet_chain.MANIFEST)
+        bodies = {name: blob(90 + 10 * i, seed=40 + i) for i, name in enumerate(names)}
+        files = tuple(self.remote(f"attention/{name}", body) for name, body in bodies.items())
+        patch = mock.patch.object(models, "TURKISH_ATTENTION_FILES", files)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return bodies
+
+    def decoder_folder(self) -> Optional[Path]:
+        """Where the captions process finds the decoder (None: it reads without one)."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop(parakeet_chain.SWITCH, None)
+            os.environ.pop(parakeet_chain.FOLDER_ENV, None)
+            return parakeet_chain.folder_for(self.root / models.TURKISH_FOLDER)
+
+    def test_the_turkish_model_downloads_with_its_attention_decoder_counted_in_its_size(self):
+        without = models.download_size("turkish", self.root)
+        bodies = self.with_decoder()
+        downloads = models.needed("turkish", self.root)
+        # last, after the spelling model, into the model's own folder, the manifest at the end
+        self.assertEqual([d.file for d in downloads[-5:]], list(models.TURKISH_ATTENTION_FILES))
+        self.assertEqual([d.file for d in downloads[-8:-5]], list(self.spelling))
+        folder = self.root / models.TURKISH_FOLDER
+        self.assertEqual([d.folder for d in downloads[-5:]], [folder] * 5)
+        self.assertEqual(downloads[-1].target, folder / "attention" / parakeet_chain.MANIFEST)
+        size = sum(len(body) for body in bodies.values())
+        self.assertEqual(models.download_size("turkish", self.root), without + size)
+        self.assertIsNone(self.decoder_folder())
+        self.assertEqual(self.fetch("turkish").failed, [])
+        self.assertTrue(models.installed("turkish", self.root))
+        self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+        self.assertEqual(self.decoder_folder(), folder / "attention")
+        for name, body in bodies.items():
+            self.assertEqual((folder / "attention" / name).read_bytes(), body)
+
+    def test_an_install_from_before_it_fetches_the_decoder_unasked_and_nothing_else(self):
+        self.assertEqual(self.fetch("turkish").failed, [])  # (2.17.9: no decoder to fetch)
+        key = models.TURKISH_UPDATE_KEY
+        self.assertTrue(models.installed(key, self.root))
+        self.with_decoder()
+        self.assertTrue(models.installed("turkish", self.root))  # it writes Turkish meanwhile
+        self.assertFalse(models.installed(key, self.root))  # (what the app fetches unasked)
+        decoder = list(models.TURKISH_ATTENTION_FILES)
+        self.assertEqual([d.file for d in models.missing(key, self.root)], decoder)
+        asked = len(self.server.requests)
+        self.assertEqual(self.fetch(key).failed, [])
+        self.assertEqual(
+            [path for path, _ in self.server.requests[asked:]],
+            [f"/attention/{name}" for name in (*self.DECODER_FILES, parakeet_chain.MANIFEST)],
+        )
+        self.assertTrue(models.installed(key, self.root))
+        self.assertEqual(models.download_size("turkish", self.root), 0)
+        self.assertIsNotNone(self.decoder_folder())
+
+    def test_the_decoder_is_not_fetched_for_a_turkish_model_that_is_not_here(self):
+        self.with_decoder()
+        self.assertEqual(models.needed(models.TURKISH_UPDATE_KEY, self.root), [])
+        self.assertEqual(models.needed("european", self.root)[0].file, models.EUROPEAN_FILES[0])
+        self.assertEqual(len(models.needed("european", self.root)), len(models.EUROPEAN_FILES))
+
+    def test_a_decoder_that_does_not_come_whole_is_not_read_and_the_model_still_is(self):
+        self.with_decoder()
+        self.server.routes.pop("/attention/step.int8.onnx")
+        with self.assertLogs("services.captions", "WARNING"):
+            self.assertEqual(len(self.fetch("turkish").failed), 1)
+        self.assertTrue(models.installed("turkish", self.root))
+        self.assertTrue(models.installed(models.TURKISH_SPELLING_KEY, self.root))
+        self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+        # its manifest comes last: without it the captions process reads as before
+        self.assertTrue((self.root / models.TURKISH_FOLDER / "attention/features.onnx").is_file())
+        self.assertIsNone(self.decoder_folder())
+
     def test_without_a_runtime_for_this_computer_nothing_is_installed(self):
         with mock.patch.object(models, "runtime_files", side_effect=models.Unsupported("x")):
             self.assertFalse(models.installed("small", self.root))
@@ -836,6 +914,31 @@ class PinnedFilesTests(unittest.TestCase):
         self.assertEqual(len(commits), 1)
         # the files are uploaded to the repository first, and their commit is written here
         self.assertNotEqual(commits, {"0" * 40}, "the spelling model's commit is not pinned yet")
+
+    def test_the_attention_decoder_is_pinned_at_a_commit_of_the_turkish_models_repository(self):
+        # 2.17.10: the sound's features, the decoder's two graphs, its pieces, then its manifest
+        repository = "https://huggingface.co/ozankaraali/qitv-asr-tr-parakeet/resolve/"
+        files = models.TURKISH_ATTENTION_FILES
+        names = ["features.onnx", "frames.int8.onnx", "step.int8.onnx", "pieces.txt"]
+        names.append(parakeet_chain.MANIFEST)  # last: with it there the model reads with them
+        self.assertEqual(parakeet_chain.PIECES, "pieces.txt")
+        self.assertEqual(models.TURKISH_ATTENTION_FOLDER, parakeet_chain.FOLDER)
+        self.assertEqual([f.path for f in files], [f"{parakeet_chain.FOLDER}/{n}" for n in names])
+        self.assertEqual([f.size for f in files], [1193219, 14257959, 66684040, 105447, 263])
+        commits = set()
+        for file, name in zip(files, names):
+            self.assertTrue(file.url.startswith(repository), file.url)
+            commit, _slash, path = file.url.removeprefix(repository).partition("/")
+            self.assertEqual(path, f"onnx/attention/{name}")
+            self.assertRegex(commit, r"^[0-9a-f]{40}$")
+            self.assertRegex(file.sha256, r"^[0-9a-f]{64}$")
+            self.assertEqual(file.extract, "")
+            commits.add(commit)
+        self.assertEqual(len(commits), 1)
+        # pinned only: it reads the encoder pinned here and no other (its manifest names it)
+        hubbed = {f.path for f in models.HUB_FILES[models.TURKISH_KEY]}
+        self.assertFalse(any(path.startswith("onnx/attention/") for path in hubbed))
+        self.assertEqual(models.HUB_UPDATES, {models.TURKISH_UPDATE_KEY: (models.TURKISH_KEY,)})
 
     def test_the_spelling_model_comes_with_the_turkish_model_and_is_never_asked_for_alone(self):
         key = models.TURKISH_SPELLING_KEY
@@ -1180,6 +1283,7 @@ class HubTests(DownloadTestCase):
         for patch in (
             mock.patch.object(models, "TURKISH_FILES", turkish),
             mock.patch.object(models, "TURKISH_SPELLING_FILES", spelling),
+            mock.patch.object(models, "TURKISH_ATTENTION_FILES", ()),  # (`with_decoder`)
             mock.patch.object(models, "HUB_SITE", self.server.url + "/"),
         ):
             patch.start()
@@ -1267,6 +1371,27 @@ class HubTests(DownloadTestCase):
         for name in (ENCODER, DECODER):  # the pins stay, as they were, for an older QiTV
             self.assertEqual((self.folder / name).read_bytes(), self.bodies[name])
         self.assertTrue(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+
+    def test_an_install_without_the_decoder_gets_it_with_the_newer_files_in_one_update(self):
+        # 2.17.10: the attention decoder comes by the same unasked update, after the newer files
+        self.assertEqual(self.fetch("turkish").failed, [])
+        decoder = tuple(
+            self.remote(f"attention/{name}", blob(80 + i, seed=50 + i))
+            for i, name in enumerate(("step.int8.onnx", parakeet_chain.MANIFEST))
+        )
+        with mock.patch.object(models, "TURKISH_ATTENTION_FILES", decoder):
+            key = models.TURKISH_UPDATE_KEY
+            self.assertEqual([d.file for d in models.needed(key, self.root)], list(decoder))
+            self.commit(2, **{JOINER: blob(510, seed=45)})
+            update = models.needed(key, self.root)
+            self.assertEqual([d.file.size for d in update], [510, 80, 81])
+            self.assertEqual(self.fetch(key).failed, [])
+            self.assertTrue(models.installed(key, self.root))
+            self.assertEqual(models.needed(key, self.root), [])
+            for file in decoder:  # in the model's folder, where the pins are: not in hub/
+                self.assertEqual((self.folder / file.path).stat().st_size, file.size)
+            self.assertEqual(self.paths()[2].read_bytes(), blob(510, seed=45))
+        self.assertTrue(models.installed("turkish", self.root))
 
     def test_a_newer_commit_keeps_the_last_one_read_till_its_files_came_then_it_goes(self):
         self.assertEqual(self.fetch("turkish").failed, [])

@@ -150,7 +150,10 @@ publishers' own servers, and checks against pinned SHA-256 sums:
   Creative Commons Attribution 4.0 (<https://huggingface.co/ozankaraali/qitv-asr-tr-parakeet>),
   its 8-bit sherpa-onnx NeMo Parakeet TDT files. It is derived from NVIDIA Parakeet TDT 0.6B v3
   (CC-BY-4.0) trained further on Turkish and English speech; its model card lists the training data
-  and their licences.
+  and their licences. Since 2.17.10 its attention decoder comes with it (`onnx/attention` in the
+  same repository, under the same licence): a second writer trained on the model's own encoder
+  with the same speech, and with sentences of Turkish Wikipedia and FineWeb-2 as text; its page
+  there says how.
 - **BERTurk** (`dbmdz/bert-base-turkish-cased`, by the MDZ Digital Library team (dbmdz) at the
   Bavarian State Library), the Turkish spelling model that comes with the Turkish speech model
   since 2.17.7 and reads whether a "de/da" is a word of its own (and since 2.17.8 which words

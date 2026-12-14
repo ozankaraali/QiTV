@@ -326,6 +326,26 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(sink.lines, ("", self.overlay.text, ""))
         self.assertTrue(self.overlay.text)
 
+    def test_a_line_that_starts_at_the_end_of_the_one_before_joins_it(self):
+        # 2026-12-14, the owner's log of a news programme: "... hemen ihbarda" and then
+        # "bulundu." alone. A model with word times starts a line 0.3 s before its first word,
+        # which after a short pause is before the end of the line it follows, and the captions
+        # take that for no line to join. Its writer now starts such a line at that line's end
+        # (services.captions.growing, `_beside`): this is what it relies on.
+        long = "Kasabada ise yeni konutların çevresinde yer alan elektrik direğinde yangın çıktı."
+        cut, rest = "Alevleri görenler hemen ihbarda", "bulundu."
+        for start, shown in ((17.0, f"{cut} {rest}"), (16.9, cut)):
+            with self.subTest(start=start):
+                captions, window, _overlay = self.controller(self.overlay)
+                window.live_session.position_s = 5.0
+                captions._on_caption(captions._run, 10.0, 15.0, long)
+                captions._on_caption(captions._run, 14.9, 17.0, cut)
+                # the picture is past the line's first word (15.2 s), and the captions still
+                # show the long one before it: a line waits for the one before to be read
+                self.assertEqual(self.at(15.4, captions, window), long)
+                captions._on_caption(captions._run, start, 17.6, rest)
+                self.assertEqual(self.at(16.3, captions, window), shown)
+
     def test_the_line_above_is_a_recent_one(self):
         # Ruling P4-10: the Stage's dimmed line is the one before only when it ended within
         # PREVIOUS_LINE_S of the line said starting; an older one (a long pause, an

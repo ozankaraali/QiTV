@@ -22,6 +22,11 @@ the second reading guesses too: a word, not always the one said). Words not on t
 before, 51 after. Words that differ from the referee's: the same or fewer on each recording.
 In real time (6 s segments, the picture 10 s behind live, four of the recordings): no line came
 after its words had ended, with or without; 117 second readings took 16 s in 25 minutes of sound.
+
+2.17.10, the attention decoder (`ParakeetReader`'s `attention`, the Turkish model only): with
+its files here the model is read by QiTV's own chain of graphs instead of sherpa-onnx, and the
+decoder's words take the transducer's places (services.captions.parakeet_chain says why and
+how). Everything after that is as before: the same words with times, the second reading.
 """
 
 from __future__ import annotations
@@ -35,7 +40,7 @@ from pathlib import Path
 import re
 from typing import Any, Optional, Sequence
 
-from services.captions import guards
+from services.captions import guards, parakeet_chain
 from services.captions.known_words import KnownWords, fold
 from services.captions.streaming import Word
 
@@ -54,6 +59,17 @@ AGAIN_KEPT = 64  # second readings kept by their sound (a growing utterance is r
 _MARKS_AFTER = re.compile(r"[^\w]+$")
 
 
+def transducer_files(folder: Path, files: Optional[dict[str, str | Path]] = None) -> dict[str, str]:
+    """An int8 NeMo Parakeet TDT transducer's files in `folder` (with optional Hub overrides)."""
+    overrides = files or {}
+    return {
+        "encoder": str(overrides.get("encoder") or folder / "encoder.int8.onnx"),
+        "decoder": str(overrides.get("decoder") or folder / "decoder.int8.onnx"),
+        "joiner": str(overrides.get("joiner") or folder / "joiner.int8.onnx"),
+        "tokens": str(overrides.get("tokens") or folder / "tokens.txt"),
+    }
+
+
 def load_transducer(
     sherpa_onnx: Any,
     folder: Path,
@@ -63,12 +79,8 @@ def load_transducer(
     files: Optional[dict[str, str | Path]] = None,
 ) -> Any:
     """Load an int8 NeMo Parakeet TDT transducer from `folder` (with optional Hub overrides)."""
-    overrides = files or {}
     return sherpa_onnx.OfflineRecognizer.from_transducer(
-        encoder=str(overrides.get("encoder") or folder / "encoder.int8.onnx"),
-        decoder=str(overrides.get("decoder") or folder / "decoder.int8.onnx"),
-        joiner=str(overrides.get("joiner") or folder / "joiner.int8.onnx"),
-        tokens=str(overrides.get("tokens") or folder / "tokens.txt"),
+        **transducer_files(folder, files),
         num_threads=threads,
         model_type="nemo_transducer",
         decoding_method=decoding_method,
@@ -221,10 +233,18 @@ def proposals(
     return found
 
 
+def _named(word: str) -> bool:
+    """A word written as a name with its ending ("Ali'nin", "Ayşe'yim.")."""
+    return any(mark in word.strip("'’\".,!?…") for mark in "'’")
+
+
 class ParakeetReader:
     """Offline NeMo Parakeet TDT reader exposing both text and native word-timestamp decoding.
     With `known` (the Turkish word list), a doubtful word's sound is read a second time
-    (`_second_opinion`)."""
+    (`_second_opinion`). With `attention` (the folder of the model's attention decoder,
+    services.captions.parakeet_chain), QiTV's own chain reads instead of sherpa-onnx and the
+    decoder's words take the transducer's places; a decoder that does not load, or fails
+    later, leaves the model reading through sherpa-onnx as without it."""
 
     def __init__(
         self,
@@ -235,10 +255,37 @@ class ParakeetReader:
         decoding_method: str = "greedy_search",
         files: Optional[dict[str, str | Path]] = None,
         known: Optional[KnownWords] = None,
+        attention: Optional[Path] = None,
     ) -> None:
-        self._rec = load_transducer(
-            sherpa_onnx, folder, threads=threads, decoding_method=decoding_method, files=files
-        )
+        self._sherpa = (sherpa_onnx, folder, threads, decoding_method, files)
+        # 2.17.10: the attention decoder: how many readings it wrote, and how many of those
+        # stayed the transducer's (the two disagreed on most words); the run's log says both
+        self.decoded = 0
+        self.refused = 0
+        self._chain: Any = None
+        if attention is not None:
+            try:
+                parts = transducer_files(folder, files)
+                self._chain = parakeet_chain.Chain(
+                    attention,
+                    encoder=Path(parts["encoder"]),
+                    predictor=Path(parts["decoder"]),
+                    joiner=Path(parts["joiner"]),
+                    tokens=Path(parts["tokens"]),
+                    threads=threads,
+                )
+                logger.info(
+                    "AI captions: the Turkish model's attention decoder writes its words (%s)",
+                    attention.name,
+                )
+            except Exception as error:
+                logger.warning(
+                    "AI captions: the Turkish model's attention decoder did not load (%s: %s); "
+                    "the model writes as without it",
+                    type(error).__name__,
+                    error,
+                )
+        self._rec: Any = None if self._chain is not None else self._load_sherpa()
         # 2026-12-11: readings with words in them that the guards dropped whole (a credit, a
         # loop nobody spoke): the run's log says how many, Settings' detailed log each one
         self.guarded = 0
@@ -250,19 +297,78 @@ class ParakeetReader:
         self.failed = 0
         self._kept: OrderedDict[tuple[bytes, float], list[Word]] = OrderedDict()
 
+    def _load_sherpa(self) -> Any:
+        sherpa_onnx, folder, threads, decoding_method, files = self._sherpa
+        return load_transducer(
+            sherpa_onnx, folder, threads=threads, decoding_method=decoding_method, files=files
+        )
+
+    @property
+    def attention(self) -> bool:
+        """The attention decoder writes this model's words."""
+        return self._chain is not None
+
     def warm(self) -> None:
+        if self._chain is not None:
+            try:
+                self._chain.warm()
+                return
+            except Exception as error:
+                self._without_attention(error)
         stream = self._rec.create_stream()
         stream.accept_waveform(16000, array("f", bytes(16000 * 4)))
         self._rec.decode_stream(stream)
 
+    def _without_attention(self, error: BaseException) -> None:
+        """The chain failed: from now on the model reads through sherpa-onnx (loaded now)."""
+        logger.warning(
+            "AI captions: the Turkish model's attention decoder failed (%s: %s); the model "
+            "writes as without it",
+            type(error).__name__,
+            error,
+        )
+        self._chain = None
+        if self._rec is None:
+            self._rec = self._load_sherpa()
+
     def _decode_result(self, samples: array) -> Any:
+        """The transducer's reading of `samples` (tokens, timestamps, durations, text), and
+        with the attention decoder what it wrote of them (`written`)."""
+        chain = self._chain
+        if chain is not None:
+            try:
+                return chain.read(samples)
+            except Exception as error:
+                self._without_attention(error)
         stream = self._rec.create_stream()
         stream.accept_waveform(16000, samples)
         self._rec.decode_stream(stream)
         return stream.result
 
+    def _rewritten(self, words: list[Word], res: Any) -> list[Word]:
+        """`words` (a reading's, with their times) as the attention decoder wrote the same
+        sound, where it did (parakeet_chain.rewritten); else as they are."""
+        written = getattr(res, "written", "")
+        if not isinstance(written, str) or not written or not words:
+            return words
+        self.decoded += 1
+        new = parakeet_chain.rewritten(words, written.split())
+        if new is None or not guards.clean(" ".join(w.text for w in new)):
+            self.refused += 1
+            logger.debug(
+                "AI captions: the attention decoder's reading was left: %r for %r",
+                written,
+                " ".join(w.text for w in words),
+            )
+            return words
+        return new
+
     def transcribe(self, samples: array, width: Optional[int] = None) -> str:
         res = self._decode_result(samples)
+        if isinstance(res, parakeet_chain.Reading) and res.written:
+            words = words_from_tokens(res.tokens, res.timestamps, res.durations)
+            if words:
+                return clean_parakeet_text(" ".join(w.text for w in self._rewritten(words, res)))
         return clean_parakeet_text(str(res.text))
 
     def transcribe_words(
@@ -276,7 +382,9 @@ class ParakeetReader:
             words = words_from_tokens(tokens, timestamps, durations, offset=offset)
             if not words:
                 self._guarded("".join(tokens))
-            elif self._known is not None and width != 1:  # (1: the picture plays fast)
+                return words
+            words = self._rewritten(words, res)  # 2.17.10: as the attention decoder wrote
+            if self._known is not None and width != 1:  # (1: the picture plays fast)
                 try:
                     words = self._second_opinion(samples, offset, words, self._known)
                 except Exception as error:  # the first reading stands
@@ -304,12 +412,13 @@ class ParakeetReader:
         its frames fall elsewhere); the words' times count from the window's start."""
         silence = array("f", bytes(4 * round(lead * RATE)))
         res = self._decode_result(silence + window)
-        return words_from_tokens(
+        words = words_from_tokens(
             getattr(res, "tokens", None) or (),
             getattr(res, "timestamps", None) or (),
             getattr(res, "durations", None) or (),
             offset=-lead,
         )
+        return self._rewritten(words, res)
 
     def _second_opinion(
         self, samples: array, offset: float, words: list[Word], known: KnownWords
@@ -322,7 +431,14 @@ class ParakeetReader:
         the same silence is read once and kept (a growing utterance is read again every time
         more of it has come: it gets the rest of its doubtful words read then, and `replaced`
         counts a word the first time)."""
-        doubtful = [i for i, w in enumerate(words) if known.doubtful(w.text)]
+        # 2.17.10, the owner watching: a name written right, with its ending after an
+        # apostrophe, was read again and came out as another name. The list has no names, so
+        # each of them is doubtful, and read again a name comes out as another name or a
+        # common word. The owner then marked by ear what the second reading changed in six TV
+        # recordings: of the names, the first writing was right twice and the second reading
+        # once; of 13 other words, the second reading was right 3 times and the first writing
+        # never (neither 8 times). So names are left as written and the rest is read again.
+        doubtful = [i for i, w in enumerate(words) if known.doubtful(w.text) and not _named(w.text)]
         if not doubtful:
             return words
         groups: list[list[int]] = []

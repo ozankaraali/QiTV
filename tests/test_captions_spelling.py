@@ -137,7 +137,9 @@ class LoadTests(unittest.TestCase):
         spec.update(vad="vad.onnx", turkish=folder, **extra)
 
         class Parakeet:
-            def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
+            def __init__(
+                self, sherpa_onnx, folder, threads=2, files=None, known=None, attention=None
+            ):
                 self.known = known
 
             def warm(self):

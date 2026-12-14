@@ -4,6 +4,8 @@ import unittest
 
 from services.captions import growing, numbers_tr
 from services.captions.growing import (
+    JOIN_FITS,
+    JOIN_PAUSE_S,
     GrowingWriter,
     agreed,
     continues,
@@ -13,7 +15,7 @@ from services.captions.growing import (
     words_of,
 )
 from services.captions.pieces import RATE, WINDOW
-from services.captions.streaming import TRANSLATE_LEAD_S, Word
+from services.captions.streaming import FIRST_WORD_S, MAX_LINE_CHARS, TRANSLATE_LEAD_S, Word
 
 STEP = 0.1  # the test's blocks of sound
 
@@ -89,6 +91,7 @@ class Run:
         late: float = 0.4,
         timed: bool = False,
         groups: Any = None,
+        fuller: bool = False,
     ):
         self.script = script
         self.lead = lead
@@ -104,6 +107,8 @@ class Run:
         )
         if groups is not None:
             how["groups"] = groups  # the words written as one (the worker: numbers_tr.groups)
+        if fuller:
+            how["fuller_lines"] = True  # (the worker, for the Turkish Parakeet's writer)
         self.writer = GrowingWriter(
             script.decode,
             lambda window: script.voiced(float(window[0]) - self.late),
@@ -180,6 +185,199 @@ LEXICON = (
     "fincan gazete harita insan kapı limon mektup nokta okul pazar resim sokak tabak ufuk "
     "yaprak zaman ayna balık cami davul eldiven fırın gitar hamak ipek kilit"
 ).split()
+
+
+def sentences(*texts: str, start: float = 1.0, pause: float = 0.25):
+    """Sentences said one after the other, `pause` between them."""
+    words: list[tuple[str, float, float]] = []
+    t = start
+    for text in texts:
+        words += sentence(text, t)
+        t = words[-1][2] + pause
+    return words
+
+
+def as_shown(run: Run) -> list[str]:
+    """A run's lines as the captions show them (ui.captions_controller, 2.9.5): a line joins
+    the one before when it starts within 0.3 s of that one's end, is said in 3.5 s at most,
+    the two fit their two rows, and the one before is not on screen yet (the picture
+    `lead` behind the moment the line came out)."""
+    cues: list[list[Any]] = []
+    for text, start, end, out in run.lines:
+        if cues:
+            first, last_end, shown = cues[-1]
+            not_on_yet = first + FIRST_WORD_S > out - run.lead
+            fits = len(shown) + 1 + len(text) <= JOIN_FITS
+            if not_on_yet and fits and 0.0 <= start - last_end <= 0.3 and end - start <= 3.5:
+                cues[-1] = [first, end, f"{shown} {text}"]
+                continue
+        cues.append([start, end, text])
+    return [text for _first, _end, text in cues]
+
+
+class FullerLinesTest(unittest.TestCase):
+    """2026-12-14, the owner, 2.16.7's captions beside today's: "M feels easier to read with
+    overall sentences". The captions join a short line to the one before that it follows
+    closely; a model with word times started each line before the end of the one it follows,
+    which they took for no line to join. Now such a line starts where that one ended."""
+
+    BEFORE = ("Bugün hava çok güzel.",)  # (by the next one a reading's time is measured)
+    SAID = ("Sadece dinledim.", "Ve beşinci sorudayız.", "Değeri yirmi bin lira.")
+
+    def run_of(self, said: Any, fuller: bool, lead: float = 10.0) -> Run:
+        run = Run(Script(said, cost=0.05), lead=lead, timed=True, fuller=fuller)
+        return run.play(said[-1][2] + lead + 2.0).end()
+
+    def said(self, pause: float = 0.25) -> Any:
+        return sentences(*self.BEFORE) + sentences(*self.SAID, start=30.0, pause=pause)
+
+    def test_short_sentences_that_follow_each_other_show_as_one(self) -> None:
+        for lead in (8.0, 10.0):  # (at 8 s the utterance is written in two parts)
+            with self.subTest(lead=lead):
+                said = self.said()
+                before = self.run_of(said, fuller=False, lead=lead)
+                now = self.run_of(said, fuller=True, lead=lead)
+                # the same lines of the same words ...
+                self.assertEqual([text for text, *_ in now.lines], [*self.BEFORE, *self.SAID])
+                self.assertEqual([text for text, *_ in now.lines], [t for t, *_ in before.lines])
+                # ... that the captions took for three, and now show as one
+                self.assertEqual(as_shown(before), [*self.BEFORE, *self.SAID])
+                self.assertEqual(as_shown(now), [*self.BEFORE, " ".join(self.SAID)])
+                self.assertTrue(now.on_time())
+                # the first of them starts at its word as before, and they end where they did
+                self.assertAlmostEqual(now.lines[1][1], 30.0 - FIRST_WORD_S)
+                self.assertEqual(
+                    [end for _t, _s, end, _o in now.lines], [e[2] for e in before.lines]
+                )
+
+    def test_what_was_said_after_a_pause_starts_at_its_word(self) -> None:
+        said = self.said(pause=1.2)
+        now = self.run_of(said, fuller=True)
+        self.assertEqual(as_shown(now), [*self.BEFORE, *self.SAID])
+        firsts = [
+            start for word, start, _end in said if word in ("Bugün", "Sadece", "Ve", "Değeri")
+        ]
+        self.assertEqual(
+            [round(start, 2) for _t, start, *_ in now.lines],
+            [round(first - FIRST_WORD_S, 2) for first in firsts],
+        )
+
+    def test_lines_shown_as_one_stay_within_two_rows(self) -> None:
+        texts = [f"{a.capitalize()} {b} {c}." for a, b, c in zip(*[iter(LEXICON[:48])] * 3)]
+        said = sentences(*self.BEFORE) + sentences(*texts, start=30.0, pause=0.15)
+        before, now = self.run_of(said, fuller=False), self.run_of(said, fuller=True)
+        self.assertEqual(now.words(), before.words())  # 16 sentences, 26 s with no pause
+        shown = as_shown(now)
+        self.assertLess(len(shown), len(now.lines) / 2)
+        self.assertTrue(all(len(text) <= JOIN_FITS for text in shown))
+        self.assertTrue(now.on_time())
+        # a line that begins what shows next starts at its own word, as every line did
+        firsts = {round(start, 2) for _w, start, _end in said}
+        begins = {text.split(". ")[0] for text in shown}
+        for text, start, _end, _out in now.lines:
+            if text.rstrip(".") in {b.rstrip(".") for b in begins}:
+                self.assertIn(round(start + FIRST_WORD_S, 2), firsts)
+
+    def writer_at(self, position: float, cut: bool = False) -> GrowingWriter:
+        """A writer of a model with word times, the picture at `position`, its last line
+        "Sadece dinledim." said from 30.0 to 31.0 (`cut`: "Sadece", the line cut there)."""
+        writer = GrowingWriter(
+            lambda samples: "",
+            lambda window: False,
+            lambda window: False,
+            [position],
+            clock=lambda: 100.0,
+            decode_words=lambda samples, offset: [],
+            fuller_lines=True,
+        )
+        writer.newest = position + 10.0
+        writer._seen = (position - 1.0, 99.0)  # (the picture moves)
+        writer._last = (29.7, 31.0)
+        writer._block = (29.7, len("Sadece dinledim."))
+        writer._cut = cut
+        return writer
+
+    def beside(self, writer: GrowingWriter, text: str, first: float, word_s: float = 0.4) -> float:
+        words = [
+            Word(word, i, i, first + i * word_s, first + (i + 1) * word_s)
+            for i, word in enumerate(text.split())
+        ]
+        return writer._beside(words, text, first - FIRST_WORD_S)
+
+    def test_where_a_line_that_begins_a_sentence_starts(self) -> None:
+        text = "Ve beşinci sorudayız."
+        # it follows closely: at the end of the line before, where the captions join it
+        self.assertEqual(self.beside(self.writer_at(20.0), text, 31.1), 31.0)
+        # a pause of FIRST_WORD_S and more: its own start is where they join it already
+        self.assertAlmostEqual(self.beside(self.writer_at(20.0), text, 31.5), 31.2)
+        # after a longer pause it is a line of its own
+        writer = self.writer_at(20.0)
+        self.assertAlmostEqual(self.beside(writer, text, 31.0 + JOIN_PAUSE_S + 0.1), 31.4)
+        self.assertEqual(writer._block, (31.0 + JOIN_PAUSE_S + 0.1 - FIRST_WORD_S, len(text)))
+        # the line before is on screen, or about to be: not joined, at its word
+        self.assertAlmostEqual(self.beside(self.writer_at(30.5), text, 31.1), 30.8)
+        self.assertAlmostEqual(self.beside(self.writer_at(29.8), text, 31.1), 30.8)
+        # a long line is none to join
+        self.assertAlmostEqual(self.beside(self.writer_at(20.0), text, 31.1, word_s=1.3), 30.8)
+        # nor one that would make more than the captions' two rows hold of what shows
+        writer = self.writer_at(20.0)
+        writer._block = (29.7, JOIN_FITS - len(text))
+        self.assertAlmostEqual(self.beside(writer, text, 31.1), 30.8)
+        # (the owner, of a last short sentence one character over 84 with the two before it:
+        # "why not in the first line"; the rows hold more at their smallest size)
+        writer = self.writer_at(20.0)
+        writer._block = (29.7, MAX_LINE_CHARS - len(text))
+        self.assertEqual(self.beside(writer, text, 31.1), 31.0)
+        self.assertEqual(writer._block, (29.7, MAX_LINE_CHARS + 1))
+        # each line joined counts toward the two rows
+        writer = self.writer_at(20.0)
+        self.beside(writer, text, 31.1)
+        self.assertEqual(writer._block, (29.7, len("Sadece dinledim.") + 1 + len(text)))
+
+    def test_where_the_rest_of_a_sentence_starts(self) -> None:
+        # the owner's log, 2026-12-14: "... hemen ihbarda" and then "bulundu." alone, and the
+        # rest of a line cut at 84 characters alone, where the captions had room for both
+        rest = "dinledim."
+        # the picture just got to the line before: the captions may still be reading the one
+        # before that, so it is theirs to say
+        self.assertEqual(self.beside(self.writer_at(30.5, cut=True), rest, 31.1), 31.0)
+        # how much their rows hold is theirs to say too
+        writer = self.writer_at(20.0, cut=True)
+        writer._block = (29.7, JOIN_FITS)
+        self.assertEqual(self.beside(writer, rest, 31.1), 31.0)
+        # the line before has been on screen for a while: not joined, at its word
+        self.assertAlmostEqual(self.beside(self.writer_at(31.2, cut=True), rest, 31.3), 31.0)
+        self.assertAlmostEqual(self.beside(self.writer_at(31.2, cut=True), rest, 31.2), 30.9)
+        # after a pause, or long, it is a line of its own as any other
+        writer = self.writer_at(20.0, cut=True)
+        self.assertAlmostEqual(self.beside(writer, rest, 31.0 + JOIN_PAUSE_S + 0.1), 31.4)
+        self.assertAlmostEqual(
+            self.beside(self.writer_at(20.0, cut=True), "bir iki üç dört", 31.1, word_s=1.0), 30.8
+        )
+
+    def test_the_writer_knows_a_line_cut_inside_a_sentence(self) -> None:
+        said = sentences(*self.BEFORE) + sentence(
+            "Bu görüntülerde bir trafoda aşırı yüklenme nedeniyle büyük bir gürültüyle art arda"
+            " patlama oldu.",
+            30.0,
+            word_s=0.25,
+            gap=0.05,
+        )
+        now = self.run_of(said, fuller=True)
+        cut, rest = now.lines[-2], now.lines[-1]
+        self.assertFalse(ends_sentence(cut[0]))  # (a line too long for line_end's two rows)
+        self.assertGreater(len(cut[0]) + 1 + len(rest[0]), MAX_LINE_CHARS)
+        self.assertGreaterEqual(rest[1], cut[2])  # no sooner than the end of the line before
+        self.assertLessEqual(rest[1] - cut[2], 0.3)
+        self.assertFalse(now.writer._cut)  # (the last line ended the sentence)
+
+    def test_a_model_without_word_times_writes_as_before(self) -> None:
+        said = self.said()
+        asked = Run(Script(said, cost=0.05), lead=10.0, fuller=True)
+        plain = Run(Script(said, cost=0.05), lead=10.0)
+        for run in (asked, plain):
+            run.play(said[-1][2] + 12.0).end()
+        self.assertEqual(asked.lines, plain.lines)
 
 
 class HelpersTest(unittest.TestCase):
@@ -818,7 +1016,7 @@ class ModelLoadTest(unittest.TestCase):
     class _Parakeet:
         """Fake ParakeetReader capturing folder and Hub file overrides."""
 
-        def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
+        def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None, attention=None):
             self.folder = folder
             self.threads = threads
             self.files = files or {}
@@ -866,11 +1064,15 @@ class ModelLoadTest(unittest.TestCase):
         from services.captions import worker
 
         class Fails:
-            def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
+            def __init__(
+                self, sherpa_onnx, folder, threads=2, files=None, known=None, attention=None
+            ):
                 raise OSError("model.onnx is damaged")
 
         class WarmFails:
-            def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
+            def __init__(
+                self, sherpa_onnx, folder, threads=2, files=None, known=None, attention=None
+            ):
                 pass
 
             def warm(self):
@@ -896,7 +1098,9 @@ class ModelLoadTest(unittest.TestCase):
         loaded: list = []
 
         class Reader(self._Parakeet):
-            def __init__(self, sherpa_onnx, folder, threads=2, files=None, known=None):
+            def __init__(
+                self, sherpa_onnx, folder, threads=2, files=None, known=None, attention=None
+            ):
                 super().__init__(sherpa_onnx, folder, threads=threads, files=files)
                 loaded.append(("parakeet", folder.name))
 
