@@ -19,6 +19,12 @@ others' distributions, which may have malware.**
 - `meteorjson` is meant to bridge the time: it is maintained until 31 May 2027, and QiTV will
   move to another library before then.
 
+- **QiTV for Mac is signed and notarized.** Apple has checked it for malware, and macOS checks
+  that nobody changed it since. A new download opens with one question instead of a visit to
+  System Settings. If you update from an older QiTV, macOS may ask once more for what you had
+  allowed, such as devices on your home network or a folder of yours; from this version on, your
+  answer stays through updates. Settings, favorites, recordings and default apps stay as they are.
+
 ## New in 2.18.0
 
 ### AI captions
@@ -55,6 +61,8 @@ others' distributions, which may have malware.**
   loads then) and back to Turkish 1.4 s; one model was in memory after each.
 
 ## Not checked
+- On a Mac with a Bluetooth speaker: macOS should no longer ask for the microphone, which QiTV
+  never needed, and the sound should play as before.
 - The first download of a language's own model alone, from the Hub: the tests use stand-in
   files.
 - Turkish captions on real channels without the spelling model: a "de/da" written onto the word
