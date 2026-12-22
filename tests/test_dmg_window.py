@@ -88,18 +88,24 @@ class DmgWindowTests(unittest.TestCase):
                     self.assertGreaterEqual(contrast(color, black), 4.5, point)
                     self.assertGreaterEqual(contrast(color, white), 4.5, point)
 
-    def test_both_macos_builds_make_and_check_the_image_with_its_window(self):
-        steps = WORKFLOW.read_text(encoding="utf-8").split("      - name: ")
-        made = [i for i, step in enumerate(steps) if step.startswith("Make the macOS disk image")]
+    def test_without_the_app_its_window_is_the_same(self):
+        # What sign-macos puts the signed app into (scripts/sign_mac.py).
+        window = make_dmg.settings(None)
+        self.assertEqual(window.pop("files"), [])
+        del self.settings["files"]
+        self.assertEqual(window, self.settings)
+
+    def test_both_macos_builds_make_the_window_and_the_signed_image_is_checked(self):
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        steps = workflow.split("      - name: ")
+        made = [step for step in steps if step.startswith("Make the disk image's window")]
         self.assertEqual(len(made), 2)
-        for index, arch in zip(made, ("universal", "intel")):
-            self.assertIn(
-                f"scripts/make_dmg.py dist/QiTV.app dist/qitv-macos-{arch}.dmg", steps[index]
-            )
-            check = steps[index + 1]
-            self.assertTrue(check.startswith("Check the macOS disk image"))
-            self.assertIn('codesign --verify --deep --strict "$volume/QiTV.app"', check)
-            self.assertIn('test -s "$volume/.DS_Store"', check)
+        for step in made:
+            self.assertIn("scripts/make_dmg.py --window dist/window.dmg", step)
+        checks = [step for step in steps if step.startswith("Take QiTV out of the disk image")]
+        self.assertEqual(len(checks), 1)  # on both kinds of Mac: tests/test_mac_signing.py
+        self.assertIn('codesign --verify --deep --strict "$volume/QiTV.app"', checks[0])
+        self.assertIn('test -s "$volume/.DS_Store"', checks[0])
 
 
 if __name__ == "__main__":

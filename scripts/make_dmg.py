@@ -1,7 +1,11 @@
-"""The macOS disk image (CI, once QiTV.app is signed): QiTV.app beside a shortcut to
-Applications, in a window drawn for dragging one onto the other.
+"""The macOS disk image: QiTV.app beside a shortcut to Applications, in a window drawn for
+dragging one onto the other.
 
     uv run python scripts/make_dmg.py dist/QiTV.app dist/qitv-macos-universal.dmg
+    uv run python scripts/make_dmg.py --window dist/window.dmg
+
+`--window` (CI) makes it without the app: the job that signs QiTV has no package from outside, so
+no dmgbuild, and puts the signed app into this image (scripts/sign_mac.py).
 
 dmgbuild makes it headless, with no Finder or AppleScript: it copies the bundle with ditto, so
 the signature still seals it, writes the window (its size, the icons' places, no toolbar or
@@ -37,12 +41,13 @@ ICON_CENTRES = {APP_NAME: (170, 206), APPLICATIONS: (470, 206)}
 FORMAT = "ULFO"
 
 
-def settings(app: Path) -> dict[str, Any]:
-    """dmgbuild's settings for an image holding `app` (named QiTV.app inside it)."""
+def settings(app: Optional[Path]) -> dict[str, Any]:
+    """dmgbuild's settings for an image holding `app` (named QiTV.app inside it), or for one
+    whose window has its place and nothing in it (None)."""
     return {
         "format": FORMAT,
         "filesystem": "HFS+",
-        "files": [(str(app), APP_NAME)],
+        "files": [(str(app), APP_NAME)] if app is not None else [],
         "symlinks": {APPLICATIONS: "/Applications"},
         "icon": str(VOLUME_ICON),
         "background": str(BACKGROUND),
@@ -61,9 +66,9 @@ def settings(app: Path) -> dict[str, Any]:
     }
 
 
-def build(app: Path, image: Path) -> None:
-    """Write the disk image `image` holding `app`."""
-    if not (app / "Contents" / "Info.plist").is_file():
+def build(app: Optional[Path], image: Path) -> None:
+    """Write the disk image `image` holding `app` (None: its window alone)."""
+    if app is not None and not (app / "Contents" / "Info.plist").is_file():
         raise SystemExit(f"{app} is not an app bundle")
     # Imported here: dmgbuild reads the macOS version when imported, and fails elsewhere.
     import dmgbuild
@@ -73,9 +78,12 @@ def build(app: Path, image: Path) -> None:
 
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("app", type=Path, help="the signed QiTV.app")
+    parser.add_argument("app", type=Path, nargs="?", help="QiTV.app")
+    parser.add_argument("--window", action="store_true", help="without the app")
     parser.add_argument("image", type=Path, help="the .dmg to write")
     args = parser.parse_args(argv)
+    if args.window != (args.app is None):
+        parser.error("name the app, or --window for the image without it")
     build(args.app, args.image)
     print(f"{args.image}: {args.image.stat().st_size / 1e6:.1f} MB")
     return 0

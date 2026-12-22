@@ -33,6 +33,12 @@ is in `git log`.
   trademarks included.
 - Anything that plays real streams on a developer's machine runs muted (`QITV_SMOKE_MUTE=1`) and briefly.
 - Releases publish only from `main`: a push to `main` runs the release job.
+- QiTV for Macs is signed in one job, `sign-macos` (`scripts/sign_mac.py`), under the hardened
+  runtime. On `main` it has the Developer ID and Apple's notary key from the GitHub environment
+  `mac-signing`, or there is no release; on other branches it signs ad hoc under the same rules.
+  Nothing from outside may run in that job. `scripts/qitv-mac.entitlements` stays as small as it
+  is, and the words in `scripts/qitv-mac.requirement` never change: macOS keeps the permissions
+  people gave under them.
 - The phone page (`services/remote/web/`) is also served by the private relay at remote.qitv.app,
   which keeps every released page: a release that changes the page has the relay synced and
   deployed first (the owner's relay repository has the steps and its own AGENTS.md).

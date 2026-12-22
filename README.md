@@ -15,7 +15,7 @@ Version 2.0 works like a TV: the channel fills the window, ↑ and ↓ change ch
 Download QiTV from [RELEASES](https://github.com/ozankaraali/QiTV/releases):
 
 - **Windows:** `qitv-windows.exe`. Run it; there is nothing to install. QiTV is not signed, so the first time Windows may say "Windows protected your PC": choose **More info**, then **Run anyway**.
-- **macOS:** `qitv-macos-universal.dmg` for Apple silicon Macs, `qitv-macos-intel.dmg` for Intel Macs. Open it and drag QiTV onto Applications (the same app also comes as a `.zip`). To update, Help → Check for Updates downloads the new `.dmg`, opens it and closes QiTV: drag QiTV onto Applications again and choose **Replace**. QiTV needs macOS 13 or newer. QiTV is not notarized by Apple, so the first time macOS may say it cannot check the app: open System Settings → Privacy & Security and choose **Open Anyway**.
+- **macOS:** `qitv-macos-universal.dmg` for Apple silicon Macs, `qitv-macos-intel.dmg` for Intel Macs. Open it and drag QiTV onto Applications (the same app also comes as a `.zip`). To update, Help → Check for Updates downloads the new `.dmg`, opens it and closes QiTV: drag QiTV onto Applications again and choose **Replace**. QiTV needs macOS 13 or newer. QiTV is signed and notarized (Apple has checked it for malware), so the first time macOS only asks whether to open an app downloaded from the internet: choose **Open**.
 - **Linux:** install the latest release with one command (no repo clone or root needed):
   ```bash
   curl -fsSL https://raw.githubusercontent.com/ozankaraali/QiTV/main/scripts/install-linux.sh | bash
