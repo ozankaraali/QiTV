@@ -80,13 +80,9 @@ jobs:
           python-version: '3.14'
           enable-cache: true
       - name: Install VLC and xcb dependencies
-        # A stalled mirror (see the tests job) fails here; a slow one finishes (2.8.1: twice
-        # past 6 minutes, still downloading).
-        timeout-minutes: 20
-        run: |
-          apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30"
-          sudo apt-get $apt update
-          sudo apt-get $apt install -y vlc libxcb-cursor0 xvfb openbox xcompmgr x11-utils dbus
+        # A mirror that stalls or crawls gives way to the next one (the script says when).
+        timeout-minutes: 30
+        run: sh scripts/apt_install_on_github.sh vlc libxcb-cursor0 xvfb openbox xcompmgr x11-utils dbus
       - name: Silence ALSA
         run: |
           printf 'pcm.!default { type null }\n' > ~/.asoundrc
@@ -194,9 +190,7 @@ jobs:
         # skip the real check and still run the rest.
         continue-on-error: true
         timeout-minutes: 5
-        run: |
-          apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30"
-          sudo apt-get $apt install -y xdg-utils
+        run: sh scripts/apt_install_on_github.sh xdg-utils
       - name: The file types tests with the real xdg-mime
         if: ${{ !cancelled() && steps.sync.outcome == 'success' }}
         # The tests job runs on macOS, where the real xdg-mime check is skipped.
