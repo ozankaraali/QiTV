@@ -17,7 +17,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 
-import orjson as json
+import meteorjson as json
 
 from services.atomic_write import atomic_write
 from services.redact import safe_message

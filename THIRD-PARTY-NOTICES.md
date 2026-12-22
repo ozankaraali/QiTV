@@ -96,7 +96,7 @@ QiTV's own dependencies:
 | aiohttp | Apache-2.0 AND MIT |
 | m3u8 | MIT |
 | mpv | GPLv2+ or LGPLv2.1+ |
-| orjson | MPL-2.0 AND (Apache-2.0 OR MIT) |
+| meteorjson | MPL-2.0 AND (Apache-2.0 OR MIT) |
 | packaging | Apache-2.0 OR BSD-2-Clause |
 | pycryptodomex | BSD, Public Domain |
 | PyQtDarkTheme-fork | MIT |

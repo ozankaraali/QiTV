@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from http_fixtures import ThreadingLoopbackHTTPServer
-import orjson
+import meteorjson as orjson
 import requests
 
 from services import provider_api, workers

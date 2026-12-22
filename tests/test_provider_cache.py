@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtWidgets import QApplication
 from job_fixtures import ImmediateRunner
-import orjson
+import meteorjson as orjson
 
 from services import provider_cache, provider_manager
 from services.catalog import CatalogService

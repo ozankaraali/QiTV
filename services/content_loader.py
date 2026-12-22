@@ -4,7 +4,7 @@ import random
 from urllib.parse import quote, urlencode
 
 from PySide6.QtCore import QThread, Signal
-import orjson as json
+import meteorjson as json
 
 from services.jobs import cancel_requested
 from services.lazy_import import lazy_module

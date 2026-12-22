@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-import orjson as json
+import meteorjson as json
 
 from services import plex_addresses
 from services.body_limits import LOGO_MAX, MB, TooLarge, read_capped_async

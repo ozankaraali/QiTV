@@ -13,7 +13,7 @@ from unittest import mock
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QPointF
-import orjson
+import meteorjson as orjson
 from timer_fixtures import elapse, wait_until
 
 from services import settings_model as m

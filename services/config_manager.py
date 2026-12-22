@@ -8,7 +8,7 @@ import sys
 import time
 import tomllib
 
-import orjson as json
+import meteorjson as json
 
 from services.atomic_write import atomic_write, set_aside
 from services.captions import translation_rules

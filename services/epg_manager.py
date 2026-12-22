@@ -14,7 +14,7 @@ from typing import Any, Callable, Dict, Generator, Iterator, List, Optional, Set
 import xml.etree.ElementTree as ET
 import zipfile
 
-import orjson as json
+import meteorjson as json
 import tzlocal  # the GUI thread's guide lookups use it: loaded with the window
 
 from services.atomic_write import atomic_write

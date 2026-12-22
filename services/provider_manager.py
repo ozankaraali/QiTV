@@ -10,7 +10,7 @@ from typing import Any, Optional
 from urllib.parse import urlencode, urlsplit
 
 from PySide6.QtCore import QObject, Signal
-import orjson as json
+import meteorjson as json
 import tzlocal
 
 from services import free_channels, free_radio, newer_kinds, provider_cache

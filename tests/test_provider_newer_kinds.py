@@ -10,7 +10,7 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-import orjson
+import meteorjson as orjson
 
 from services import newer_kinds, private_files
 from services.config_manager import ConfigManager

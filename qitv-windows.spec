@@ -95,6 +95,8 @@ a = Analysis(
         ('licenses', 'licenses'),
     ],
     hiddenimports=[
+        # What meteorjson's compiled module imports (PyInstaller has a hook for orjson only).
+        'uuid', 'zoneinfo', 'enum', 'json', 'dataclasses',
         'segno',  # the phone remote's pairing QR (imported where it is drawn)
         # The live time-shift helper process (spawned) and what its source imports.
         'services.live.worker',

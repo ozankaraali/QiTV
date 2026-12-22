@@ -33,7 +33,7 @@ from __future__ import annotations
 import time
 from typing import IO, Any, Callable, Iterator, Optional
 
-import orjson
+import meteorjson as orjson
 
 from services.atomic_write import atomic_write
 

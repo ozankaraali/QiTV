@@ -1,14 +1,16 @@
 [project]
 name = "qitv"
-version = "2.17.11"
+version = "2.18.0"
 description = "A cross-platform IPTV, radio and media player client"
 # Qt and the theme package currently support Python 3.14, but not 3.15.
 requires-python = ">=3.14,<3.15"
 dependencies = [
     "aiohttp[speedups]>=3.14.3",
     "m3u8==6.0.0",
+    # orjson with its reported memory bugs fixed: orjson itself has no fixed release. Maintained
+    # until 2027-05-31; move off it (or back to a fixed orjson) before then.
+    "meteorjson>=3.13.0,<4",
     "mpv>=1.0.8",
-    "orjson>=3.12.0",
     "packaging>=26.3",
     "pycryptodomex>=3.24.1",
     "pyqtdarktheme-fork>=2.3.6",

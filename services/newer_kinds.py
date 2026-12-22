@@ -20,7 +20,7 @@ import logging
 import os
 from typing import Any, Optional
 
-import orjson as json
+import meteorjson as json
 
 from services.atomic_write import atomic_write, set_aside
 from services.provider_changes import unique_name

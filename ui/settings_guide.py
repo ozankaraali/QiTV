@@ -34,7 +34,7 @@ from typing import Any, Callable, Optional
 
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QFileDialog, QWidget
-import orjson
+import meteorjson as orjson
 
 from services.config_manager import ConfigManager
 from services.i18n import N_, number, tr, tr_n, translate

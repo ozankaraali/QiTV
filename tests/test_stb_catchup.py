@@ -18,8 +18,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QApplication
 from job_fixtures import ImmediateRunner
+import meteorjson as orjson
 from mixed_fixtures import mixed_config, shut_hub
-import orjson
 from timer_fixtures import wait_until
 
 from services import epg_manager as epg_manager_module

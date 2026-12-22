@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-import orjson
+import meteorjson as orjson
 
 from services import recording_schedule as rs, surrogates
 from services.config_manager import ConfigManager

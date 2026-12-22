@@ -174,7 +174,7 @@ class _GzResponse:
 
 
 def _digest(guide: Any) -> str:
-    import orjson
+    import meteorjson as orjson
 
     h = hashlib.sha256()
     for keys, programmes in guide.items():

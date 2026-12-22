@@ -19,7 +19,7 @@ import json
 import re
 from typing import Any
 
-import orjson
+import meteorjson as orjson
 
 REPLACEMENT = "\ufffd"  # what a lone surrogate becomes
 _SURROGATE = re.compile("[\ud800-\udfff]")
@@ -95,6 +95,6 @@ def loads(raw: bytes | str) -> Any:
         refused = error
     try:
         value = json.loads(raw)
-    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+    except ValueError, RecursionError:  # UnicodeDecodeError is a ValueError
         raise refused from None
     return mended(value)

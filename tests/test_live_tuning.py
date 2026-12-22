@@ -633,7 +633,7 @@ import threading
 import time
 from typing import Any, Callable, Mapping, Optional
 
-import orjson as json
+import meteorjson as json
 
 from services.redact import safe_message
 
