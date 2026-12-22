@@ -32,7 +32,8 @@ is in `git log`.
   Kick, Twitch, Chromecast, TMDB, OpenSubtitles). Credit what QiTV actually uses in `THIRD-PARTY-NOTICES.md`,
   trademarks included.
 - Anything that plays real streams on a developer's machine runs muted (`QITV_SMOKE_MUTE=1`) and briefly.
-- Releases publish only from `main`: a push to `main` runs the release job.
+- Releases publish only from `main`: a push to `main` runs the release job. How a version goes out,
+  what the keys are and what to do when a step fails: `docs/releasing.md`.
 - QiTV for Macs is signed in one job, `sign-macos` (`scripts/sign_mac.py`), under the hardened
   runtime. On `main` it has the Developer ID and Apple's notary key from the GitHub environment
   `mac-signing`, or there is no release; on other branches it signs ad hoc under the same rules.
