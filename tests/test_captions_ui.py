@@ -377,11 +377,13 @@ class CaptionRowsTests(PanelCase):
                 "English",
                 "Français",
                 "AI captions",
+                "Language [Auto]",  # 2.18: before they are on too (a pick turns them on)
+                "Translate to [Off]",
                 "Load a file…",
             ],
         )
 
-    def test_turning_them_on_ticks_the_row_and_the_language_row_comes(self):
+    def test_turning_them_on_ticks_the_row_and_the_language_row_stays(self):
         self.captions.lang = ("Turkish", "audio track")
         self.click_button("subtitles")
         self.click_row(AI_CAPTIONS)
@@ -400,10 +402,59 @@ class CaptionRowsTests(PanelCase):
             ],
         )
         self.assertTrue(self.rows()[4].opens)
-        self.click_row(AI_CAPTIONS)  # off again: the panel stays
+        self.click_row(AI_CAPTIONS)  # off again: the panel stays, and their rows
         self.assertFalse(self.captions.on)
         self.assertTrue(self.subtitle_panel.isVisible())
-        self.assertNotIn(AI_LANGUAGE, [r.key for r in self.rows()])
+        self.assertIn(AI_LANGUAGE, [r.key for r in self.rows()])
+
+    def test_a_language_picked_while_they_are_off_turns_them_on(self):
+        # 2.18, the owner: the list is there before anything is downloaded; what is picked
+        # there is what they hear, and its model comes with them
+        self.click_button("subtitles")
+        self.click_row(AI_LANGUAGE)
+        self.click_row((AI_PICK, "Turkish"))
+        self.assertEqual((self.captions.picked, self.captions.toggles), (["Turkish"], 1))
+        self.assertTrue(self.captions.on)
+        self.assertEqual(self.subtitle_panel.model().title, "Subtitles")
+        self.assertIn("*AI captions", self.texts())
+        self.assertEqual(self.row(AI_LANGUAGE).note, "Türkçe · you chose")
+        self.click_row(AI_LANGUAGE)
+        self.click_row((AI_PICK, "German"))  # on already: only the language changes
+        self.assertEqual((self.captions.picked, self.captions.toggles), (["Turkish", "German"], 1))
+
+    def test_a_language_picked_before_the_first_download_puts_its_question_in_front(self):
+        self.captions.asks = True
+        self.click_button("subtitles")
+        self.click_row(AI_LANGUAGE)
+        self.click_row((AI_PICK, "Turkish"))
+        self.assertEqual((self.captions.picked, self.captions.toggles), (["Turkish"], 1))
+        self.assertTrue(self.captions.asked)
+        self.assertFalse(self.subtitle_panel.isVisible())  # the question is in front
+
+    def test_a_language_picked_while_their_download_is_on_its_way_calls_nothing_off(self):
+        self.captions.going = True
+        self.click_button("subtitles")
+        self.click_row(AI_LANGUAGE)
+        self.click_row((AI_PICK, "Turkish"))
+        self.assertEqual((self.captions.picked, self.captions.toggles), (["Turkish"], 0))
+        self.assertTrue(self.captions.going)
+
+    def test_a_translation_picked_while_they_are_off_turns_them_on(self):
+        self.captions.lang = ("Turkish", "audio track")
+        self.click_button("subtitles")
+        self.click_row(AI_TRANSLATE)
+        self.click_row((AI_TRANSLATE_PICK, "English"))
+        self.assertEqual((self.captions.translated, self.captions.toggles), (["English"], 1))
+        self.assertTrue(self.captions.on)
+        self.assertEqual(self.row(AI_TRANSLATE).note, "English")
+
+    def test_off_picked_in_the_translate_list_while_they_are_off_leaves_them_off(self):
+        self.captions.lang, self.captions.target = ("Turkish", "audio track"), "English"
+        self.click_button("subtitles")
+        self.click_row(AI_TRANSLATE)
+        self.click_row((AI_TRANSLATE_PICK, ""))
+        self.assertEqual((self.captions.translated, self.captions.toggles), ([""], 0))
+        self.assertFalse(self.captions.on)
 
     def test_their_first_time_asks_the_panel_gives_way_to_the_question(self):
         self.captions.asks = True
@@ -428,7 +479,6 @@ class CaptionRowsTests(PanelCase):
         self.click_button("subtitles")
         row = self.rows()[[r.key for r in self.rows()].index(AI_CAPTIONS)]
         self.assertEqual((row.checked, row.note), (True, "Preparing…"))
-        self.assertNotIn(AI_LANGUAGE, [r.key for r in self.rows()])  # not on yet
         self.click_row(AI_CAPTIONS)
         self.assertFalse(self.captions.going)
 
@@ -487,10 +537,9 @@ class CaptionRowsTests(PanelCase):
         self.click_row((AI_TRANSLATE_PICK, ""))
         self.assertEqual(self.captions.translated, ["English", ""])
         self.click_row(AI_TRANSLATE)
-        self.captions.on = False  # off meanwhile (a phone): the list goes, and so does its row
+        self.captions.on = False  # off meanwhile (a phone): 2.18: the list is theirs off too
         self.captions.changed.emit()
-        self.assertEqual(self.subtitle_panel.model().title, "Subtitles")
-        self.assertNotIn(AI_TRANSLATE, [r.key for r in self.rows()])
+        self.assertEqual(self.subtitle_panel.model().title, "Translate to")
 
     def test_the_translate_row_waits_for_the_language(self):
         self.captions.on, self.captions.waits = True, True
@@ -750,23 +799,26 @@ class PhoneChoicesTests(PanelCase):
         self.assertEqual(choice.model, "small")
         self.assertEqual([m[0] for m in choice.models], ["auto", "small", "large"])
 
-    def test_the_language_is_chosen_while_they_are_on(self):
+    def test_the_language_is_chosen_and_off_they_come_on_with_it(self):
         controls = self.controls
-        self.assertFalse(controls.choose_caption_language("Turkish"))  # off: no Language row
-        self.captions.on = True
-        self.assertTrue(controls.choose_caption_language("Turkish"))
+        self.assertTrue(controls.choose_caption_language("Turkish"))  # 2.18: off: on with it
+        self.assertEqual((self.captions.picked, self.captions.toggles), (["Turkish"], 1))
+        self.assertTrue(self.captions.on)
         self.assertFalse(controls.choose_caption_language("Klingon"))
         self.assertTrue(controls.choose_caption_language("auto"))
-        self.assertEqual(self.captions.picked, ["Turkish", "auto"])
+        self.assertEqual((self.captions.picked, self.captions.toggles), (["Turkish", "auto"], 1))
 
     def test_the_translation_is_listed_and_chosen_as_its_row_does(self):
         # 2.10: while they are on, as the Translate to row (and Language's)
         controls = self.controls
         off = controls.captions_choice()
         self.assertEqual((off.translate_text, off.translations), ("", ()))
-        self.assertFalse(controls.choose_caption_translation("Turkish"))  # off: no row
-        self.assertEqual(self.captions.translated, [])
-        self.captions.on, self.captions.waits = True, True
+        self.assertTrue(controls.choose_caption_translation("Turkish"))  # 2.18: off: on with it
+        self.assertEqual((self.captions.translated, self.captions.toggles), (["Turkish"], 1))
+        self.assertTrue(self.captions.on)
+        self.captions.target = ""
+        self.captions.translated.clear()
+        self.captions.waits = True
         waiting = controls.captions_choice()  # 2.11.2: no list until the language is known
         self.assertEqual(
             (waiting.translate_text, waiting.translations), ("Once the language is heard", None)
@@ -1053,7 +1105,6 @@ class TranslationTests(unittest.TestCase):
         self.captions._config_set = self.config.__setitem__
         self.disk = dict.fromkeys(("small", "large", "turkish", "european", "cohere"), True)
         self.disk["translation"] = True
-        self.disk["turkish_spelling"] = True  # 2.17.7: the Turkish spelling model
         self.disk["translation_update"] = True  # 2.13.2: the translation model's new graph
         self.disk["turkish_update"] = True  # 2.16: the Hub's newer files of the Turkish model
         self.captions._here = lambda name: self.disk[name]
@@ -1196,6 +1247,22 @@ class TranslationTests(unittest.TestCase):
         self.captions.set_language("German")
         self.assertFalse(self.captions.translation_waits())
 
+    def test_before_they_are_on_the_rows_say_the_language_of_what_plays(self):
+        # 2.18: Language and Translate to show before they are on (ui/track_controls.py): they
+        # say what plays now, not what the last run heard
+        from ui.captions_texts import FROM_VIEWER
+
+        self.captions.set_language("German")
+        self.captions._disable()
+        self.config["ai_captions_picks"] = {}  # (as on a channel nobody picked a language for)
+        self.assertEqual(self.captions.language()[0], "auto")
+        self.assertTrue(self.captions.translation_waits())
+        self.config["ai_captions_picks"] = {self.captions._pick_key(): "Turkish"}
+        self.config["ai_captions_translations"] = {"Turkish": "English"}
+        self.assertEqual(self.captions.language(), ("Turkish", translate(FROM_VIEWER)))
+        self.assertFalse(self.captions.translation_waits())
+        self.assertEqual(self.captions.translate_to(), "English")
+
     def test_a_language_detected_mid_run_applies_its_rule(self):
         # on, ready, a live run going, the language unknown (setUp)
         self.config["ai_captions_translations"] = {"German": "English"}
@@ -1213,7 +1280,11 @@ class TranslationTests(unittest.TestCase):
         self.config["ai_captions_model"] = "auto"
         self.captions._tier = "large"
         self.machine(1.2)
-        installed = mock.patch("services.captions.models.installed", return_value=True)
+        self.disk.update(european=False, cohere=False)
+        installed = mock.patch(
+            "services.captions.models.installed",
+            side_effect=lambda name: name in ("small", "large", "translation"),
+        )
         installed.start()
         self.addCleanup(installed.stop)
         self.config["ai_captions_translations"] = {"German": "English"}
@@ -1544,7 +1615,7 @@ class TranslationTests(unittest.TestCase):
         self.captions._on_downloaded(download)
         # nothing restarts for it: the translator reads it at its next load
         self.assertEqual((self.loaded, self.stopped, self.toasts), ([], [], []))
-        self.assertEqual([m for m in self.sent if m[0] in ("translate", "turkish_spelling")], [])
+        self.assertEqual([m for m in self.sent if m[0] == "translate"], [])
         self.assertEqual(self.captions._translation(), "English")
         self.assertEqual(self.window.live_session.floor, floor)
         self.assertTrue(self.captions.enabled())
@@ -1586,75 +1657,6 @@ class TranslationTests(unittest.TestCase):
         self.disk["translation_update"] = True
         self.captions._on_downloaded(download)
         self.assertEqual(started, [models.TRANSLATION_UPDATE_KEY, models.TURKISH_UPDATE_KEY])
-
-    # ---- 2.17.7: the Turkish spelling model, for an install from before it ------------------
-    def spelling_started(self) -> list:
-        """The Turkish model here without its spelling model (an install from before 2.17.7),
-        Turkish heard; the downloads started, by what they fetch."""
-        self.disk["turkish_spelling"] = False
-        started: list = []
-        self.captions._start_download = lambda: started.append(self.captions._fetching)
-        self.captions.set_language("Turkish")
-        return started
-
-    def test_an_install_without_the_spelling_model_fetches_it_unasked_and_reads_with_it(self):
-        from services.captions import models
-
-        with mock.patch.object(models, "download_size", side_effect=AssertionError("asked")):
-            started = self.spelling_started()
-            self.captions._start_run()  # once while QiTV runs
-        self.assertEqual((self.card.asked, started), ([], [models.TURKISH_SPELLING_KEY]))
-        self.assertFalse(self.captions.asking())
-        self.assertTrue(self.captions.enabled())  # the Turkish model writes meanwhile
-        download = self.captions._download = object()
-        self.disk["turkish_spelling"] = True
-        self.sent.clear()
-        with self.assertLogs("ui.captions_controller", "INFO"):
-            self.captions._on_downloaded(download)
-        # nothing restarts for it: the captions process is told where it is
-        self.assertEqual((self.loaded, self.stopped, self.toasts), ([], [], []))
-        folder = str(models.model_paths("small").turkish_spelling)
-        self.assertEqual(
-            [m for m in self.sent if m[0] == "turkish_spelling"], [("turkish_spelling", folder)]
-        )
-
-    def test_a_spelling_model_that_comes_while_captions_are_off_waits_for_the_next_load(self):
-        started = self.spelling_started()
-        self.assertEqual(started, ["turkish_spelling"])
-        download = self.captions._download = object()
-        self.alive = False  # (the captions process went meanwhile)
-        self.disk["turkish_spelling"] = True
-        self.sent.clear()
-        self.captions._on_downloaded(download)
-        self.assertEqual([m for m in self.sent if m[0] == "turkish_spelling"], [])
-
-    def test_a_spelling_model_that_does_not_download_is_only_logged(self):
-        started = self.spelling_started()
-        download = self.captions._download = object()
-        with self.assertLogs("ui.captions_controller", "WARNING") as logs:
-            self.captions._on_download_failed(download, "Download failed: 404 Client Error")
-        self.assertIn("the Turkish spelling model did not download", logs.output[0])
-        self.assertEqual((self.toasts, self.stopped, self.card.asked), ([], [], []))
-        self.assertTrue(self.captions.enabled())
-        self.captions._start_run()
-        self.assertEqual(started, ["turkish_spelling"])  # not again while QiTV runs
-
-    def test_the_load_names_the_spelling_model_once_it_is_here(self):
-        from services.captions import models
-
-        self.captions.set_language("Turkish")
-        self.captions._load_model()
-        folder = str(models.model_paths("small").turkish_spelling)
-        self.assertEqual(self.loaded[-1]["turkish_spelling"], folder)
-        self.assertTrue(folder.endswith(models.TURKISH_SPELLING_FOLDER))
-        self.disk["turkish_spelling"] = False
-        self.captions._start_download = lambda: None
-        self.captions._load_model()
-        self.assertIsNone(self.loaded[-1]["turkish_spelling"])
-        self.assertIsNotNone(self.loaded[-1]["turkish"])  # the Turkish model reads without it
-        self.disk.update(turkish=False, turkish_spelling=True)  # (its files alone: not read)
-        self.captions._load_model()
-        self.assertIsNone(self.loaded[-1]["turkish_spelling"])
 
     def test_the_load_and_the_command_name_one_folder(self):
         from ui.captions_controller import CaptionsController
@@ -1828,11 +1830,14 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(self.captions._choose_tier(), "large")
 
     def test_automatic_s_model_follows_translation_turned_on_and_off_while_they_are_on(self):
-        self.captions.set_language("Turkish")
+        self.captions.set_language("Indonesian")
         self.config["ai_captions_model"] = "auto"
         self.captions._tier = "large"
         self.machine(1.2)
-        installed = mock.patch("services.captions.models.installed", return_value=True)
+        installed = mock.patch(
+            "services.captions.models.installed",
+            side_effect=lambda name: name in ("small", "large", "translation"),
+        )
         installed.start()
         self.addCleanup(installed.stop)
         self.captions.set_translate_to("English")  # the 0.6B here takes over (R25: they stay on)
@@ -1846,16 +1851,31 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(len(self.loaded), 2)
         self.assertIn("qwen3-asr-1.7b", self.loaded[-1]["model"]["encoder"])
         self.assertEqual(self.loaded[-1]["translate_to"], None)
-        self.assertEqual(self.window.live_session.floor, 8.5)  # (2.17.6: 1.5 s nearer)
+        self.assertEqual(self.window.live_session.floor, 10.0)
 
-    def test_on_a_slower_computer_translation_moves_to_the_0_6b_with_captions_going_on(self):
-        # R25: picked while the 1.7B wrote, with the 0.6B here: the 0.6B reads on from the
-        # picture, and the captions stay on (before: off and on again)
+    def test_translation_toggled_with_specialist_active_does_not_swap_qwen(self):
         self.captions.set_language("Turkish")
         self.config["ai_captions_model"] = "auto"
         self.captions._tier = "large"
         self.machine(1.2)
-        installed = mock.patch("services.captions.models.installed", return_value=True)
+        self.captions.set_translate_to("English")
+        self.assertEqual((self.stopped, self.loaded), ([], []))
+        self.assertEqual(self.sent[-1], ("translate", "English", self.folder()))
+        self.captions.set_translate_to("")
+        self.assertEqual((self.stopped, self.loaded), ([], []))
+        self.assertEqual(self.sent[-1], ("translate", None))
+
+    def test_on_a_slower_computer_translation_moves_to_the_0_6b_with_captions_going_on(self):
+        # R25: picked while the 1.7B wrote, with the 0.6B here: the 0.6B reads on from the
+        # picture, and the captions stay on (before: off and on again)
+        self.captions.set_language("Indonesian")
+        self.config["ai_captions_model"] = "auto"
+        self.captions._tier = "large"
+        self.machine(1.2)
+        installed = mock.patch(
+            "services.captions.models.installed",
+            side_effect=lambda name: name in ("small", "large", "translation"),
+        )
         installed.start()
         self.addCleanup(installed.stop)
         self.captions._show("Merhaba")  # a caption on screen

@@ -618,9 +618,9 @@ class TrackControls(QObject):
 
     def _subtitle_model(self) -> PanelModel:
         captions = self._offered()
-        if self._level == AI_LANGUAGE and captions is not None and captions.enabled():
+        if self._level == AI_LANGUAGE and captions is not None:
             return self._language_model(captions)
-        if self._level == AI_TRANSLATE and captions is not None and captions.enabled():
+        if self._level == AI_TRANSLATE and captions is not None:
             # 2.11.2: the language no longer known (a zap meanwhile): back, as when they go off
             if not captions.translation_waits():
                 return self._translate_model(captions)
@@ -734,29 +734,46 @@ class TrackControls(QObject):
             self._follow_player()
 
     def choose_caption_language(self, name: str) -> bool:
-        """The language AI captions hear, while they are on ("auto": found by itself), as the
-        language list picks it (False: they are off, or no such language)."""
+        """The language AI captions hear ("auto": found by itself), as the language list picks
+        it; 2.18: off, they come on with it (`_on_for_a_pick`). False: no such language, or
+        nothing plays."""
         captions = self._offered()
-        if captions is None or not self.offers() or not captions.enabled():
+        if captions is None or not self.offers():
             return False
         if name != "auto" and name not in {qwen for qwen, _own in captions.languages()}:
             return False
         captions.set_language(name)
-        self._follow_player()
+        self._on_for_a_pick(captions)
+        if captions.asking():
+            self.close()  # the question in front, as their row's own
+        else:
+            self._follow_player()
         return True
 
+    def _on_for_a_pick(self, captions) -> None:
+        """2.18, the owner: a language or a translation picked while AI captions are off turns
+        them on, as their row does (what the pick needs downloads with them; their first time
+        asks the download's question first). On, on their way or asked already: nothing."""
+        if captions.enabled() or captions.downloading() or captions.asking():
+            return
+        captions.toggle()
+        self._one_source(captions)
+
     def choose_caption_translation(self, name: str) -> bool:
-        """2.10: the language AI captions are translated into ("": none), while they are on, as
-        the Translate to list picks it; its model's download question first when it isn't here
-        (the panels give way to it). False: they are off, none such, or nothing plays."""
+        """2.10: the language AI captions are translated into ("": none), as the Translate to
+        list picks it; 2.18: off, they come on translated (`_on_for_a_pick`; "" leaves them
+        off). A question it brings is in front (the panels give way to it). False: none such, or
+        nothing plays."""
         captions = self._offered()
-        if captions is None or not self.offers() or not captions.enabled():
+        if captions is None or not self.offers():
             return False
         if captions.translation_waits():  # 2.11.2: no rule is set before the language is known
             return False
         if name not in {target for target, _own in self._translations(captions)}:
             return False
         captions.set_translate_to(name)
+        if name:
+            self._on_for_a_pick(captions)
         self._one_source(captions)
         if captions.asking():
             self.close()  # the question in front, as their row's own
@@ -800,13 +817,14 @@ class TrackControls(QObject):
         return captions if captions is not None and captions.available() else None
 
     def _caption_rows(self, captions) -> list[PanelRow]:
-        """ "AI captions" (ticked while on, saying what they wait for), and while they are on
-        "Language  Türkçe · audio track ›", which opens the language list."""
+        """ "AI captions" (ticked while on, saying what they wait for), then "Language  Türkçe ·
+        audio track ›", which opens the language list, and "Translate to" (2.18: before they
+        are on too: a pick there turns them on with it)."""
         on = bool(captions.enabled())
         status = str(captions.status_text() or "")
         # Ticked while their download is on its way too, as on the phone: a tap then calls it
         # off, never reads as "turn them on" (2.9: one did, and cancelled it while unpacking).
-        ticked = on or bool(captions.downloading())
+        ticked = on or bool(captions.downloading()) or bool(status)
         # The owner's: the speech model is stepped on the row itself, as a game's quality
         # (‹ Automatic › Faster › More accurate), before the first download too; a click on
         # the row turns them on or off as any subtitle's.
@@ -823,10 +841,9 @@ class TrackControls(QObject):
                 choosable=True,
             )
         ]
-        if on:
-            note = self._language_text(captions)
-            rows.append(PanelRow(AI_LANGUAGE, translate(LANGUAGE_TEXT), note=note, opens=True))
-            rows.append(self._translate_row(captions))  # 2.10: under it, while on as it is
+        note = self._language_text(captions)
+        rows.append(PanelRow(AI_LANGUAGE, translate(LANGUAGE_TEXT), note=note, opens=True))
+        rows.append(self._translate_row(captions))  # 2.10: under it
         return rows
 
     def _translate_row(self, captions) -> PanelRow:
@@ -909,7 +926,7 @@ class TrackControls(QObject):
         if name != SUBTITLES or captions is None or not self._playing():
             return
         if key == AI_TRANSLATE:  # 2.11.2: round Off and the languages used, the panel stays
-            if captions.enabled() and not captions.translation_waits():
+            if not captions.translation_waits():
                 steps = ["", *captions.recent_translations()]
                 now = captions.translate_to()
                 at = steps.index(now) if now in steps else 0
@@ -990,10 +1007,10 @@ class TrackControls(QObject):
         elif key == AI_BACK:
             self._back_to_subtitles()
         elif isinstance(key, tuple) and len(key) == 2 and key[0] == AI_PICK:
-            captions = self._offered()
-            if captions is not None:
-                captions.set_language(key[1])
-            self._back_to_subtitles()
+            self._level = ""
+            self.choose_caption_language(key[1])
+            if self._shown() is not None:  # back to Subtitles (asked: the question is in front)
+                self._open(SUBTITLES)
         elif isinstance(key, tuple) and len(key) == 2 and key[0] == AI_TRANSLATE_PICK:
             self._level = ""
             self.choose_caption_translation(key[1])

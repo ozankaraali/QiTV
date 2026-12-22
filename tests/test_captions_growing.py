@@ -1114,6 +1114,58 @@ class ModelLoadTest(unittest.TestCase):
         self.assertEqual(model.writes(worker.TURKISH), name)
         self.assertEqual(model.writes("English"), "Qwen3-ASR")
 
+    def test_specialist_only_load_without_qwen_paths(self) -> None:
+        from services.captions import worker
+
+        loaded: list = []
+
+        class Reader(self._Parakeet):
+            def __init__(
+                self, sherpa_onnx, folder, threads=2, files=None, known=None, attention=None
+            ):
+                super().__init__(sherpa_onnx, folder, threads=threads, files=files)
+                loaded.append("parakeet")
+
+        model = self.load(Reader, loaded, model=None, active="turkish", lazy_qwen=True)
+        self.assertEqual(loaded, ["parakeet"])
+        self.assertTrue(model.has_model)
+        self.assertFalse(model.has_qwen())
+        self.assertIsNone(model.recognizer)
+        self.assertIsNotNone(model.beam)
+        self.assertEqual(model.decode(array("f", bytes(4 * 1600)), worker.TURKISH), "iyi akşamlar")
+
+    def test_lazy_qwen_and_single_model_in_ram_on_language_switch(self) -> None:
+        from unittest import mock
+
+        from services.captions import worker
+
+        loaded: list = []
+
+        class Reader(self._Parakeet):
+            def __init__(
+                self, sherpa_onnx, folder, threads=2, files=None, known=None, attention=None
+            ):
+                super().__init__(sherpa_onnx, folder, threads=threads, files=files)
+                loaded.append("parakeet")
+
+        model = self.load(Reader, loaded, active="turkish", lazy_qwen=True)
+        self.assertEqual(loaded, ["parakeet"])
+        self.assertIsNone(model.recognizer)
+        self.assertIsNotNone(model.beam)
+        # Switch to a Qwen-only language: Qwen loads on demand and Turkish is released.
+        self.assertEqual(model.decode(array("f", bytes(4 * 1600)), "Indonesian"), "Good evening.")
+        self.assertEqual(loaded, ["parakeet", "qwen"])
+        self.assertIsNotNone(model.recognizer)
+        self.assertIsNone(model.beam)
+        self.assertIsNone(model.turkish)
+        # Switch back to Turkish: Turkish reloads on demand and Qwen is released.
+        with mock.patch.object(worker, "ParakeetReader", Reader):
+            decoded = model.decode(array("f", bytes(4 * 1600)), worker.TURKISH)
+        self.assertEqual(decoded, "iyi akşamlar")
+        self.assertEqual(loaded, ["parakeet", "qwen", "parakeet"])
+        self.assertIsNotNone(model.beam)
+        self.assertIsNone(model.recognizer)
+
 
 class TitlePrefixTest(unittest.TestCase):
     """2026-11-07, the owner: playlists name a channel after its country ("TR: …", "TR| …"): a

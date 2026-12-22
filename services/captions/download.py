@@ -265,6 +265,7 @@ def space_needed(downloads: list[Download]) -> int:
 class _DownloadWorker(QObject):
     progress = Signal(object, object)  # done, total: bytes (past 2 GiB, which int is not)
     preparing = Signal()  # everything arrived; unpacking
+    unpack_progress = Signal(int)  # 0..100 while extracting tar.bz2 archives
     done = Signal(str)  # "" when all is in place, else why not (CANCELLED after cancel())
 
     def __init__(self, tier: str, root: Path, plan: Callable[[str], list[Download]]) -> None:
@@ -450,7 +451,19 @@ class _DownloadWorker(QObject):
         logger.info("AI captions: unpacking %s", name)
         started = time.monotonic()
         if download.file.extract == EXTRACT_TAR_BZ2:
-            extract_tar_bz2(archive, download.folder, self._cancelled, progress=_unpack_log(name))
+            log_progress = _unpack_log(name)
+            last_pct = -1
+
+            def on_progress(done: int, total: int) -> None:
+                nonlocal last_pct
+                log_progress(done, total)
+                if total > 0:
+                    pct = min(100, 100 * done // total)
+                    if pct != last_pct:
+                        last_pct = pct
+                        self.unpack_progress.emit(pct)
+
+            extract_tar_bz2(archive, download.folder, self._cancelled, progress=on_progress)
         elif download.file.extract == EXTRACT_WHEEL:
             extract_wheel(archive, download.folder, self._cancelled)
         if not has_contents(download.folder, download.contents):
@@ -475,6 +488,7 @@ class CaptionsDownload(QObject):
 
     progress = Signal(object, object)  # bytes past 2 GiB (an int signal stops at 2 GiB)
     preparing = Signal()
+    unpack_progress = Signal(int)
     finished = Signal()
     failed = Signal(str)
 
@@ -529,6 +543,10 @@ class CaptionsDownload(QObject):
         )
         worker.preparing.connect(
             lambda: self._later(worker, self.preparing.emit), Qt.DirectConnection
+        )
+        worker.unpack_progress.connect(
+            lambda pct: self._later(worker, lambda: self.unpack_progress.emit(pct)),
+            Qt.DirectConnection,
         )
         worker.done.connect(on_done, Qt.DirectConnection)
         ThreadCleanup(thread, worker).finished.connect(lambda _t: self._ended(worker, outcome))

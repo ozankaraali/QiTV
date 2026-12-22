@@ -311,6 +311,7 @@ class CaptionsController(QObject):
         self._download: Any = None
         self._percent = 0
         self._unpacking = False
+        self._unpack_percent: Optional[int] = None
         self._loading = False
         self._ready = False
         self._tier = ""
@@ -334,7 +335,6 @@ class CaptionsController(QObject):
         self._slow_since: Optional[float] = None
         self._qwen_writes = True  # Qwen writes the run's language (no specialist does)
         self._offered: set[str] = set()  # 2.9.6: the specialists asked for while QiTV runs
-        self._first_question = False  # the question up is the first one (all the sizes)
         self._last: Optional[tuple[float, float]] = None  # (position, monotonic) last tick
         self._was_waiting = False  # the live picture waited for the captions' distance
         self._floored: Any = None  # the live session holding the captions' distance
@@ -410,7 +410,10 @@ class CaptionsController(QObject):
         self.changed.emit()  # "Automatic (1.7B)" or "(0.6B)": known now
         if self._toggle_waits:
             self._toggle_waits = False
+            self._show("")
             self._toggle()
+        elif self._enabled:
+            self._offer_specialist()
         pending, self._auto_pending = self._auto_pending, None
         if pending is not None and pending is self._target():
             self._come_back_on()  # the same video file still plays: on, if all still holds
@@ -445,8 +448,12 @@ class CaptionsController(QObject):
             self.levels.emit(self._session_key, start_ms, frame_ms, blob)
 
     def status_text(self) -> str:
+        if self._toggle_waits:
+            return translate(PREPARING)
         if self._download is not None and not self._fetching_quietly():
             if self._unpacking:
+                if self._unpack_percent is not None:
+                    return f"{translate(PREPARING)} {self._unpack_percent}%"
                 return translate(PREPARING)
             return translate(DOWNLOADING, percent=self._percent)
         if not self._enabled:
@@ -490,13 +497,35 @@ class CaptionsController(QObject):
         asked = self._asking
         if asked:  # a download's question for them goes too (2.13.4, bug scan #15: its
             # Download turned them on over the track just chosen)
-            self._asking = self._asking_step = self._first_question = False
+            self._asking = self._asking_step = False
             if self._card is not None:
                 self._card.withdraw()
         if self._enabled or self._download is not None:
             self._disable()
         elif asked:
             self.changed.emit()  # (a phone's question closes too)
+
+    def _any_speech_here(self) -> bool:
+        from services.captions import models
+
+        return any(self._here(key) for key in ("small", "large", *models.SPECIALISTS))
+
+    def _active_key(self) -> str:
+        from services.captions.languages import specialist_for
+
+        key = specialist_for(self._language[0])
+        return key if key is not None and self._here(key) else "qwen"
+
+    def _speech_tier_for_load(self) -> str:
+        if self.model() in ("small", "large") and self._here(self.model()):
+            return self.model()
+        if self._here("large") or self._here("small"):
+            if not self._speed_unknown():
+                tier = self._choose_tier()
+                if self._here(tier):
+                    return tier
+            return "large" if self._here("large") else "small"
+        return self._tier or "small"
 
     def _toggle(self) -> None:
         """On or off, as the viewer's toggle, for QiTV's own turning them on again (another
@@ -506,15 +535,61 @@ class CaptionsController(QObject):
             return
         if self._toggle_waits:
             self._toggle_waits = False  # pressed again before the speed was known: off
+            self._show("")
+            self.changed.emit()
             return
-        from services.captions import models
+        from services.captions import models, tier as tier_mod
+        from services.captions.languages import QWEN_LANGUAGES, own_name, specialist_for
 
-        # 2.11.2: what plays decides whether they are translated (the rule for its language),
-        # and with it Automatic's model and its wait for the speed
+        # 2.11.2: what plays decides whether they are translated (the rule for its language).
+        # 2.18: if a known specialist handles the language, use/fetch it directly without forcing
+        # the CPU benchmark or Qwen first (unless Qwen is already installed and can fall back).
         self._resolve_language()
+        specialist = specialist_for(self._language[0])
+        if specialist is not None:
+            if models.installed(specialist):
+                self._enable(self._speech_tier_for_load())
+                return
+            has_qwen_fallback = self._language[0] in QWEN_LANGUAGES and (
+                models.installed("small") or models.installed("large")
+            )
+            if not has_qwen_fallback:
+                missing = models.download_size(specialist)
+                self._tier = self._speech_tier_for_load()
+                self._fetching = specialist
+                if (
+                    missing == 0
+                ):  # all here already, only to be checked and unpacked: nothing to ask
+                    self._start_download()
+                    return
+                if self._card is not None:
+                    self._asking = True
+                    self._asking_step = False
+                    if self._any_speech_here():
+                        question = translate(
+                            SPECIALIST_QUESTION,
+                            language=own_name(self._language[0]),
+                            size=size_text(missing),
+                        )
+                    else:
+                        total_tier = (
+                            self._choose_tier()
+                            if self.model() != "auto" or tier_mod.known_score() is not None
+                            else "small"
+                        )
+                        question = translate(
+                            DOWNLOAD_QUESTION,
+                            size=size_text(missing),
+                            total=size_text(models.full_size(total_tier)),
+                        )
+                    self._question = (question, translate(DOWNLOAD), translate(NOT_NOW))
+                    self._card.ask(*self._question)
+                return
         if self._speed_unknown():
             self._toggle_waits = True  # Automatic picks once the benchmark is done
             self._warm_tier()
+            self._show(self.status_text())
+            self.changed.emit()
             return
         tier = self._choose_tier()
         if models.installed(tier):
@@ -527,17 +602,21 @@ class CaptionsController(QObject):
             return
         if self._card is not None:
             self._asking = True
+            self._asking_step = False
             self._tier = self._fetching = tier
-            self._first_question = True  # its yes is for every language's model too (2.9.6)
-            self._question = (
-                translate(
+            if self._any_speech_here() and self._language[0]:
+                question = translate(
+                    SPECIALIST_QUESTION,
+                    language=own_name(self._language[0]),
+                    size=size_text(missing),
+                )
+            else:
+                question = translate(
                     DOWNLOAD_QUESTION,
                     size=size_text(missing),
                     total=size_text(models.full_size(tier)),
-                ),
-                translate(DOWNLOAD),
-                translate(NOT_NOW),
-            )
+                )
+            self._question = (question, translate(DOWNLOAD), translate(NOT_NOW))
             self._card.ask(*self._question)
 
     # ---- video files ---------------------------------------------------------------------
@@ -561,6 +640,16 @@ class CaptionsController(QObject):
         if self._own_subtitles_shown():
             return
         self._resolve_language()  # 2.11.2: translated (the rule for its language), or not
+        from services.captions.languages import QWEN_LANGUAGES, specialist_for
+
+        specialist = specialist_for(self._language[0])
+        if specialist is not None and self._here(specialist):
+            logger.info("AI captions: on again for a video file, as for the last one")
+            self._enable(self._speech_tier_for_load())
+            self._auto_on = True
+            return
+        if self._language[0] and self._language[0] not in QWEN_LANGUAGES:
+            return
         if self._speed_unknown():  # (before the tier: Automatic's would start the benchmark)
             if self._here("large") or self._here("small"):  # what it takes once known is here
                 self._auto_pending = self._target()
@@ -650,8 +739,16 @@ class CaptionsController(QObject):
         return [(name, own_name(name)) for name in CAPTION_LANGUAGES]
 
     def language(self) -> tuple[str, str]:
-        name, source = self._language
+        name, source = self._language_now()
         return (name or "auto", translate(source))
+
+    def _language_now(self) -> tuple[str, str]:
+        """The language they hear (Qwen's name or "", where it came from). 2.18: off, it is
+        what plays now (the Language and Translate to rows show before they are on); on, the
+        run's."""
+        if not self._enabled:
+            self._resolve_language()
+        return self._language
 
     def set_language(self, name: str) -> None:
         """The viewer's pick for this channel, film or video file, and for a song's folder
@@ -693,21 +790,21 @@ class CaptionsController(QObject):
         from services.captions.mt_languages import MT_LANGUAGES, source_for
         from services.captions.translation_rules import target_for
 
-        heard = self._language[0]
+        heard = self._language_now()[0]
         name = target_for(self._rules(), heard)
         return name if name in MT_LANGUAGES and name != source_for(heard) else ""
 
     def translation_waits(self) -> bool:
         """No language is known yet (Auto, not heard yet): nothing is translated, and no rule
         can be set until it is (the Translate to row waits for it)."""
-        return self._language[0] == ""
+        return self._language_now()[0] == ""
 
     def recent_translations(self) -> list[str]:
         """The languages the viewer's rules translate into, once each, by their own names; not
         the one heard (MiLMMT's names)."""
         from services.captions.translation_rules import used_targets
 
-        return used_targets(self._rules(), self._language[0])
+        return used_targets(self._rules(), self._language_now()[0])
 
     def translate_languages(self) -> list[tuple[str, str]]:
         """The Translate to list's languages, Off aside, as (MiLMMT's name, its own name): the
@@ -718,7 +815,7 @@ class CaptionsController(QObject):
         from services import i18n
         from services.captions.mt_languages import MT_LANGUAGES, app_default, own_name, source_for
 
-        heard = source_for(self._language[0])  # None while not known (or MiLMMT lacks it)
+        heard = source_for(self._language_now()[0])  # None while not known (or MiLMMT lacks it)
         first = self.recent_translations()  # (never the one heard)
         app = app_default(i18n.language())
         if app and app != heard and app not in first:
@@ -802,7 +899,11 @@ class CaptionsController(QObject):
             return
         turned = bool(now) != bool(before)
         switched = False
-        if turned and (self._enabled or self._download is not None):
+        if (
+            turned
+            and (self._enabled or self._download is not None)
+            and self._active_key() == "qwen"
+        ):
             tier = self._choose_tier()
             if tier != self._tier and now and self._enabled and self._here(tier):
                 # R25: Automatic's 0.6B, here, takes over while they go on (the captions written
@@ -891,10 +992,18 @@ class CaptionsController(QObject):
         if name not in MODEL_NAMES:
             return
         self._config_set("ai_captions_model", name)
-        if (self._enabled or self._download is not None) and self._choose_tier() != self._tier:
+        qwen_active = not self._enabled or self._active_key() == "qwen"
+        if (self._enabled and qwen_active or self._fetching in MODEL_NAMES) and (
+            self._choose_tier() != self._tier
+        ):
             self._disable()
             self._toggle()
-        elif self._asking and not self._asking_step and self._choose_tier() != self._fetching:
+        elif (
+            self._asking
+            and not self._asking_step
+            and self._fetching in MODEL_NAMES
+            and self._choose_tier() != self._fetching
+        ):
             # Asked to download another one (2.9, the review: the phone stepped to Faster
             # while the TV asked for the 1.7B, and Download fetched the 1.7B): asked again.
             self._asking = False
@@ -1189,7 +1298,6 @@ class CaptionsController(QObject):
         if not self._asking:
             return
         self._asking = self._asking_step = False
-        first, self._first_question = self._first_question, False
         if not yes:
             from services.captions.models import TRANSLATION_KEY
 
@@ -1199,13 +1307,12 @@ class CaptionsController(QObject):
             self.changed.emit()  # the question is gone (a phone's closes too)
             self._offer_translation()  # 2.10: one picked while this one was up
             return
-        if first:  # 2.9.6, the owner: asked once, the sizes said; each language's comes alone
-            self._config_set(_LANGUAGE_MODELS_OK, True)
         self._start_download()
 
     def _start_download(self) -> None:
         self._percent = 0
         self._unpacking = False
+        self._unpack_percent = None
         leaving = self._leaving_download
         if leaving is not None and leaving.running():
             # A cancelled one still ends its current request: this one starts after it (two
@@ -1227,6 +1334,9 @@ class CaptionsController(QObject):
             lambda done, total: self._on_download_progress(download, done, total)
         )
         download.preparing.connect(lambda: self._on_download_preparing(download))
+        download.unpack_progress.connect(
+            lambda pct: self._on_download_unpack_progress(download, pct)
+        )
         download.finished.connect(lambda: self._on_downloaded(download))
         download.failed.connect(lambda reason: self._on_download_failed(download, reason))
         self._download = download
@@ -1250,14 +1360,24 @@ class CaptionsController(QObject):
             return
         self._percent = 100
         self._unpacking = True
+        self._unpack_percent = None
         self._show_download()
         self.changed.emit()
+
+    def _on_download_unpack_progress(self, download: Any, percent: int) -> None:
+        if download is not self._download:
+            return
+        if percent != self._unpack_percent:
+            self._unpack_percent = percent
+            self._show_download()
+            self.changed.emit()
 
     def _on_downloaded(self, download: Any) -> None:
         if self._left(download):
             return
         self._disk.clear()
         self._unpacking = False
+        self._unpack_percent = None
         self._download = None
         from services.captions.models import EXTRAS, SPECIALISTS, TRANSLATION_KEY, UPDATES
 
@@ -1267,17 +1387,26 @@ class CaptionsController(QObject):
             self.changed.emit()
             return
         if self._fetching in (*EXTRAS.values(), *UPDATES.values()):
-            self._extra_arrived()  # 2.17.7: Turkish spelling; 2.13.2: a new graph
+            self._extra_arrived()  # 2.13.2: a new graph; 2.16: newer Turkish files
             return
         if self._fetching in SPECIALISTS:  # 2.9.6: a language's own model is here
             if self._enabled:
                 self._reload()
             else:
-                self.changed.emit()
+                self._show("")
+                self._enable(self._speech_tier_for_load())
             return
-        if self._enabled:  # Automatic's step down, fetched while the 1.7B captioned
-            if self.model() == "auto" and self._fetching != self._tier:
+        if self._enabled:
+            if (
+                self.model() == "auto"
+                and self._fetching == "small"
+                and self._tier == "large"
+                and self._here("large")
+            ):
                 self._switch(self._fetching)
+            elif self._active_key() == "qwen" and self._fetching == self._choose_tier():
+                self._tier = self._fetching
+                self._reload()
             else:
                 self.changed.emit()  # the viewer chose a model meanwhile: theirs stays
             return
@@ -1290,6 +1419,7 @@ class CaptionsController(QObject):
         self._disk.clear()
         self._download = None
         self._unpacking = False
+        self._unpack_percent = None
         if not self._enabled:  # else the captions show on (a step down's download failed)
             self._show("")
         from services.captions.download import CANCELLED
@@ -1343,10 +1473,9 @@ class CaptionsController(QObject):
             self._offer_specialist()
         self.changed.emit()
 
-    # ---- 2.12.1: what a language's model brings beside it (2.17.7: Turkish spelling) --------
+    # ---- 2.12.1: what a language's model brings beside it -----------------------------------
     def _fetch_extra(self, key: str) -> None:
-        """The model of `key` is here; what came with its download since (models.EXTRAS: 2.17.7,
-        the Turkish spelling model, for an install from before it; 2.13.2, models.UPDATES: the
+        """The model of `key` is here; what came with its download since (models.UPDATES: the
         translation model's new graph, for one with the old; 2.16: the Hub's newer files of the
         Turkish model) comes unasked, once while QiTV runs, when nothing else asks or downloads
         (else at the next start). The model writes meanwhile."""
@@ -1364,17 +1493,11 @@ class CaptionsController(QObject):
 
     def _extra_arrived(self) -> None:
         """An automatic model update arrived: the model reads it at its next load (nothing
-        starts again for it). 2.17.7: the Turkish spelling model came: the captions process
-        reads "de/da" with it from the next line, without starting again. What was wanted
-        meanwhile (a translation's model, a language's own) is asked for, or comes, now."""
+        starts again for it). What was wanted meanwhile (a translation's model, a language's own)
+        is asked for, or comes, now."""
         from services.captions import models
 
-        if self._fetching == models.TURKISH_SPELLING_KEY:
-            logger.info("AI captions: the Turkish spelling model is here")
-            if self._enabled and self._process.running():
-                folder = models.model_paths(self._tier).turkish_spelling
-                self._process.send("turkish_spelling", str(folder))
-        elif self._fetching == models.TURKISH_UPDATE_KEY:
+        if self._fetching == models.TURKISH_UPDATE_KEY:
             logger.info(
                 "AI captions: the Turkish model's newest files are here (from its next load)"
             )
@@ -1387,44 +1510,24 @@ class CaptionsController(QObject):
         self.changed.emit()
 
     def _extra_failed(self, reason: str) -> bool:
-        """The Turkish spelling model (2.17.7) didn't come, alone or after the model's own
-        files: only the log says so, it isn't fetched again while QiTV runs, and the model writes
-        Turkish without it (from now on, when its own files came). False when more than it
-        failed. 2.13.2: the translation model's new graph alike: it translates with the one it
-        has."""
+        """An automatic update didn't come: only the log says so, it isn't fetched again while
+        QiTV runs, and the model reads with what it has. False when more than an update failed."""
         from services.captions import models
         from services.captions.download import CANCELLED
 
         fetching = self._fetching
-        if fetching in models.UPDATES.values():
-            if reason != CANCELLED:
-                logger.warning(
-                    "AI captions: %s did not download (%s); it reads with what it has",
-                    (
-                        "the Turkish model's newest files"
-                        if fetching == models.TURKISH_UPDATE_KEY
-                        else "the translation model's new graph"
-                    ),
-                    reason,
-                )
-            self.changed.emit()
-            return True
-        if fetching in models.EXTRAS.values():
-            extra = fetching
-        elif fetching in models.EXTRAS and self._here(fetching):
-            extra = models.EXTRAS[fetching]
-        else:
+        if fetching not in models.UPDATES.values():
             return False
         if reason != CANCELLED:
             logger.warning(
-                "AI captions: the Turkish spelling model did not download (%s); “de/da” stays "
-                "as the Turkish model writes it",
+                "AI captions: %s did not download (%s); it reads with what it has",
+                (
+                    "the Turkish model's newest files"
+                    if fetching == models.TURKISH_UPDATE_KEY
+                    else "the translation model's new graph"
+                ),
                 reason,
             )
-            self._offered.add(extra)
-            if extra != fetching and self._enabled:
-                self._reload()  # the model's own files came: it writes Turkish now
-                return True
         self.changed.emit()
         return True
 
@@ -1492,15 +1595,23 @@ class CaptionsController(QObject):
             lead = min(lead, self._lead_sent)  # (a raise it isn't given yet stays so)
         self._lead_sent = lead
         self._loading, self._ready = True, False
+        active = self._active_key()
+        has_qwen = bool(self._tier and self._here(self._tier))
         self._process.start(
             {
                 "runtime": str(runtime) if runtime is not None else None,
-                "model": {
-                    "conv_frontend": str(paths.conv_frontend),
-                    "encoder": str(paths.encoder),
-                    "decoder": str(paths.decoder),
-                    "tokenizer": str(paths.tokenizer),
-                },
+                "model": (
+                    {
+                        "conv_frontend": str(paths.conv_frontend),
+                        "encoder": str(paths.encoder),
+                        "decoder": str(paths.decoder),
+                        "tokenizer": str(paths.tokenizer),
+                    }
+                    if has_qwen
+                    else None
+                ),
+                "active": active,
+                "lazy_qwen": active != "qwen",
                 "vad": str(paths.vad),
                 # the specialists that are here (2.9.6: each comes once its language is wanted)
                 "turkish": self._folder("turkish", paths.turkish),  # our Turkish Parakeet TDT
@@ -1508,12 +1619,6 @@ class CaptionsController(QObject):
                 "turkish_encoder": self._folder("turkish", paths.turkish_encoder),
                 "turkish_decoder": self._folder("turkish", paths.turkish_decoder),
                 "turkish_joiner": self._folder("turkish", paths.turkish_joiner),
-                # 2.17.7: its spelling model, once here beside it (an older child ignores it)
-                "turkish_spelling": (
-                    self._folder(models.TURKISH_SPELLING_KEY, paths.turkish_spelling)
-                    if self._here(models.TURKISH_KEY)
-                    else None
-                ),
                 "european": self._folder("european", paths.european),  # 2.9.3: Parakeet
                 "cohere": self._folder("cohere", paths.cohere),  # 2.9.3: Cohere Transcribe
                 # 2.10: the language they are translated into, and its model once it is here
@@ -1589,12 +1694,17 @@ class CaptionsController(QObject):
     def _offer_specialist(self) -> None:
         """2.9.6: the run's language is written best by a model that isn't here: asked for
         once while QiTV runs, on the TV and every phone (Qwen writes the language meanwhile,
-        where it knows it). 2.12.1: one that is here gets what came with it since, unasked."""
+        where it knows it). 2.16: one that is here gets its newer Hub files unasked. 2.18: if
+        the viewer switches from a specialist-only install to Auto or a Qwen language, offer
+        Qwen."""
         from services.captions import models
         from services.captions.languages import own_name, specialist_for
 
         key = specialist_for(self._language[0])
-        if key is None or not self._enabled:
+        if not self._enabled:
+            return
+        if key is None:
+            self._offer_qwen()
             return
         if self._here(key):
             self._fetch_extra(key)
@@ -1609,9 +1719,8 @@ class CaptionsController(QObject):
             return
         self._offered.add(key)
         self._fetching = key
-        if missing == 0 or self._config_get(_LANGUAGE_MODELS_OK, False):
-            # here already (only to be checked and unpacked), or the first question's yes was
-            # for it too: it downloads while Qwen writes, the row says how far
+        if missing == 0:
+            # here already (only to be checked and unpacked): finishes while captions run
             self._start_download()
             return
         self._asking = self._asking_step = True  # QiTV's own question: every phone hears it
@@ -1622,6 +1731,45 @@ class CaptionsController(QObject):
             translate(DOWNLOAD),
             translate(NOT_NOW),
         )
+        self._card.ask(*self._question)
+
+    def _offer_qwen(self) -> None:
+        """2.18: on a specialist-only install without Qwen, switching to Auto or a language
+        without a specialist asks once to download the Qwen tier."""
+        from services.captions import models
+        from services.captions.languages import own_name
+
+        if self._here("small") or self._here("large"):
+            return
+        if self._asking or self._download is not None or self._card is None:
+            return
+        if self._speed_unknown():
+            self._warm_tier()
+            return
+        tier = self._choose_tier()
+        if tier in self._offered:
+            return
+        try:
+            missing = models.download_size(tier)
+        except models.Unsupported:
+            return
+        self._offered.add(tier)
+        self._fetching = tier
+        if missing == 0:
+            self._start_download()
+            return
+        self._asking = self._asking_step = True
+        if self._language[0]:
+            question = translate(
+                SPECIALIST_QUESTION, language=own_name(self._language[0]), size=size_text(missing)
+            )
+        else:
+            question = translate(
+                DOWNLOAD_QUESTION,
+                size=size_text(missing),
+                total=size_text(models.full_size(tier)),
+            )
+        self._question = (question, translate(DOWNLOAD), translate(NOT_NOW))
         self._card.ask(*self._question)
 
     def _reload(self) -> None:

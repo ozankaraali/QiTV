@@ -16,9 +16,6 @@ guessed, read_on),
 lines are translated into, MiLMMT's name, None off; the translation model's folder when it came
 after the load; the load's "translate_to" and "translation" start them), ("levels", on) (Plan 4:
 a film's run sends its sound's band levels too, for the audio screen's Stage),
-("turkish_spelling", folder) (2.17.7: the Turkish spelling model, services.captions.de_da,
-downloaded since the load; the load's "turkish_spelling" names one already here; 2.17.8: with
-it the Turkish model listens again at the words it doubts, services.captions.doubt),
 ("translate_lead", seconds) (2.13.1: the lead a line's translation has; the load's
 "translate_lead" too), ("stop",), ("quit",).
 From it: ("ready",), ("failed", reason), ("caption", run, start, end, text[, parts[, original]])
@@ -56,8 +53,6 @@ from typing import Any, Optional, Sequence
 import urllib.request
 
 from services.captions import (
-    de_da,
-    doubt,
     guards,
     known_words,
     numbers_tr,
@@ -165,9 +160,6 @@ _IDLE_S = 0.25  # the growing writer looks at the picture this often when no sou
 FAST_RATE = 1.25
 LINE_LEVEL = logging.DEBUG  # each caption line is logged at this level (2026-11-08)
 DEADLINE_MARGIN_S = 0.3  # 2.10: a line's translation is done this long before the line shows
-SPELLING_MARGIN_S = 0.3  # 2.17.7: and a Turkish line's “de/da” reading (`_Run._spelled`)
-SPELLING_CONTEXT_S = 10.0  # which reads a line after the one that ended this long before it
-LISTENING_LEAVES_S = 0.3  # 2.17.8: listening again leaves the line's “de/da” reading this long
 # 2.13.1: a line is translated with the one before (into a target with he and she) when that
 # one ended at most this long before it started: the same scene
 CONTEXT_GAP_S = 10.0
@@ -234,60 +226,42 @@ class _Model:
         self.slow_to_translate = bool(spec.get("slow_to_translate"))
         self._sherpa = sherpa_onnx
         self._threads = threads
-        # Without a model (the packaged smoke test's probe): the sound, the clock and the
-        # detector alone; each piece is reported instead of written.
-        self.has_model = bool(paths)
         self._qwen_paths = paths
+        self._qwen_lazy = bool(spec.get("lazy_qwen"))
+        self._qwen_failed = False
+        self._turkish_failed = False
+        self._swap_lock = threading.Lock()
+        active = spec.get("active")
         turkish = spec.get("turkish")
+        parakeet_tr = os.environ.get("QITV_TURKISH_PARAKEET_DIR", "").strip()
+        turkish_folder = Path(parakeet_tr) if parakeet_tr else (Path(turkish) if turkish else None)
+        self._turkish_folder = turkish_folder
+        self._turkish_files = (
+            {}
+            if (parakeet_tr or turkish_folder is None)
+            else {
+                part: spec[f"turkish_{part}"]
+                for part in ("encoder", "decoder", "joiner")
+                if spec.get(f"turkish_{part}")
+            }
+        )
+        self._folders = {name: Path(spec[name]) for name in (_COHERE, _EUROPEAN) if spec.get(name)}
+        # Without a model or specialist (the packaged smoke test's probe): the sound, the clock
+        # and the detector alone; each piece is reported instead of written.
+        self.has_model = bool(paths or turkish_folder or self._folders)
         self.names = {_QWEN: _folder_name(Path(paths["encoder"]).parent if paths else None)}
-        self.recognizer: Any = self._new_qwen() if paths else None
+        if turkish_folder is not None:
+            self.names[_TURKISH_ROLE] = _folder_name(turkish_folder)
+        self.names.update({name: _folder_name(folder) for name, folder in self._folders.items()})
+        self.recognizer: Any = self._new_qwen() if (paths and not self._qwen_lazy) else None
         self.turkish: Any = None
         self.moonshine = False
         self.beam = None
-        self.spelling: Any = None  # 2.17.7: reads "de/da" (services.captions.de_da), once here
-        self.doubt: Any = None  # 2.17.8: with it, where to listen again (services.captions.doubt)
-        self._known = None
-        parakeet_tr = os.environ.get("QITV_TURKISH_PARAKEET_DIR", "").strip()
-        turkish_folder = Path(parakeet_tr) if parakeet_tr else (Path(turkish) if turkish else None)
-        if paths and turkish_folder is not None:
-            # QiTV's own Turkish Parakeet TDT 0.6B (models.TURKISH_FILES), read via sherpa-onnx's
-            # NeMo transducer with native 80 ms word timestamps; one that does not load leaves
-            # Turkish to Qwen (never failing the whole process).
-            self.names[_TURKISH_ROLE] = _folder_name(turkish_folder)
-            try:
-                files = (
-                    {}
-                    if parakeet_tr
-                    else {
-                        part: spec[f"turkish_{part}"]
-                        for part in ("encoder", "decoder", "joiner")
-                        if spec.get(f"turkish_{part}")
-                    }
-                )
-                # 2026-12-12: with the Turkish word list, a word nobody has is read again
-                self._known = known_words.load()
-                # 2.17.10: with its attention decoder here, that writes the words
-                # (services.captions.parakeet_chain; the model reads as before without it)
-                self.beam = self.turkish = ParakeetReader(
-                    sherpa_onnx,
-                    turkish_folder,
-                    threads=min(2, threads),
-                    files=files,
-                    known=self._known,
-                    attention=parakeet_chain.folder_for(turkish_folder),
-                )
-                self.moonshine = True
-            except Exception as error:
-                self.drop_turkish("did not load", error)
-            self.use_spelling(spec.get("turkish_spelling"))
-        # 2.9.3: the specialists, each loaded once a run's language needs it (in its own thread;
-        # Qwen writes meanwhile): Cohere Transcribe for its 14 languages, told the language,
-        # and NVIDIA's Parakeet TDT 0.6B v3 for the other European ones. Qwen still tells the
-        # language, and writes the rest. Both at once would hold some 4 GB.
-        self._folders = {
-            name: Path(spec[name]) for name in (_COHERE, _EUROPEAN) if paths and spec.get(name)
-        }
-        self.names.update({name: _folder_name(folder) for name, folder in self._folders.items()})
+        self._known: Any = None
+        if turkish_folder is not None and active in (None, "", _TURKISH_ROLE):
+            self._load_turkish()
+        # 2.9.3: the specialists, each loaded once a run's language needs it (in its own thread);
+        # 2.18: holding only the active model in RAM.
         self.cohere: Any = None
         self.european: Any = None
         self._loading: dict[str, threading.Event] = {}
@@ -314,9 +288,106 @@ class _Model:
                 self.decode(array("f", bytes(16000 * 4)), "")
             if self.beam is not None:
                 try:
-                    self.beam.warm()  # (silence is skipped: a quiet tone; 2.12.1: the LM loads)
+                    self.beam.warm()  # (silence is skipped: a quiet tone)
                 except Exception as error:
                     self.drop_turkish("did not load", error)
+            if active in self._folders:
+                done = self._loading.setdefault(active, threading.Event())
+                self._load(active, done)
+
+    def _load_turkish(self) -> bool:
+        """Instantiate ParakeetReader from `_turkish_folder` without warming it yet."""
+        if self._turkish_folder is None:
+            return False
+        try:
+            # 2026-12-12: with the Turkish word list, a word nobody has is read again
+            self._known = known_words.load()
+            # 2.17.10: with its attention decoder here, that writes the words
+            # (services.captions.parakeet_chain; the model reads as before without it)
+            self.beam = self.turkish = ParakeetReader(
+                self._sherpa,
+                self._turkish_folder,
+                threads=min(2, self._threads),
+                files=self._turkish_files,
+                known=self._known,
+                attention=parakeet_chain.folder_for(self._turkish_folder),
+            )
+            self.moonshine = True
+            return True
+        except Exception as error:
+            self.drop_turkish("did not load", error)
+            return False
+
+    def _release_others(self, keep: str) -> None:
+        """2.18: keep at most one heavy speech model in RAM when switching languages."""
+        if keep != _QWEN and self.recognizer is not None:
+            self.recognizer = None
+        if keep != _TURKISH_ROLE and self.turkish is not None:
+            self.beam = self.turkish = None
+            self.moonshine = False
+        for role in (_COHERE, _EUROPEAN):
+            if role != keep and getattr(self, role, None) is not None:
+                setattr(self, role, None)
+                self._loading.pop(role, None)
+
+    def can_turkish(self) -> bool:
+        """The Turkish model's folder is here and did not fail to load."""
+        return bool(
+            getattr(self, "_turkish_folder", None) is not None
+            and not getattr(self, "_turkish_failed", False)
+        )
+
+    def ensure_turkish(self) -> bool:
+        """Load and warm the Turkish model on demand and release other speech models."""
+        if self.beam is not None:
+            return True
+        if getattr(self, "_turkish_folder", None) is None or getattr(
+            self, "_turkish_failed", False
+        ):
+            return False
+        with self._swap_lock:
+            if self.beam is not None:
+                return True
+            if getattr(self, "_turkish_folder", None) is None or getattr(
+                self, "_turkish_failed", False
+            ):
+                return False
+            if not self._load_turkish():
+                return False
+            try:
+                self.beam.warm()
+            except Exception as error:
+                self.drop_turkish("did not load", error)
+                return False
+            self._release_others(_TURKISH_ROLE)
+            return True
+
+    def _ensure_qwen(self) -> Any:
+        """Load and warm Qwen on demand (when `lazy_qwen` skipped startup load) and release
+        other speech models."""
+        if self.recognizer is not None:
+            return self.recognizer
+        if not getattr(self, "_qwen_paths", None) or getattr(self, "_qwen_failed", False):
+            return None
+        with self._swap_lock:
+            if self.recognizer is not None:
+                return self.recognizer
+            if not getattr(self, "_qwen_paths", None) or getattr(self, "_qwen_failed", False):
+                return None
+            try:
+                rec = self._new_qwen()
+                stream = rec.create_stream()
+                stream.set_option("max_new_tokens", "16")
+                stream.accept_waveform(16000, array("f", bytes(16000 * 4)))
+                rec.decode_stream(stream)
+                self.recognizer = rec
+                self._release_others(_QWEN)
+                logger.info("AI captions: %s is loaded", self.name(_QWEN))
+            except Exception as error:
+                self._qwen_failed = True
+                logger.warning("AI captions: Qwen3-ASR did not load: %s", type(error).__name__)
+                return None
+            return self.recognizer
 
     def drop_turkish(self, what: str, error: BaseException) -> None:
         """Our Turkish Parakeet writes no more, for the process's life: Qwen writes Turkish."""
@@ -326,94 +397,9 @@ class _Model:
             type(error).__name__,
             error,
         )
+        self._turkish_failed = True
         self.beam = self.turkish = None
         self.moonshine = False
-
-    def use_spelling(self, folder: Optional[str]) -> None:
-        """2.17.7: the Turkish spelling model in `folder` (models.TURKISH_SPELLING_FILES: it came
-        with the Turkish model, or alone since the load) reads "de/da" from the next line. One
-        that is not there or does not load leaves the lines as the Turkish model writes them."""
-        if self.turkish is None or not folder or self.spelling is not None:
-            return
-        known = self._known
-        self.spelling = de_da.load(Path(folder), known.common if known is not None else None)
-        # 2.17.8: and it says where the Turkish model listens again (services.captions.doubt)
-        each = getattr(getattr(self.spelling, "scorer", None), "each", None)
-        if callable(each) and known is not None and not doubt.switched_off():
-            self.doubt = doubt.Doubt(self.spelling.tokenizer, each, known)
-
-    def listened(
-        self,
-        text: str,
-        first: float,
-        end: float,
-        sound: Any,
-        until: Optional[float],
-        before: str = "",
-        after: str = "",
-    ) -> str:
-        """2.17.8: a Turkish line said from `first` to `end` with each real word the spelling
-        model doubts listened to again (`sound(lo, hi)`: that stretch of the run's sound, and
-        where it begins) and written as heard where the line reads better so, between the
-        line `before` it and the words `after` it; as far as there is time until `until`.
-        One that fails listens no more."""
-        reader, check = self.turkish, getattr(self, "doubt", None)
-        read_after = getattr(reader, "read_after", None)
-        if check is None or not callable(read_after):
-            return text
-
-        def listen(lo: float, hi: float) -> Optional[list[tuple[str, float, float]]]:
-            got = sound(lo, hi)
-            if got is None:
-                return None
-            at, samples = got
-            return [(w.text, at + w.start, at + w.end) for w in read_after(samples, doubt.LEAD_S)]
-
-        try:
-            return str(check.fix(text, first, end, listen, until, before, after))
-        except Exception as error:
-            self.doubt = None
-            logger.warning(
-                "AI captions: listening again at doubted words failed (%s: %s); lines stay as "
-                "first heard",
-                type(error).__name__,
-                error,
-            )
-            return text
-
-    def relistened(self) -> int:
-        """How many second listenings at doubted words were made so far."""
-        return int(getattr(getattr(self, "doubt", None), "listened", 0))
-
-    def reheard(self) -> int:
-        """How many words they replaced."""
-        return int(getattr(getattr(self, "doubt", None), "replaced", 0))
-
-    def spelled(self, text: str, until: Optional[float], before: str = "") -> str:
-        """A Turkish line with each "de/da" that was said as a word written apart, as far as
-        there is time until `until` (time.monotonic); `before` is the line said just before it.
-        One that fails reads no more."""
-        spelling = self.spelling
-        if spelling is None:
-            return text
-        try:
-            return str(spelling.fix(text, until, before))
-        except Exception as error:
-            self.spelling = None
-            logger.warning(
-                "AI captions: the Turkish spelling model failed (%s: %s); “de/da” stays as written",
-                type(error).__name__,
-                error,
-            )
-            return text
-
-    def weighed(self) -> int:
-        """How many attached "de/da" the spelling model read so far."""
-        return int(getattr(self.spelling, "checked", 0))
-
-    def apart(self) -> int:
-        """How many of them it wrote apart."""
-        return int(getattr(self.spelling, "split", 0))
 
     def name(self, part: str) -> str:
         """The model of a part (_QWEN, _TURKISH_ROLE, ...) as the log names it."""
@@ -522,7 +508,9 @@ class _Model:
             stream = recognizer.create_stream()  # warm up, as the others at load
             stream.accept_waveform(16000, array("f", bytes(16000 * 4)))
             recognizer.decode_stream(stream)
-            setattr(self, name, recognizer)
+            with self._swap_lock:
+                setattr(self, name, recognizer)
+                self._release_others(name)
             logger.info("AI captions: %s is loaded", name)
         except Exception as error:  # Qwen goes on writing its languages
             logger.warning("AI captions: %s did not load: %s", name, type(error).__name__)
@@ -559,6 +547,11 @@ class _Model:
     def decode(self, samples: array, language: str, fast: bool = False) -> str:
         """`samples` read by the model that writes `language` (`wrote` names it after); `fast`
         (the picture plays faster than FAST_RATE): our beam narrowed to its best path alone."""
+        if language == TURKISH:
+            if self.beam is None and not getattr(self, "_turkish_failed", False):
+                ensure_tr = getattr(self, "ensure_turkish", None)
+                if callable(ensure_tr):
+                    ensure_tr()
         beam = self.beam  # (once: a failure on the stream's thread lets it go, `drop_turkish`)
         if language == TURKISH and beam is not None:
             self._wrote.name = self.name(_TURKISH_ROLE)
@@ -587,6 +580,9 @@ class _Model:
             if not drifted or not self.has_qwen() or language not in QWEN_LANGUAGES:
                 return text
         recognizer = self.recognizer
+        if recognizer is None:
+            ensure_q = getattr(self, "_ensure_qwen", None)
+            recognizer = ensure_q() if callable(ensure_q) else None
         if recognizer is None:
             return ""  # Qwen did not load: no caption for this piece
         self._wrote.name = self.name(_QWEN)
@@ -670,10 +666,6 @@ class _Run:
                 "decoded",
                 "refused",
                 "bridged",
-                "weighed",
-                "apart",
-                "relistened",
-                "reheard",
             )
         }
         from services.captions.decoder import AudioDecoder
@@ -750,8 +742,7 @@ class _Run:
     # ---- what became of the sound (2026-12-11) ----------------------------------------
     def _of_model(self, name: str) -> int:
         """A count the model keeps (`forgot`, `guarded`, `again`, `replaced`, `bridged`,
-        `weighed`, `apart`, `relistened`, `reheard`, `decoded`, `refused`), 0 when it keeps
-        none."""
+        `decoded`, `refused`), 0 when it keeps none."""
         counted = getattr(getattr(self, "model", None), name, None)
         return int(counted()) if callable(counted) else 0
 
@@ -806,15 +797,6 @@ class _Run:
             refused = self._of_model("refused") - self._before.get("refused", 0)
             text += f"; the attention decoder wrote {_counted(decoded, 'reading')}"
             text += f", {refused} left as the transducer's" if refused else ""
-        weighed = self._of_model("weighed") - self._before.get("weighed", 0)
-        if weighed > 0:  # (2.17.7: the spelling model read them; a model loaded mid-run counts)
-            apart = self._of_model("apart") - self._before.get("apart", 0)
-            text += f"; “de/da” read on {_counted(weighed, 'word')}, {apart} written apart"
-        relistened = self._of_model("relistened") - self._before.get("relistened", 0)
-        if relistened > 0:  # (2.17.8: real words the spelling model doubted)
-            reheard = self._of_model("reheard") - self._before.get("reheard", 0)
-            text += f"; listened again at doubted words {_counted(relistened, 'time')}, "
-            text += f"{_counted(reheard, 'word')} replaced"
         forgot = self._of_model("forgot") - self._before["forgot"]
         writer = getattr(self, "writer", None)
         brief = self.cutter.brief + (writer.cutter.brief if writer is not None else 0)
@@ -868,7 +850,9 @@ class _Run:
         if getattr(self, "writer", None) is not None or self.language != TURKISH:
             return
         if not getattr(self.model, "moonshine", False):
-            return
+            ensure_tr = getattr(self.model, "ensure_turkish", None)
+            if not (callable(ensure_tr) and ensure_tr()):
+                return
         self.blocks = queue.Queue()  # its own: none of the sound of a writer before it
         has_timestamps = callable(
             getattr(getattr(self.model, "beam", None), "transcribe_words", None)
@@ -1115,56 +1099,8 @@ class _Run:
             if piece.split:
                 text = unfinished(text)
             if self.language == TURKISH and self.model.turkish is not None:
-                sound = doubt.Sound.of(piece.start, piece.samples).between
-                text = self._listened(text, piece.start, piece.start, piece.end, sound)
                 text = numbers_tr.written(self.sentence_case(text, piece.start, piece.end))
-                text = self._spelled(text, piece.start, piece.end)
             self._write(name, heard, text, piece.start, piece.end, voiced=piece.voiced)
-
-    def _spelled(self, text: str, start: float, end: float) -> str:
-        """2.17.7: a Turkish line of the sound [start, end) with each "de/da" that was said as a
-        word written apart (the model's `spelled`), while that is done SPELLING_MARGIN_S before
-        the picture gets to the line's first word: a line is never late for its spelling. The
-        line before it, as it showed, is read with it when it ended no more than
-        SPELLING_CONTEXT_S earlier (a short line alone says too little)."""
-        model = getattr(self, "model", None)
-        if getattr(model, "spelling", None) is None:
-            return text
-        text = str(model.spelled(text, self._until(start), self._line_before(start)))
-        self._shown = (text, end)
-        return text
-
-    def _line_before(self, start: float) -> str:
-        """The line shown before one that starts at `start`, when it ended no more than
-        SPELLING_CONTEXT_S earlier (the spelling model reads a line after it)."""
-        last = getattr(self, "_shown", None)
-        return last[0] if last is not None and start - last[1] <= SPELLING_CONTEXT_S else ""
-
-    def _until(self, start: float) -> Optional[float]:
-        """When (time.monotonic) the spelling model's work on a line that starts at `start`
-        must be done: SPELLING_MARGIN_S before the picture gets to its first word."""
-        viewer = getattr(self, "viewer", None)
-        if not viewer:
-            return None
-        rate = max(1.0, float(viewer[1])) if len(viewer) > 1 else 1.0
-        left = (start + FIRST_WORD_S - float(viewer[0])) / rate
-        return time.monotonic() + left - SPELLING_MARGIN_S
-
-    def _listened(
-        self, text: str, start: float, first: float, end: float, sound: Any, after: str = ""
-    ) -> str:
-        """2.17.8: a Turkish line as the model wrote it (it starts at `start`; its words are
-        said from `first` to `end`) with each real word the spelling model doubts listened to
-        again and written as heard (the model's `listened`), while that is done in time: a
-        line is never late for it. `sound(lo, hi)` gives that stretch of the run's sound;
-        `after` is what follows the line, as far as it is read."""
-        model = getattr(self, "model", None)
-        if getattr(model, "doubt", None) is None:
-            return text
-        until, before = self._until(start), self._line_before(start)
-        if until is not None:
-            until -= LISTENING_LEAVES_S
-        return str(model.listened(text, first, end, sound, until, before, after))
 
     def sentence_case(self, text: str, start: float, end: float) -> str:
         """A Turkish line with a capital where a sentence starts (the run's first line, after a
@@ -1186,7 +1122,6 @@ class _Run:
         writer, blocks = self.writer, self.blocks
         assert writer is not None
         name = self._writer_name(TURKISH)
-        recent = doubt.Sound()  # 2.17.8: the sound a doubted word is listened to again in
         while not self.stopped.is_set() and self.writer is writer:
             try:
                 batch = [blocks.get(timeout=_IDLE_S)]
@@ -1206,7 +1141,6 @@ class _Run:
             try:
                 for at, floats in sound:
                     seconds += len(floats) / 16000
-                    recent.add(at, floats)
                     writer.push(at, floats)
                 lines = writer.work()
             except Exception as error:
@@ -1227,27 +1161,16 @@ class _Run:
             if seconds:
                 took = time.perf_counter() - started
                 self.rtf = 0.95 * self.rtf + 0.05 * (took / max(0.01, seconds))
-            for at_line, (text, start, end) in enumerate(lines):
+            for text, start, end in lines:
                 text = guards.clean(text)
                 if not text:
                     self._dropped(GUARDED, start, end)
                 elif not text_language.written_in(text, TURKISH):
                     self._dropped(OTHER_LETTERS, start, end)
                 else:
-                    # 2.17.8: a real word the spelling model doubts is listened to again, the
-                    # line read with what follows it (the next line, or what is read past it)
-                    after = (
-                        lines[at_line + 1][0]
-                        if at_line + 1 < len(lines)
-                        else " ".join(getattr(writer, "ahead", list)())
-                    )
-                    said = self._listened(
-                        text, start, start + FIRST_WORD_S, end, recent.between, after
-                    )
                     # a capital after a sentence end or a pause (the model starts a sentence
                     # after a pause in lower case at times)
-                    shown = numbers_tr.written(self.sentence_case(said, start, end))
-                    shown = self._spelled(shown, start, end)  # 2.17.7: a said "de/da" apart
+                    shown = numbers_tr.written(self.sentence_case(text, start, end))
                     # (the owner's field tests compare what it heard with what shows)
                     self._write(name, text, shown, start, end, until=start + 0.5)
             if None in batch:
@@ -1874,14 +1797,6 @@ def _serve(link: _Link) -> None:
             translation.set(message[1], message[2] if len(message) > 2 else None)
         elif kind == "translate_lead":  # 2.13.1: the GUI's lead for a line's translation
             translation.set_lead(message[1])
-        elif kind == "turkish_spelling":  # 2.17.7: downloaded since the load
-            if model is not None:
-                threading.Thread(  # (the commands, the picture's place among them, go on)
-                    target=model.use_spelling,
-                    args=(str(message[1]),),
-                    name="qitv-captions-spelling",
-                    daemon=True,
-                ).start()
         elif kind == "stop":
             if run is not None:
                 run.stop()

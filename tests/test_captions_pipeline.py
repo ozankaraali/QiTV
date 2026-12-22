@@ -2543,7 +2543,6 @@ class StepDownTests(unittest.TestCase):
             "small": True,
             "large": True,
             "turkish": True,
-            "turkish_spelling": True,  # 2.17.7: the Turkish spelling model
             "turkish_update": True,  # 2.16: the Hub's newer files of it (none newer)
             "european": True,
             "cohere": True,
@@ -2614,9 +2613,8 @@ class StepDownTests(unittest.TestCase):
         self.assertTrue(self.loaded[-1]["turkish"].endswith("qitv-asr-tr-parakeet"))  # ... with it
         self.assertEqual(self.captions._tier, "large")  # the same Qwen
 
-    def test_after_the_first_questions_yes_a_languages_model_comes_unasked(self):
-        # 2.9.6, the owner: say once what may come (880 MB to start, up to 3.3 GB), then each
-        # language's model downloads as its language plays.
+    def test_a_languages_model_still_asks_even_with_old_config_flag(self):
+        # 2.18: never silently auto-download other specialists even if legacy config set True.
         from unittest import mock
 
         self.config["ai_captions_language_models"] = True
@@ -2626,7 +2624,8 @@ class StepDownTests(unittest.TestCase):
         self.captions._start_download = lambda: started.append(self.captions._fetching)
         with mock.patch("services.captions.models.download_size", return_value=1_700_000_000):
             self.captions._offer_specialist()
-        self.assertEqual((self.card.asked, started), ([], ["cohere"]))
+        self.assertEqual((len(self.card.asked), started), (1, []))
+        self.assertIn("1.7 GB", self.card.asked[0][0])
 
     # ---- 2.16: our models' newest files, from the Hub --------------------------------------
     def test_the_hub_is_asked_once_while_qitv_runs_on_a_thread_of_its_own(self):
@@ -2700,6 +2699,7 @@ class StepDownTests(unittest.TestCase):
 
         with mock.patch("services.captions.models.download_size", return_value=317_000_000):
             self.captions._offer_specialist()
+            self.captions._on_answer(True)
         self.assertEqual(started, ["turkish"])
         # Hub check finishes with a newer commit once the pinned download has landed
         self.disk["turkish"] = True
@@ -2756,7 +2756,7 @@ class StepDownTests(unittest.TestCase):
         self.assertIn("3.3 GB", text)
         self.captions._start_download = lambda: None
         self.captions.answer(True)
-        self.assertIs(self.config.get("ai_captions_language_models"), True)
+        self.assertFalse(self.config.get("ai_captions_language_models"))
 
     def test_a_subtitle_track_chosen_while_the_download_is_asked_takes_the_question_down(self):
         # 2.13.4 (bug scan #15): the question stayed, and its Download turned captions on over
@@ -2911,6 +2911,87 @@ class StepDownTests(unittest.TestCase):
         self.captions._disable()
         self.assertEqual(self.card.withdrawn, 1)
         self.assertFalse(self.captions.asking())
+
+    def test_specialist_first_toggle_skips_benchmark_and_qwen(self):
+        from unittest import mock
+
+        self.disk = dict.fromkeys(self.disk, False)
+        self.captions._enabled = False
+        self.captions._process.running = lambda: False
+        self.captions._language = ("Turkish", "")
+        self.captions._resolve_language = lambda: None
+        warmed = []
+        self.captions._warm_tier = lambda: warmed.append(True)
+        started = []
+        download = object()
+
+        def start():
+            started.append(self.captions._fetching)
+            self.captions._download = download
+
+        self.captions._start_download = start
+        with (
+            mock.patch(
+                "services.captions.models.installed", side_effect=lambda k: self.disk.get(k, False)
+            ),
+            mock.patch("services.captions.models.download_size", return_value=450_000_000),
+            mock.patch("services.captions.models.full_size", return_value=3_330_000_000),
+            mock.patch("services.captions.tier.known_score", return_value=None),
+        ):
+            self.captions.toggle()
+        self.assertEqual(warmed, [])
+        self.assertFalse(self.captions._toggle_waits)
+        self.assertEqual(len(self.card.asked), 1)
+        self.assertEqual(self.captions._fetching, "turkish")
+        self.captions._on_answer(True)
+        self.assertEqual(started, ["turkish"])
+        self.disk["turkish"] = True
+        self.captions._on_downloaded(download)
+        self.assertTrue(self.captions.enabled())
+        [load] = self.loaded
+        self.assertIsNone(load["model"])
+        self.assertEqual(load["active"], "turkish")
+        self.assertTrue(load["lazy_qwen"])
+
+    def test_status_text_shows_preparing_while_benchmarking_and_unpacking(self):
+        self.captions._enabled = False
+        self.captions._toggle_waits = True
+        self.assertEqual(self.captions.status_text(), "Preparing…")
+        self.captions._toggle_waits = False
+        download = self.captions._download = object()
+        self.captions._on_download_preparing(download)
+        self.assertEqual(self.captions.status_text(), "Preparing…")
+        self.captions._on_download_unpack_progress(download, 42)
+        self.assertEqual(self.captions.status_text(), "Preparing… 42%")
+
+    def test_offer_qwen_on_specialist_only_install(self):
+        from unittest import mock
+
+        self.disk.update(small=False, large=False, turkish=True)
+        self.captions._language = ("Indonesian", "")
+        started = []
+        download = object()
+
+        def start():
+            started.append(self.captions._fetching)
+            self.captions._download = download
+
+        self.captions._start_download = start
+        with (
+            mock.patch("services.captions.models.download_size", return_value=880_000_000),
+            mock.patch("services.captions.models.full_size", return_value=3_330_000_000),
+            mock.patch("services.captions.tier.known_score", return_value=0.5),
+            mock.patch("services.captions.tier.choose_tier", return_value="small"),
+        ):
+            self.captions._offer_specialist()
+            self.assertEqual(len(self.card.asked), 1)
+            self.captions._on_answer(True)
+        self.assertEqual(started, ["small"])
+        self.disk["small"] = True
+        with mock.patch("services.captions.tier.choose_tier", return_value="small"):
+            self.captions._on_downloaded(download)
+        self.assertTrue(self.loaded)
+        self.assertIn("qwen3-asr-0.6b", self.loaded[-1]["model"]["encoder"])
 
 
 class _Target:

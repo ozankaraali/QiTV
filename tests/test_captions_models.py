@@ -174,10 +174,12 @@ def wheel(files: dict[str, tuple[bytes, int]]) -> bytes:
 class _Recorder:
     def __init__(self, job: CaptionsDownload) -> None:
         self.progress: list[tuple[int, int]] = []
+        self.unpack_progress: list[int] = []
         self.preparing = 0
         self.finished = 0
         self.failed: list[str] = []
         job.progress.connect(lambda done, total: self.progress.append((done, total)))
+        job.unpack_progress.connect(self.unpack_progress.append)
         job.preparing.connect(self._prepared)
         job.finished.connect(self._finished)
         job.failed.connect(self.failed.append)
@@ -534,15 +536,6 @@ class InstalledTierTests(DownloadTestCase):
         )
         vad = self.remote("silero_vad.onnx", blob(400, seed=14))
         turkish = (self.remote("tokens.txt", blob(300, seed=15)),)
-        # 2.17.7: the Turkish spelling model, which the Turkish model's download brings last
-        self.spelling_bodies = {
-            "model.int8.onnx": blob(500, seed=18),
-            "vocab.txt": blob(120, seed=19),
-            "keep.txt": blob(60, seed=20),
-        }
-        self.spelling = tuple(
-            self.remote(name, body) for name, body in self.spelling_bodies.items()
-        )
         european = (self.remote("joiner.int8.onnx", blob(300, seed=16)),)  # 2.9.3: Parakeet's
         cohere_files = {"top/tokens.txt": blob(200, seed=17)}  # 2.9.3: Cohere's archive
         cohere = self.remote(
@@ -552,7 +545,6 @@ class InstalledTierTests(DownloadTestCase):
             mock.patch.dict(models.TIERS, {"small": tiny}),
             mock.patch.object(models, "VAD", vad),
             mock.patch.object(models, "TURKISH_FILES", turkish),
-            mock.patch.object(models, "TURKISH_SPELLING_FILES", self.spelling),
             mock.patch.object(models, "TURKISH_ATTENTION_FILES", ()),  # (`with_decoder`)
             mock.patch.object(models, "EUROPEAN_FILES", european),
             mock.patch.object(models, "COHERE_FILE", cohere),
@@ -650,6 +642,16 @@ class InstalledTierTests(DownloadTestCase):
         self.assertFalse(models.installed("small", self.root))
         models.delete_all(self.root)  # nothing there: nothing happens
 
+    def test_unpack_progress_emits_percent_for_tar_bz2(self):
+        job = CaptionsDownload(root=self.root)
+        seen = _Recorder(job)
+        job.start("small")
+        self.wait_until(seen.ended)
+        self.assertEqual(seen.failed, [])
+        self.assertTrue(seen.unpack_progress)
+        self.assertEqual(seen.unpack_progress, sorted(seen.unpack_progress))
+        self.assertEqual(seen.unpack_progress[-1], 100)
+
     def test_a_python_with_sherpa_skips_the_runtime(self):
         with mock.patch.object(models, "sherpa_importable", return_value=True):
             self.assertIsNone(models.runtime_dir(self.root))
@@ -657,17 +659,29 @@ class InstalledTierTests(DownloadTestCase):
             turkish = [d.file.path for d in models.needed("turkish", self.root)]
             cohere = [d.file.path for d in models.needed("cohere", self.root)]
         self.assertEqual(names, ["silero_vad.onnx", "model.tar.bz2"])  # the VAD, the tier's
-        # 2.9.6: each language's own model comes once that language is wanted
-        spelling = ["model.int8.onnx", "vocab.txt", "keep.txt"]  # 2.17.7: after its own
-        self.assertEqual((turkish, cohere), (["tokens.txt", *spelling], ["cohere.tar.bz2"]))
+        # 2.18: each specialist is self-contained (includes the base VAD)
+        self.assertEqual(
+            (turkish, cohere),
+            (["silero_vad.onnx", "tokens.txt"], ["silero_vad.onnx", "cohere.tar.bz2"]),
+        )
 
     def test_the_turkish_model_downloads_whole_and_counts_in_full_size(self):
         downloads = models.needed("turkish", self.root)
         self.assertEqual(
+            [d.file.path for d in downloads],
+            ["main.whl", "core.whl", "silero_vad.onnx", "tokens.txt"],
+        )
+        self.assertEqual(
             models.download_size("turkish", self.root), sum(d.file.size for d in downloads)
         )
         keys = ("small", *models.SPECIALISTS)
-        everything = sum(d.file.size for key in keys for d in models.needed(key, self.root))
+        seen_keys: set[str] = set()
+        everything = 0
+        for key in keys:
+            for item in models.needed(key, self.root):
+                if item.key(self.root) not in seen_keys:
+                    seen_keys.add(item.key(self.root))
+                    everything += item.file.size
         self.assertEqual(models.full_size("small", self.root), everything)
         job = CaptionsDownload(root=self.root)
         seen = _Recorder(job)
@@ -676,76 +690,19 @@ class InstalledTierTests(DownloadTestCase):
         self.assertEqual(seen.failed, [])
         self.assertTrue(models.installed("turkish", self.root))
         self.assertEqual(models.download_size("turkish", self.root), 0)
+        vad = self.root / "silero_vad.onnx"
+        vad.unlink()
+        self.assertFalse(models.installed("turkish", self.root))
 
-    # ---- 2.17.7: the Turkish spelling model comes with the Turkish model ----------------------
+    # ---- 2.17.10: the Turkish model's attention decoder comes with the Turkish model ----------
+    DECODER_FILES = ("features.onnx", "frames.int8.onnx", "step.int8.onnx", "pieces.txt")
+
     def fetch(self, key: str) -> _Recorder:
         job = CaptionsDownload(root=self.root)
         seen = _Recorder(job)
         job.start(key)
         self.wait_until(seen.ended)
         return seen
-
-    def turkish_without_its_spelling_model(self) -> None:
-        """An install from before 2.17.7: the Turkish model's own files, nothing beside."""
-        with mock.patch.dict(models.EXTRAS, clear=True):
-            self.assertEqual(self.fetch("turkish").failed, [])
-
-    def test_the_turkish_model_downloads_with_its_spelling_model_counted_in_its_size(self):
-        # the question's size and what captions may come to count it; it comes last, after the
-        # model's own files, into a folder of its own
-        downloads = models.needed("turkish", self.root)
-        self.assertEqual([d.file for d in downloads[-3:]], list(self.spelling))
-        folder = self.root / models.TURKISH_SPELLING_FOLDER
-        self.assertEqual([d.folder for d in downloads[-3:]], [folder] * 3)
-        self.assertNotEqual(folder, self.root / models.TURKISH_FOLDER)
-        own = sum(file.size for file in models.TURKISH_FILES)
-        self.assertEqual(models.download_size("turkish", self.root), own + 500 + 120 + 60)
-        self.assertEqual(self.fetch("turkish").failed, [])
-        self.assertTrue(models.installed("turkish", self.root))
-        self.assertTrue(models.installed(models.TURKISH_SPELLING_KEY, self.root))
-        self.assertEqual(models.model_paths("small", self.root).turkish_spelling, folder)
-        for name, body in self.spelling_bodies.items():
-            self.assertEqual((folder / name).read_bytes(), body)
-
-    def test_an_install_from_before_it_is_the_turkish_model_and_gets_only_the_spelling_model(self):
-        self.turkish_without_its_spelling_model()
-        key = models.TURKISH_SPELLING_KEY
-        self.assertTrue(models.installed("turkish", self.root))  # it writes Turkish meanwhile
-        self.assertFalse(models.installed(key, self.root))
-        self.assertEqual([d.file for d in models.missing(key, self.root)], list(self.spelling))
-        self.assertEqual(models.download_size(key, self.root), 500 + 120 + 60)
-        asked = len(self.server.requests)
-        self.assertEqual(self.fetch(key).failed, [])
-        self.assertEqual(
-            [path for path, _ in self.server.requests[asked:]],
-            ["/model.int8.onnx", "/vocab.txt", "/keep.txt"],
-        )
-        self.assertTrue(models.installed(key, self.root))
-        self.assertEqual(models.download_size("turkish", self.root), 0)
-
-    def test_a_spelling_model_that_does_not_come_leaves_the_turkish_model_in_place(self):
-        self.server.routes.pop("/model.int8.onnx")
-        with self.assertLogs("services.captions", "WARNING"):
-            self.assertEqual(len(self.fetch("turkish").failed), 1)
-        self.assertTrue(models.installed("turkish", self.root))
-        self.assertFalse(models.installed(models.TURKISH_SPELLING_KEY, self.root))
-
-    def test_a_spelling_file_not_as_pinned_is_not_there_and_the_model_still_is(self):
-        self.assertEqual(self.fetch("turkish").failed, [])
-        key = models.TURKISH_SPELLING_KEY
-        keep = models.model_paths("small", self.root).turkish_spelling / "keep.txt"
-        keep.write_bytes(b"cut")
-        self.assertFalse(models.installed(key, self.root))
-        self.assertTrue(models.installed("turkish", self.root))
-        keep.write_bytes(self.spelling_bodies["keep.txt"])
-        self.assertTrue(models.installed(key, self.root))
-        # checked against another sha256 than the one pinned now
-        models.mark_verified(self.root, f"{models.TURKISH_SPELLING_FOLDER}/keep.txt", "ab" * 32)
-        self.assertFalse(models.installed(key, self.root))
-        self.assertTrue(models.installed("turkish", self.root))
-
-    # ---- 2.17.10: the Turkish model's attention decoder comes with the Turkish model ----------
-    DECODER_FILES = ("features.onnx", "frames.int8.onnx", "step.int8.onnx", "pieces.txt")
 
     def with_decoder(self) -> dict[str, bytes]:
         """The decoder's files are on the server from here on (their bodies, by name)."""
@@ -768,9 +725,8 @@ class InstalledTierTests(DownloadTestCase):
         without = models.download_size("turkish", self.root)
         bodies = self.with_decoder()
         downloads = models.needed("turkish", self.root)
-        # last, after the spelling model, into the model's own folder, the manifest at the end
+        # last, into the model's own folder, the manifest at the end
         self.assertEqual([d.file for d in downloads[-5:]], list(models.TURKISH_ATTENTION_FILES))
-        self.assertEqual([d.file for d in downloads[-8:-5]], list(self.spelling))
         folder = self.root / models.TURKISH_FOLDER
         self.assertEqual([d.folder for d in downloads[-5:]], [folder] * 5)
         self.assertEqual(downloads[-1].target, folder / "attention" / parakeet_chain.MANIFEST)
@@ -806,17 +762,22 @@ class InstalledTierTests(DownloadTestCase):
     def test_the_decoder_is_not_fetched_for_a_turkish_model_that_is_not_here(self):
         self.with_decoder()
         self.assertEqual(models.needed(models.TURKISH_UPDATE_KEY, self.root), [])
-        self.assertEqual(models.needed("european", self.root)[0].file, models.EUROPEAN_FILES[0])
-        self.assertEqual(len(models.needed("european", self.root)), len(models.EUROPEAN_FILES))
+        european = models.needed("european", self.root)
+        self.assertEqual(
+            [d.file.path for d in european],
+            ["main.whl", "core.whl", "silero_vad.onnx", *[f.path for f in models.EUROPEAN_FILES]],
+        )
 
     def test_a_decoder_that_does_not_come_whole_is_not_read_and_the_model_still_is(self):
         self.with_decoder()
         self.server.routes.pop("/attention/step.int8.onnx")
-        with self.assertLogs("services.captions", "WARNING"):
+        with (
+            mock.patch.object(models, "sherpa_importable", return_value=True),
+            self.assertLogs("services.captions", "WARNING"),
+        ):
             self.assertEqual(len(self.fetch("turkish").failed), 1)
-        self.assertTrue(models.installed("turkish", self.root))
-        self.assertTrue(models.installed(models.TURKISH_SPELLING_KEY, self.root))
-        self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
+            self.assertTrue(models.installed("turkish", self.root))
+            self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
         # its manifest comes last: without it the captions process reads as before
         self.assertTrue((self.root / models.TURKISH_FOLDER / "attention/features.onnx").is_file())
         self.assertIsNone(self.decoder_folder())
@@ -896,25 +857,6 @@ class PinnedFilesTests(unittest.TestCase):
     def test_the_runtime_folder_names_its_version_and_python(self):
         self.assertEqual(models.runtime_folder_name("cp314"), "runtime-2.0.1-cp314")
 
-    def test_the_turkish_spelling_model_is_pinned_at_a_commit_of_its_repository(self):
-        # 2.17.7: BERTurk's 8-bit scoring graph, its vocabulary and the forms never split
-        repository = "https://huggingface.co/ozankaraali/qitv-mlm-tr-berturk/resolve/"
-        files = models.TURKISH_SPELLING_FILES
-        self.assertEqual([f.path for f in files], ["model.int8.onnx", "vocab.txt", "keep.txt"])
-        self.assertEqual([f.size for f in files], [136129518, 251003, 96677])
-        commits = set()
-        for file in files:
-            self.assertTrue(file.url.startswith(repository), file.url)
-            commit, _slash, name = file.url.removeprefix(repository).partition("/")
-            self.assertEqual(name, file.path)
-            self.assertRegex(commit, r"^[0-9a-f]{40}$")
-            self.assertRegex(file.sha256, r"^[0-9a-f]{64}$")
-            self.assertEqual(file.extract, "")
-            commits.add(commit)
-        self.assertEqual(len(commits), 1)
-        # the files are uploaded to the repository first, and their commit is written here
-        self.assertNotEqual(commits, {"0" * 40}, "the spelling model's commit is not pinned yet")
-
     def test_the_attention_decoder_is_pinned_at_a_commit_of_the_turkish_models_repository(self):
         # 2.17.10: the sound's features, the decoder's two graphs, its pieces, then its manifest
         repository = "https://huggingface.co/ozankaraali/qitv-asr-tr-parakeet/resolve/"
@@ -939,24 +881,6 @@ class PinnedFilesTests(unittest.TestCase):
         hubbed = {f.path for f in models.HUB_FILES[models.TURKISH_KEY]}
         self.assertFalse(any(path.startswith("onnx/attention/") for path in hubbed))
         self.assertEqual(models.HUB_UPDATES, {models.TURKISH_UPDATE_KEY: (models.TURKISH_KEY,)})
-
-    def test_the_spelling_model_comes_with_the_turkish_model_and_is_never_asked_for_alone(self):
-        key = models.TURKISH_SPELLING_KEY
-        self.assertEqual(key, "turkish_spelling")
-        self.assertEqual(models.EXTRAS, {models.TURKISH_KEY: key})
-        self.assertNotIn(key, models.SPECIALISTS)
-        self.assertNotIn(key, models.HUB_FILES)  # the pinned files only: a new graph, new code
-        self.assertEqual(models.TURKISH_SPELLING_FOLDER, "qitv-mlm-tr-berturk")
-        with tempfile.TemporaryDirectory() as root:
-            downloads = models.needed(key, Path(root))
-            self.assertEqual([d.file for d in downloads], list(models.TURKISH_SPELLING_FILES))
-            folder = Path(root) / models.TURKISH_SPELLING_FOLDER
-            self.assertEqual([d.folder for d in downloads], [folder] * 3)
-            for item in downloads:
-                self.assertEqual(item.contents, ((item.file.path, item.file.size),))
-            self.assertFalse(models.installed(key, Path(root)))
-            # an older layout's reader gets a folder too
-            self.assertEqual(models.model_paths("small", Path(root)).turkish_spelling, folder)
 
     def test_the_turkish_parakeet_is_pinned_in_its_repository(self):
         repository = (
@@ -1272,18 +1196,26 @@ class HubTests(DownloadTestCase):
             DECODER: blob(600, seed=32),
             JOINER: blob(500, seed=34),
             "tokens.txt": blob(300, seed=33),
-            # 2.17.7: what the Turkish model's download brings beside it (pinned only)
-            "model.int8.onnx": blob(520, seed=35),
-            "vocab.txt": blob(130, seed=36),
-            "keep.txt": blob(70, seed=37),
+            "silero_vad.onnx": blob(400, seed=35),
         }
         pins = {name: self.remote(name, body) for name, body in self.bodies.items()}
         turkish = (pins[ENCODER], pins[DECODER], pins[JOINER], pins["tokens.txt"])
-        spelling = (pins["model.int8.onnx"], pins["vocab.txt"], pins["keep.txt"])
+        decoder_names = (
+            "features.onnx",
+            "frames.int8.onnx",
+            "step.int8.onnx",
+            "pieces.txt",
+            parakeet_chain.MANIFEST,
+        )
+        self.decoder = tuple(
+            self.remote(f"attention/{name}", blob(90 + 10 * i, seed=60 + i))
+            for i, name in enumerate(decoder_names)
+        )
         for patch in (
+            mock.patch.object(models, "VAD", pins["silero_vad.onnx"]),
+            mock.patch.object(models, "sherpa_importable", return_value=True),
             mock.patch.object(models, "TURKISH_FILES", turkish),
-            mock.patch.object(models, "TURKISH_SPELLING_FILES", spelling),
-            mock.patch.object(models, "TURKISH_ATTENTION_FILES", ()),  # (`with_decoder`)
+            mock.patch.object(models, "TURKISH_ATTENTION_FILES", ()),
             mock.patch.object(models, "HUB_SITE", self.server.url + "/"),
         ):
             patch.start()
@@ -1427,16 +1359,19 @@ class HubTests(DownloadTestCase):
         self.assertFalse(hubbed.exists())
         self.assertEqual(models.read_hub(self.root)["kept"], {})
 
-    def test_a_fresh_install_whose_spelling_model_failed_keeps_its_files_at_a_newer_commit(self):
-        # (2.16's review, the LM then: nothing said C's files were here, so a newer record made
-        # the model "not here", its question again, and the next download removed them)
+    def test_a_fresh_install_whose_decoder_failed_keeps_its_files_at_a_newer_commit(self):
+        # (2.16's review: nothing said C's files were here, so a newer record made the model
+        # "not here", its question again, and the next download removed them)
         new_decoder = blob(660, seed=51)
         self.commit(9, **{DECODER: new_decoder})
-        self.server.routes.pop("/model.int8.onnx")  # the spelling model doesn't come
-        with self.assertLogs("services.captions", "WARNING"):
+        self.server.routes.pop("/attention/step.int8.onnx")
+        with (
+            mock.patch.object(models, "TURKISH_ATTENTION_FILES", self.decoder),
+            self.assertLogs("services.captions", "WARNING"),
+        ):
             self.assertEqual(len(self.fetch("turkish").failed), 1)
-        self.assertTrue(models.installed("turkish", self.root))
-        self.assertFalse(models.installed(models.TURKISH_SPELLING_KEY, self.root))
+            self.assertTrue(models.installed("turkish", self.root))
+            self.assertFalse(models.installed(models.TURKISH_UPDATE_KEY, self.root))
         c_decoder = self.paths()[1]
         self.commit(10, **{DECODER: blob(670, seed=53)})  # D
         self.assertTrue(models.installed("turkish", self.root))

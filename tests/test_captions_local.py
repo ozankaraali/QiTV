@@ -142,11 +142,11 @@ class LocalCaptionsTests(_LocalCase):
         self.assertEqual(self.card.asked, [])
 
     def translated_with_the_speed_unknown(self):
-        """Translated, Automatic goes by this computer's speed first (_speed_unknown); QiTV
-        has just started: not measured yet. Its models are here. 2.11.2: the series' sound
-        track names Turkish, and Turkish is translated into German (the viewer's rule)."""
+        """Translated, Automatic goes by this computer's speed first (_speed_unknown) when Qwen
+        handles it; QiTV has just started: not measured yet. Its models are here."""
         self.config.ai_captions_local_on = True
         self.turkish_into_german()
+        self.missing = {"turkish"}
         self.score = None
 
     def turkish_into_german(self):
@@ -231,12 +231,21 @@ class LocalCaptionsTests(_LocalCase):
         self.assertFalse(self.captions.enabled())
         self.assertTrue(self.config.ai_captions_local_on)
 
+    def test_translated_with_specialist_installed_starts_without_waiting_for_speed(self):
+        self.config.ai_captions_local_on = True
+        self.turkish_into_german()
+        self.score = None
+        self.film()
+        self.assertEqual(self.warmed, [])
+        self.assertTrue(self.captions.enabled())
+
     def test_off_by_the_title_their_wait_for_the_speed_goes_with_them(self):
         # On by themselves with the 0.6B chosen; Automatic chosen then, translated, waits for
         # this computer's speed: the channel tuned meanwhile ends the wait.
         self.config.ai_captions_local_on = True
         self.config.ai_captions_model = "small"
         self.turkish_into_german()
+        self.missing = {"turkish"}
         self.score = None
         self.film()
         self.assertTrue(self.captions.enabled())
