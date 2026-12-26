@@ -188,6 +188,9 @@ WINDOW_CHANGES = (
     "the window minimizes",
     "the window restores",
 )
+# A clip that plays on ends under them, and its message is an overlay that shows (2.18.1's run).
+HELD_CHECK = "Channel 2 is paused before the window changes"
+HELD_TRIES = 4
 SCENARIO_CHECK = "the smoke scenario runs to the end"
 # The packaged app only: everything libVLC loaded (libvlc, libvlccore, plugins) is the app's own.
 BUNDLED_VLC_CHECK = "the packaged app plays with its own libVLC and plugins"
@@ -1227,6 +1230,24 @@ class Driver:
     def _key(self, key: Any) -> None:
         QTest.keyClick(self.window, key)
 
+    def _hold_the_clip(self) -> Generator[int, None, bool]:
+        """Space until the clip is paused. The clip lasts 6 s: on a slow machine it has ended by
+        now, and Space plays it from the start; the next one pauses it."""
+        session = self.window.session
+        paused, playing = PlaybackState.PAUSED, PlaybackState.PLAYING
+
+        def settled() -> bool:  # neither opening nor waiting for media
+            return session.state() in (paused, playing, PlaybackState.ENDED)
+
+        for _ in range(HELD_TRIES):
+            yield from self._wait(settled, PLAY_TIMEOUT_MS)
+            before = session.state()
+            if before is paused:
+                break
+            self._key(Qt.Key.Key_Space)
+            yield from self._wait(lambda: session.state() is not before, STATE_CHANGE_MS)
+        return session.state() is paused
+
     def _move_mouse(self) -> None:
         """A mouse move over the middle of the video, sent to the surface (the real pointer
         stays where it is)."""
@@ -1631,7 +1652,8 @@ class Driver:
         # The window checks need overlays that hold still: pause (the clip would end and
         # toast) and open the drawer, which stays up until closed, then let the rest settle.
         report.step("pause and open the drawer")
-        self._key(Qt.Key.Key_Space)
+        held = yield from self._hold_the_clip()
+        report.check(HELD_CHECK, held, w.session.state().value)
         self._key(Qt.Key.Key_Return)
 
         # 4. Move by (60, 40) and resize to 1100×620.
