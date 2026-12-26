@@ -100,6 +100,13 @@ def _x11_managed_platform() -> bool:
     return wayland and kde
 
 
+def _windows_platform() -> bool:
+    """On Windows a click on a window that takes no focus leaves the active app as it was: with
+    the address copied in another app, a click on a new provider's address field left the
+    keys (Ctrl+V) with that app. The host activates the player on a press itself there."""
+    return QGuiApplication.platformName() == "windows"
+
+
 class OverlayHost(QWidget):
     clicked = Signal()
     doubleClicked = Signal()
@@ -114,6 +121,8 @@ class OverlayHost(QWidget):
         self._managed = not self._embedded and _x11_managed_platform()
         self._bypass_wm = not self._embedded and not self._managed and _x11_bypass_platform()
         self._x11 = self._managed or self._bypass_wm
+        # A press on the host while another app is active leaves the player inactive there.
+        self._activates = self._managed or (not self._embedded and _windows_platform())
         if self._embedded:
             super().__init__(surface)
         else:
@@ -145,7 +154,7 @@ class OverlayHost(QWidget):
         # counts as in the Dock here, whatever Qt's state says (see _update_visibility).
         self._in_dock = False
         self._platform: QWindow | None = None  # the window's QWindow: it gets the report
-        self._handle: QWindow | None = None  # managed: its own QWindow, for the presses on it
+        self._handle: QWindow | None = None  # its own QWindow, for the presses (_watch_presses)
         # Managed: False from a show until the window manager has it over the video (_arrived)
         self._placed = True
         self._report_wait = QTimer(self)
@@ -542,17 +551,23 @@ class OverlayHost(QWidget):
     def _unlist(self) -> None:
         """Managed, before each show: the host is no child of the player's window to the
         window manager (Qt names the app's group instead: see _x11_managed_platform), and asks
-        to be in no window list. Its QWindow is watched for presses (_managed_event)."""
+        to be in no window list."""
         self.winId()  # its X11 window, if it had none yet
         handle = self.windowHandle()
         if handle is None:
             return
-        if handle is not self._handle:
-            handle.installEventFilter(self)
-            self._handle = handle
         if handle.transientParent() is not None:
             handle.setTransientParent(None)  # type: ignore[arg-type]  # Qt's "none"
         x11_window.skip_window_lists(self)
+
+    def _watch_presses(self) -> None:
+        """Filter the host's own QWindow, on each show (Qt may have made a new one). Every press
+        comes through it: an overlay never hears of one on a list inside it, nor of one it lets
+        through."""
+        handle = self.windowHandle()
+        if handle is not None and handle is not self._handle:
+            handle.installEventFilter(self)
+            self._handle = handle
 
     def _settled(self) -> None:
         if isValid(self) and isValid(self._window) and isValid(self._surface):
@@ -604,6 +619,8 @@ class OverlayHost(QWidget):
             self._placed = False
             self._update_mask()
         self.show()
+        if self._activates:
+            self._watch_presses()
         if self._embedded:
             self.raise_()
             return
@@ -630,14 +647,8 @@ class OverlayHost(QWidget):
             self.sync_geometry()
 
     def _managed_event(self, obj, kind) -> bool:
-        """Managed: a press on the host's own window, or the player's window blocked or freed
-        by a dialog of the app. True if the event was of those objects and kinds."""
-        if obj is self._handle:
-            # KWin gives a click on a window that takes no focus to nobody, so a press on an
-            # overlay while another app is active left the player inactive.
-            if kind == QEvent.Type.MouseButtonPress and not self._window.isActiveWindow():
-                self._window.activateWindow()
-            return True
+        """Managed: the player's window blocked or freed by a dialog of the app. True if the
+        event was of that object and those kinds."""
         if obj is not self._window:
             return False
         if kind == QEvent.Type.WindowBlocked:
@@ -655,7 +666,12 @@ class OverlayHost(QWidget):
         if not (isValid(self) and isValid(self._window) and isValid(self._surface)):
             return False
         kind = event.type()
-        if self._managed and self._managed_event(obj, kind):
+        if obj is self._handle:
+            # KWin and Windows give a click on a window that takes no focus to nobody, so a
+            # press on an overlay while another app is active left the player inactive.
+            if kind == QEvent.Type.MouseButtonPress and not self._window.isActiveWindow():
+                self._window.activateWindow()
+        elif self._managed and self._managed_event(obj, kind):
             pass
         elif obj is self._platform and kind == QEvent.Type.WindowStateChange:
             # The platform's report (spontaneous): the window has left the Dock.
@@ -721,13 +737,6 @@ class OverlayHost(QWidget):
         ):
             if self.isVisible():
                 self.raise_()
-        elif (
-            os.name == "nt"
-            and obj in self._overlays
-            and kind == QEvent.Type.MouseButtonPress
-            and not self._window.isActiveWindow()
-        ):
-            self._window.activateWindow()
         elif obj in self._overlays and kind == QEvent.Type.Show and self._not_shown_now(obj):
             obj.hide()
         elif obj in self._overlays and kind in (QEvent.Type.Resize, QEvent.Type.Move):

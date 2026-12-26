@@ -18,6 +18,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
+    QListWidget,
     QMainWindow,
     QStackedWidget,
     QVBoxLayout,
@@ -503,6 +504,80 @@ class OverlayHostTests(HostCase):
             self.surface.resize(self.surface.width() + 120, self.surface.height() + 80)
             pause(20)
         self.assertEqual(mask_calls, 1)
+
+
+class WindowsHostTests(HostCase):
+    """On Windows a click on a window that takes no focus leaves the active app as it was: a
+    press on what lies over the video activates the player (pull request 54)."""
+
+    def setUp(self):
+        super().setUp()
+        windows = mock.patch("ui.overlay_host._windows_platform", return_value=True)
+        windows.start()
+        self.addCleanup(windows.stop)
+        self.over = OverlayHost(self.window, self.surface)
+        self.addCleanup(lambda: isValid(self.over) and self.over.deleteLater())
+        self.card = Overlay()
+        self.over.add_overlay(self.card)
+        self.card.setGeometry(0, 0, 200, 100)
+
+    def activations(self, active=False):
+        """How often a click at (20, 20), as the platform delivers it, activates the player."""
+        with (
+            mock.patch.object(self.window, "isActiveWindow", return_value=active),
+            mock.patch.object(self.window, "activateWindow") as activate,
+        ):
+            QTest.mouseClick(
+                self.over.windowHandle(),
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+                QPoint(20, 20),
+            )
+            return activate.call_count
+
+    def test_a_press_on_an_overlay_activates_the_player_unless_it_is_active(self):
+        self.card.show()
+        self.assertTrue(wait_until(self.over.isVisible))
+        self.assertEqual(self.activations(), 1)
+        self.assertEqual(self.activations(active=True), 0)
+
+    def test_so_does_one_on_a_list_inside_an_overlay(self):
+        # The list takes the press: the overlay it is in never hears of it.
+        rows = QListWidget(self.card)
+        rows.setGeometry(0, 0, 200, 100)
+        self.card.show()
+        self.assertTrue(wait_until(self.over.isVisible))
+        self.assertIsNot(self.over.childAt(20, 20), self.card)
+        self.assertEqual(self.activations(), 1)
+
+    def test_so_does_one_where_the_overlay_lets_the_mouse_through(self):
+        self.card.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.card.show()
+        self.assertTrue(wait_until(self.over.isVisible))
+        self.assertIsNone(self.over.childAt(20, 20))
+        self.assertEqual(self.activations(), 1)
+
+    def test_it_still_does_after_the_host_hid_and_showed_again(self):
+        self.card.show()
+        self.assertTrue(wait_until(self.over.isVisible))
+        self.card.hide()
+        self.assertTrue(wait_until(lambda: not self.over.isVisible()))
+        self.card.show()
+        self.assertTrue(wait_until(self.over.isVisible))
+        self.assertEqual(self.activations(), 1)
+
+    def test_elsewhere_a_press_leaves_the_activation_to_the_system(self):
+        self.panel.show()  # self.host: made and shown as on this platform
+        with mock.patch("ui.overlay_host._windows_platform", return_value=False):
+            other = OverlayHost(self.window, self.surface)
+        self.addCleanup(lambda: isValid(other) and other.deleteLater())
+        self.over = other
+        self.card = Overlay()
+        other.add_overlay(self.card)
+        self.card.setGeometry(0, 0, 200, 100)
+        self.card.show()
+        self.assertTrue(wait_until(other.isVisible))
+        self.assertEqual(self.activations(), 0)
 
 
 class ManagedHostCase(HostCase):
