@@ -721,6 +721,13 @@ class OverlayHost(QWidget):
         ):
             if self.isVisible():
                 self.raise_()
+        elif (
+            os.name == "nt"
+            and obj in self._overlays
+            and kind == QEvent.Type.MouseButtonPress
+            and not self._window.isActiveWindow()
+        ):
+            self._window.activateWindow()
         elif obj in self._overlays and kind == QEvent.Type.Show and self._not_shown_now(obj):
             obj.hide()
         elif obj in self._overlays and kind in (QEvent.Type.Resize, QEvent.Type.Move):
