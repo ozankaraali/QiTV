@@ -1124,6 +1124,76 @@ class InputShapeHostTests(unittest.TestCase):
         self.assertFalse(host._input_only_shape)
         self.assertEqual(host.mask().boundingRect(), QRect(300, 50, 300, 120))
 
+    def test_the_input_shape_is_in_the_x_servers_pixels(self):
+        # Qt scales a mask itself; the input shape goes to the X server past Qt.
+        scaled = overlay_host._x11_region
+        card = QRegion(150, 200, 180, 41)
+        self.assertEqual(scaled(card, 1.0), card)
+        self.assertEqual(scaled(card, 2.0), QRegion(300, 400, 360, 82))
+        self.assertEqual(
+            scaled(card, 1.5), QRegion(225, 300, 270, 62)
+        )  # 61.5: the pixel it touches
+        beside = QRegion(0, 0, 33, 10).united(QRegion(33, 5, 20, 10))
+        self.assertEqual(scaled(beside, 1.25).boundingRect(), QRect(0, 0, 67, 19))
+        self.assertTrue(scaled(beside, 1.25).contains(QRect(40, 7, 3, 5)))  # no gap at the seam
+
+    def test_the_x_server_is_told_where_clicks_go_and_not_where_to_paint(self):
+        # Shape kind 1 is ShapeClip: Qt's painting was cut to the overlays (after a resize the
+        # rest of the window kept what had been under it) and every click stayed with the host.
+        x11, xext, widget = mock.MagicMock(), mock.MagicMock(), mock.Mock()
+        x11.XOpenDisplay.return_value = 0x1234
+        widget.winId.return_value = 0x4400030
+        told = []
+        xext.XShapeCombineRectangles.side_effect = lambda *args: told.append(
+            (args[:5], [(r.x, r.y, r.width, r.height) for r in args[5]], args[6:])
+        )
+        with (
+            mock.patch.object(overlay_host.x11_window, "is_xcb", return_value=True),
+            mock.patch.object(overlay_host.x11_window, "_load_x11", return_value=x11),
+            mock.patch.object(overlay_host.x11_window, "_load_xext", return_value=xext),
+        ):
+            self.assertTrue(
+                overlay_host.x11_window.set_input_shape(widget, QRegion(300, 50, 300, 120))
+            )
+        shape_input, shape_bounding, shape_set, unsorted = 2, 0, 0, 0  # shapeconst.h, shape.h
+        self.assertEqual(
+            told,
+            [
+                (
+                    (0x1234, 0x4400030, shape_input, 0, 0),
+                    [(300, 50, 300, 120)],
+                    (1, shape_set, unsorted),
+                )
+            ],
+        )
+        xext.XShapeCombineMask.assert_called_once_with(
+            0x1234, 0x4400030, shape_bounding, 0, 0, 0, shape_set
+        )
+        x11.XCloseDisplay.assert_called_once_with(0x1234)
+
+    def test_a_new_scale_or_x11_window_gets_the_input_shape_again(self):
+        host = self.make_host()
+        card = Overlay()
+        host.add_overlay(card)
+        card.setGeometry(300, 50, 300, 120)
+        with mock.patch.object(
+            overlay_host.x11_window, "set_input_shape", return_value=True
+        ) as shape:
+            card.show()
+            pause(20)
+            shape.reset_mock()
+            host.overlay_changed()
+            shape.assert_not_called()  # nothing changed
+            with mock.patch.object(host, "devicePixelRatioF", return_value=2.0):
+                host.overlay_changed()
+                self.assertEqual(shape.call_args.args[1], QRegion(600, 100, 600, 240))
+                shape.reset_mock()
+                host.overlay_changed()
+                shape.assert_not_called()
+                with mock.patch.object(host, "winId", return_value=int(host.winId()) + 1):
+                    host.overlay_changed()
+                    self.assertEqual(shape.call_args.args[1], QRegion(600, 100, 600, 240))
+
 
 class PlatformReports(QObject):
     """Swallows the platform's reports of window state changes (spontaneous events)."""

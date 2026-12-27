@@ -39,8 +39,9 @@ _LIST_STATES = (
     b"_NET_WM_STATE_SKIP_PAGER",
     b"_KDE_NET_WM_STATE_SKIP_SWITCHER",
 )
+# X11/extensions/shapeconst.h. (1 is ShapeClip: what may be painted, not what takes clicks.)
 _SHAPE_BOUNDING = 0
-_SHAPE_INPUT = 1
+_SHAPE_INPUT = 2
 _SHAPE_SET = 0
 _SHAPE_UNSORTED = 0
 
@@ -333,7 +334,8 @@ def move_resize(widget: QWidget, x: int, y: int, width: int, height: int) -> boo
 
 
 def set_input_shape(widget: QWidget, region: QRegion) -> bool:
-    """Set only `widget`'s X11 input shape to `region`, leaving its bounding shape unset.
+    """Set only `widget`'s X11 input shape to `region` (the X server's pixels, from the window's
+    corner), leaving its bounding shape unset.
 
     Hyprland composites an XWayland window's whole ARGB buffer and ignores its ShapeBounding
     region, while honoring ShapeInput. The overlay host therefore stays unshaped (its transparent

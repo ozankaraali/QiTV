@@ -52,6 +52,20 @@ def _x11_pixels(rect: QRect, origin: QPoint, ratio: float) -> tuple[int, int, in
     )
 
 
+def _x11_region(region: QRegion, ratio: float) -> QRegion:
+    """`region` of a window, in Qt's coordinates from the window's corner, in the X server's
+    pixels: every pixel it touches, so that parts side by side leave no gap between them."""
+    if ratio == 1.0:
+        return region
+    scaled = QRegion()
+    for rect in region:
+        left, top = math.floor(rect.x() * ratio), math.floor(rect.y() * ratio)
+        right = math.ceil((rect.x() + rect.width()) * ratio)
+        bottom = math.ceil((rect.y() + rect.height()) * ratio)
+        scaled = scaled.united(QRect(left, top, right - left, bottom - top))
+    return scaled
+
+
 def _embedded_platform() -> bool:
     """Wayland does not let top-level Tool windows position themselves over the player, and
     libVLC cannot embed a native video window over Qt widgets there anyway: host overlays as
@@ -135,7 +149,8 @@ class OverlayHost(QWidget):
         self._bypass_wm = not self._embedded and not self._managed and _x11_bypass_platform()
         self._x11 = self._managed or self._bypass_wm
         self._input_only_shape = _xwayland_input_shape_platform()
-        self._shape_region = QRegion()
+        self._shape_region = QRegion()  # the input shape, in Qt's coordinates (_apply_shape)
+        self._shape_on: tuple[int, float] | None = None  # the X11 window and scale it is set for
         # A press on the host while another app is active leaves the player inactive there.
         self._activates = self._managed or (not self._embedded and _windows_platform())
         if self._embedded:
@@ -418,12 +433,23 @@ class OverlayHost(QWidget):
         return region
 
     def _current_shape(self) -> QRegion:
-        return self._shape_region if self._input_only_shape else self.mask()
+        """The mask, or the input shape in its place; empty when none is set."""
+        if not self._input_only_shape:
+            return self.mask()
+        if self._shape_on is not None and self._shape_on != self._shape_target():
+            # Qt gives a mask to the window again when it makes a new one or its screen's scale
+            # changes; it knows nothing of the input shape.
+            return QRegion()
+        return self._shape_region
+
+    def _shape_target(self) -> tuple[int, float]:
+        return int(self.winId()), self.devicePixelRatioF()
 
     def _apply_shape(self, region: QRegion) -> None:
         if self._input_only_shape:
-            if x11_window.set_input_shape(self, region):
-                self._shape_region = region
+            target = self._shape_target()
+            if x11_window.set_input_shape(self, _x11_region(region, target[1])):
+                self._shape_region, self._shape_on = region, target
                 return
             self._input_only_shape = False
             logger.debug("X11 input-only shape unavailable; falling back to the window mask")
