@@ -1057,6 +1057,74 @@ class ManagedPlatformTests(unittest.TestCase):
         self.assertTrue(self.managed("xcb", {**self.KDE_WAYLAND, "QITV_OVERLAY_WINDOW": "other"}))
 
 
+class InputShapePlatformTests(unittest.TestCase):
+    """Hyprland ignores XWayland ShapeBounding, so the host must clip only clicks, not pixels."""
+
+    def input_only(self, platform, env):
+        cleared = {name: "" for name in ("XDG_CURRENT_DESKTOP", "HYPRLAND_INSTANCE_SIGNATURE")}
+        with (
+            mock.patch.dict(os.environ, {**cleared, **env}),
+            mock.patch.object(overlay_host.QGuiApplication, "platformName", return_value=platform),
+        ):
+            return overlay_host._xwayland_input_shape_platform()
+
+    def test_hyprland_on_xwayland(self):
+        self.assertTrue(self.input_only("xcb", {"XDG_CURRENT_DESKTOP": "Hyprland"}))
+        self.assertTrue(self.input_only("xcb", {"HYPRLAND_INSTANCE_SIGNATURE": "signature"}))
+        self.assertTrue(self.input_only("xcb", {"XDG_CURRENT_DESKTOP": "ubuntu:HYPRLAND"}))
+
+    def test_other_platforms_and_desktops_keep_their_window_mask(self):
+        self.assertFalse(self.input_only("xcb", {"XDG_CURRENT_DESKTOP": "KDE"}))
+        self.assertFalse(self.input_only("xcb", {"XDG_CURRENT_DESKTOP": "GNOME"}))
+        self.assertFalse(self.input_only("wayland", {"XDG_CURRENT_DESKTOP": "Hyprland"}))
+        self.assertFalse(self.input_only("offscreen", {"HYPRLAND_INSTANCE_SIGNATURE": "signature"}))
+
+
+class InputShapeHostTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def make_host(self):
+        window = QMainWindow()
+        surface = VideoSurface()
+        window.setCentralWidget(surface)
+        window.setGeometry(100, 100, 800, 450)
+        window.show()
+        pause(20)
+        self.addCleanup(window.close)
+        with mock.patch.object(overlay_host, "_xwayland_input_shape_platform", return_value=True):
+            return OverlayHost(window, surface)
+
+    def test_the_host_stays_unshaped_and_only_its_input_shape_follows_the_overlays(self):
+        host = self.make_host()
+        card = Overlay()
+        host.add_overlay(card)
+        card.setGeometry(300, 50, 300, 120)
+        with mock.patch.object(
+            overlay_host.x11_window, "set_input_shape", return_value=True
+        ) as shape:
+            card.show()
+            pause(20)
+            self.assertEqual(shape.call_args.args[1], QRegion(300, 50, 300, 120))
+            self.assertTrue(host.mask().isEmpty())
+            self.assertEqual(host._shape_region, QRegion(300, 50, 300, 120))
+            card.hide()
+            pause(20)
+            self.assertFalse(host.isVisible())
+
+    def test_a_missing_input_shape_falls_back_to_the_window_mask(self):
+        host = self.make_host()
+        card = Overlay()
+        host.add_overlay(card)
+        card.setGeometry(300, 50, 300, 120)
+        with mock.patch.object(overlay_host.x11_window, "set_input_shape", return_value=False):
+            card.show()
+            pause(20)
+        self.assertFalse(host._input_only_shape)
+        self.assertEqual(host.mask().boundingRect(), QRect(300, 50, 300, 120))
+
+
 class PlatformReports(QObject):
     """Swallows the platform's reports of window state changes (spontaneous events)."""
 

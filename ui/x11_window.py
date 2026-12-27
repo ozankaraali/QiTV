@@ -15,7 +15,7 @@ import ctypes
 import logging
 from typing import Any, Optional
 
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QRegion
 from PySide6.QtWidgets import QWidget
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,10 @@ _LIST_STATES = (
     b"_NET_WM_STATE_SKIP_PAGER",
     b"_KDE_NET_WM_STATE_SKIP_SWITCHER",
 )
+_SHAPE_BOUNDING = 0
+_SHAPE_INPUT = 1
+_SHAPE_SET = 0
+_SHAPE_UNSORTED = 0
 
 
 class _XClientMessageData(ctypes.Union):
@@ -65,8 +69,19 @@ class _XEvent(ctypes.Union):
     ]
 
 
+class _XRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short),
+        ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort),
+        ("height", ctypes.c_ushort),
+    ]
+
+
 _X11: Any = None
 _X11_TRIED = False
+_XEXT: Any = None
+_XEXT_TRIED = False
 
 
 def _load_x11() -> Any:
@@ -110,6 +125,42 @@ def _load_x11() -> Any:
     except OSError, AttributeError:
         _X11 = None
     return _X11
+
+
+def _load_xext() -> Any:
+    """Load libXext.so.6 once for the XShape calls, or None."""
+    global _XEXT, _XEXT_TRIED
+    if _XEXT_TRIED:
+        return _XEXT
+    _XEXT_TRIED = True
+    try:
+        lib = ctypes.CDLL("libXext.so.6")
+        lib.XShapeCombineMask.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_ulong,
+            ctypes.c_int,
+        ]
+        lib.XShapeCombineMask.restype = None
+        lib.XShapeCombineRectangles.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(_XRectangle),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        lib.XShapeCombineRectangles.restype = None
+        _XEXT = lib
+    except OSError, AttributeError:
+        _XEXT = None
+    return _XEXT
 
 
 def is_xcb() -> bool:
@@ -276,6 +327,51 @@ def move_resize(widget: QWidget, x: int, y: int, width: int, height: int) -> boo
         return True
     except Exception as e:
         logger.debug("X11 move and resize failed: %s", type(e).__name__)
+        return False
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def set_input_shape(widget: QWidget, region: QRegion) -> bool:
+    """Set only `widget`'s X11 input shape to `region`, leaving its bounding shape unset.
+
+    Hyprland composites an XWayland window's whole ARGB buffer and ignores its ShapeBounding
+    region, while honoring ShapeInput. The overlay host therefore stays unshaped (its transparent
+    pixels show the video) and only its clicks are clipped to the visible controls.
+    """
+    if not is_xcb():
+        return False
+    win_id = int(widget.winId())
+    if win_id <= 0:
+        return False
+    x11 = _load_x11()
+    xext = _load_xext()
+    if x11 is None or xext is None:
+        return False
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        return False
+    try:
+        parts = list(region)
+        rects = (_XRectangle * max(len(parts), 1))()
+        for i, rect in enumerate(parts):
+            rects[i] = _XRectangle(rect.x(), rect.y(), rect.width(), rect.height())
+        xext.XShapeCombineMask(dpy, win_id, _SHAPE_BOUNDING, 0, 0, 0, _SHAPE_SET)
+        xext.XShapeCombineRectangles(
+            dpy,
+            win_id,
+            _SHAPE_INPUT,
+            0,
+            0,
+            rects if parts else None,
+            len(parts),
+            _SHAPE_SET,
+            _SHAPE_UNSORTED,
+        )
+        x11.XSync(dpy, 0)
+        return True
+    except Exception as e:
+        logger.debug("X11 input shape failed: %s", type(e).__name__)
         return False
     finally:
         x11.XCloseDisplay(dpy)
