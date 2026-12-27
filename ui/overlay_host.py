@@ -100,6 +100,19 @@ def _x11_managed_platform() -> bool:
     return wayland and kde
 
 
+def _xwayland_input_shape_platform() -> bool:
+    """Hyprland ignores an XWayland window's ShapeBounding region but honors ShapeInput.
+
+    Qt's QWidget.setMask() sets only ShapeBounding on X11. Keeping the overlay host unshaped
+    lets its transparent ARGB pixels show the video instead of stale pixels outside the mask;
+    set_input_shape() clips only the clicks to the visible controls.
+    """
+    if QGuiApplication.platformName() != "xcb":
+        return False
+    desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").upper().split(":")
+    return "HYPRLAND" in desktops or bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "").strip())
+
+
 def _windows_platform() -> bool:
     """On Windows a click on a window that takes no focus leaves the active app as it was: with
     the address copied in another app, a click on a new provider's address field left the
@@ -121,6 +134,8 @@ class OverlayHost(QWidget):
         self._managed = not self._embedded and _x11_managed_platform()
         self._bypass_wm = not self._embedded and not self._managed and _x11_bypass_platform()
         self._x11 = self._managed or self._bypass_wm
+        self._input_only_shape = _xwayland_input_shape_platform()
+        self._shape_region = QRegion()
         # A press on the host while another app is active leaves the player inactive there.
         self._activates = self._managed or (not self._embedded and _windows_platform())
         if self._embedded:
@@ -402,6 +417,18 @@ class OverlayHost(QWidget):
             region = region.subtracted(QRegion(self._hole).subtracted(claims))
         return region
 
+    def _current_shape(self) -> QRegion:
+        return self._shape_region if self._input_only_shape else self.mask()
+
+    def _apply_shape(self, region: QRegion) -> None:
+        if self._input_only_shape:
+            if x11_window.set_input_shape(self, region):
+                self._shape_region = region
+                return
+            self._input_only_shape = False
+            logger.debug("X11 input-only shape unavailable; falling back to the window mask")
+        self.setMask(region)
+
     def _update_mask(self, repaint: bool = False) -> None:
         # Nothing of it shows before it is over the video (_show_over_video, _hold).
         region = self._shown_region() if self._placed and not self._changing else QRegion()
@@ -417,7 +444,8 @@ class OverlayHost(QWidget):
         # before, nothing was, and a cleared mask then showed the window's whole buffers for a
         # frame before it hid, with every older overlay still in them. With nothing to show,
         # the mask stays as it was, all of it cleared, and the window hides.
-        old = self.mask() if not self.mask().isEmpty() else QRegion(self.rect())
+        current_shape = self._current_shape()
+        old = current_shape if not current_shape.isEmpty() else QRegion(self.rect())
         leaving = old.subtracted(region)
         if not leaving.isEmpty() and self.isVisible():
             self.repaint(leaving)
@@ -425,9 +453,9 @@ class OverlayHost(QWidget):
             if not (self._managed or self._changing):
                 return
             region = QRegion(_IDLE_MASK)  # it stays on screen: a pixel, with nothing painted
-        changed = region != self.mask()
+        changed = region != current_shape
         if changed:
-            self.setMask(region)
+            self._apply_shape(region)
         if (changed or repaint) and self.isVisible():
             self.repaint(region)
 
