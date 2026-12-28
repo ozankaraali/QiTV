@@ -1,6 +1,6 @@
 [project]
 name = "qitv"
-version = "2.18.2"
+version = "2.18.3"
 description = "A cross-platform IPTV, radio and media player client"
 # Qt and the theme package currently support Python 3.14, but not 3.15.
 requires-python = ">=3.14,<3.15"
@@ -11,16 +11,16 @@ dependencies = [
     # until 2027-05-31; move off it (or back to a fixed orjson) before then.
     "meteorjson>=3.13.0,<4",
     "mpv>=1.0.8",
-    "packaging>=26.3",
+    "packaging>=26.4",
     "pycryptodomex>=3.24.1",
     "pyqtdarktheme-fork>=2.3.6",
     # 6.12 needs macOS 14.4; QiTV supports macOS 13 (README).
-    "pyside6>=6.11.2,<6.12",
+    "pyside6>=6.11.3,<6.12",
     "python-vlc==3.0.21203",
     "requests>=2.34.2",
     "segno>=1.6.6",
     "tzlocal>=5.4.4",
-    "urllib3>=2.8.0",
+    "urllib3>=2.8.1",
 ]
 
 [tool.black]
@@ -59,10 +59,12 @@ select = ["E9", "F63", "F7", "F82"]
 [dependency-groups]
 dev = [
   "pyinstaller>=6.22.3",
-  "black==26.10.1",
+  "black==26.12.0",
   "isort==9.0.2",
   "mypy==2.4.1",
   "flake8==7.5.0",
   "types-requests==2.33.0.20261030",
-  "dmgbuild>=1.6.7",
+  # 2.0 builds images another way (diskutil, no partition map, macOS 14 and later): to be tried
+  # with scripts/sign_mac.py, which opens the image, before it is taken.
+  "dmgbuild>=1.6.7,<2",
 ]
